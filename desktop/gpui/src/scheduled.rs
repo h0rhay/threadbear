@@ -240,7 +240,7 @@ impl Threadbear {
                 this.scheduled.busy.remove(&key);
                 match res {
                     Ok(reply) => this.schedule_reply(&reply),
-                    Err(e) => this.show_error(e.message, cx),
+                    Err(e) => this.show_rpc_error(e, cx),
                 }
                 cx.notify();
             })
@@ -282,7 +282,7 @@ impl Threadbear {
                         if this.schedule(&id) == Some(&guess) {
                             this.replace_schedule(before, false);
                         }
-                        this.show_error(e.message, cx);
+                        this.show_rpc_error(e, cx);
                     }
                 }
                 cx.notify();
@@ -354,7 +354,7 @@ impl Threadbear {
                             let at = index.min(this.scheduled.list.len());
                             this.scheduled.list.insert(at, schedule);
                         }
-                        this.show_error(e.message, cx);
+                        this.show_rpc_error(e, cx);
                         // It may have gone through and only the reply been lost.
                         this.load_schedules(cx);
                     }

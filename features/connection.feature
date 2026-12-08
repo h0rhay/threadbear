@@ -74,6 +74,15 @@ Feature: Staying connected to the runner
     And the composer says "Are the backups done?"
 
   @banner.error
+  Scenario: A thread archived while the runner's away says so, and the bar goes once it's back
+    When I open the thread "Morning brief"
+    And the runner goes away without a word for 8 seconds
+    And the app has lost the runner
+    And I archive the open thread
+    Then the error bar says "Not connected to the runner"
+    And there's no error bar once the runner is back
+
+  @banner.error
   Scenario: A message cut off on its way names its thread, and the bar stays once I've moved on
     Given the runner takes 3 seconds to answer each message
     When I open the thread "Morning brief"

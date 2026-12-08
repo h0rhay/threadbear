@@ -204,7 +204,7 @@ impl Threadbear {
                         if this.recipes.recipe(&before.id) == Some(&guess) {
                             this.recipes.replace(before);
                         }
-                        this.show_error(e.message, cx);
+                        this.show_rpc_error(e, cx);
                         // Its wording may have changed under the click.
                         this.load_recipes(cx);
                     }
@@ -263,7 +263,7 @@ impl Threadbear {
                         }
                         t.load_recipes(cx);
                     }
-                    Err(e) => t.show_error(e.message, cx),
+                    Err(e) => t.show_rpc_error(e, cx),
                 }
                 cx.notify();
             })
@@ -335,7 +335,7 @@ impl Threadbear {
                 this.recipes.busy.remove(&key);
                 match res {
                     Ok(_) => this.load_recipes(cx),
-                    Err(e) => this.show_error(e.message, cx),
+                    Err(e) => this.show_rpc_error(e, cx),
                 }
                 cx.notify();
             })

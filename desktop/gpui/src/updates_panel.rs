@@ -228,7 +228,7 @@ impl Threadbear {
                         if e.code == -32601 {
                             t.updates_panel.clis_supported = Some(false);
                         } else {
-                            t.show_error(e.message, cx);
+                            t.show_rpc_error(e, cx);
                         }
                     }
                 }
@@ -371,7 +371,7 @@ impl Threadbear {
                     Ok(_) => {
                         t.show_error("The runner didn't say what thread it made.".to_owned(), cx)
                     }
-                    Err(e) => t.show_error(e.message, cx),
+                    Err(e) => t.show_rpc_error(e, cx),
                 }
                 cx.notify();
             })
@@ -404,7 +404,7 @@ impl Threadbear {
                     // A runner from before Update it: it gets it with
                     // its next update from main, a few minutes after this app.
                     Err(e) if e.code == -32601 => t.show_error("This runner can't update Threadbear Runner yet. It can once it updates to main, in a few minutes; try again then.".to_owned(), cx),
-                    Err(e) => t.show_error(e.message, cx),
+                    Err(e) => t.show_rpc_error(e, cx),
                 }
                 cx.notify();
             })
@@ -448,7 +448,7 @@ impl Threadbear {
                             ),
                         }
                     }
-                    Err(e) => t.show_error(e.message, cx),
+                    Err(e) => t.show_rpc_error(e, cx),
                 }
                 cx.notify();
             })
@@ -476,7 +476,7 @@ impl Threadbear {
                         if let Some(r) = t.updates_panel.runner.as_mut() {
                             r.swift_changes = before;
                         }
-                        t.show_error(e.message, cx);
+                        t.show_rpc_error(e, cx);
                     }
                 }
                 cx.notify();

@@ -794,7 +794,7 @@ impl Threadbear {
                     this.chip_busy.remove(key);
                 }
                 if let Err(e) = res {
-                    this.show_error(e.message, cx);
+                    this.show_rpc_error(e, cx);
                     threadbear_core::inbox::roll_back(&mut *this.threads, before, guess.as_deref());
                 }
                 cx.notify();
@@ -1216,7 +1216,7 @@ impl Threadbear {
             let res = call(client, "threads.hibernateWhen", params).await;
             this.update(cx, |this, cx| {
                 if let Err(e) = res {
-                    this.show_error(e.message, cx);
+                    this.show_rpc_error(e, cx);
                     threadbear_core::inbox::roll_back(&mut *this.threads, before, guess.as_deref());
                 }
                 cx.notify();
@@ -1283,7 +1283,7 @@ impl Threadbear {
                                         Ok(_) => {
                                             this.threads.remove(&id);
                                         }
-                                        Err(e) => this.show_error(e.message, cx),
+                                        Err(e) => this.show_rpc_error(e, cx),
                                     }
                                     cx.notify();
                                 })

@@ -157,7 +157,7 @@ impl Threadbear {
                         t.remote.all_runners = remote::decode_runners(&v);
                         t.remote.keep_machines();
                     }
-                    Err(e) if shown => t.show_error(e.message, cx),
+                    Err(e) if shown => t.show_rpc_error(e, cx),
                     Err(_) => {}
                 }
                 cx.notify();
@@ -338,7 +338,7 @@ impl Threadbear {
                         t.remote.logins_at.remove(&runner);
                         t.load_remote_logins(runner.clone(), cx);
                     }
-                    Err(e) => t.show_error(e.message, cx),
+                    Err(e) => t.show_rpc_error(e, cx),
                 }
                 cx.notify();
             })

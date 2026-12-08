@@ -107,7 +107,7 @@ impl Threadbear {
                         if this.librarian.status.as_ref() == Some(&guess) {
                             this.librarian.status = Some(before);
                         }
-                        this.show_error(e.message, cx);
+                        this.show_rpc_error(e, cx);
                     }
                 }
                 cx.notify();
@@ -131,7 +131,7 @@ impl Threadbear {
                 this.librarian.busy.remove("run");
                 match res {
                     Ok(v) => this.librarian.status = Some(Status::decode(&v["librarian"])),
-                    Err(e) => this.show_error(e.message, cx),
+                    Err(e) => this.show_rpc_error(e, cx),
                 }
                 cx.notify();
             })

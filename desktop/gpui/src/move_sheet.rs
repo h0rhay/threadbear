@@ -262,7 +262,7 @@ impl Threadbear {
                         }
                         Err(e) => {
                             if !cancelled {
-                                this.show_error(e.message, cx);
+                                this.show_rpc_error(e, cx);
                             }
                             if this.starting_moves.is_current(&thread_id, token) {
                                 this.starting_moves.forget(&thread_id);
@@ -341,7 +341,7 @@ impl Threadbear {
                 // A named move refused is one already over (it failed, or
                 // ended, before the late cancel came): nothing to say.
                 if let (Err(e), false) = (res, named) {
-                    this.show_error(e.message, cx);
+                    this.show_rpc_error(e, cx);
                 }
                 cx.notify();
             })

@@ -142,7 +142,7 @@ impl Threadbear {
                 this.coordinators.loading = false;
                 match result {
                     Ok(value) => this.receive_coordinators(&value["coordinators"]),
-                    Err(error) => this.show_error(error.message, cx),
+                    Err(error) => this.show_rpc_error(error, cx),
                 }
                 cx.notify();
             })
@@ -244,7 +244,7 @@ impl Threadbear {
                         if same_dialog {
                             this.coordinators.setup_error = Some(error.message);
                         } else {
-                            this.show_error(error.message, cx);
+                            this.show_rpc_error(error, cx);
                         }
                     }
                 }
@@ -271,7 +271,7 @@ impl Threadbear {
                 match result {
                     Ok(value) => this.replace_coordinator(&value["coordinator"], cx),
                     Err(error) => {
-                        this.show_error(error.message, cx);
+                        this.show_rpc_error(error, cx);
                         this.load_coordinators(cx);
                     }
                 }
@@ -365,7 +365,7 @@ impl Threadbear {
                         });
                     }
                     Err(error) => {
-                        this.show_error(error.message, cx);
+                        this.show_rpc_error(error, cx);
                         this.load_coordinators(cx);
                     }
                 }
@@ -407,7 +407,7 @@ impl Threadbear {
                         }
                     }
                     Err(error) => {
-                        this.show_error(error.message, cx);
+                        this.show_rpc_error(error, cx);
                         this.load_coordinators(cx);
                     }
                 }
@@ -517,7 +517,7 @@ impl Threadbear {
                         }
                     }
                     Err(error) => {
-                        this.show_error(error.message, cx);
+                        this.show_rpc_error(error, cx);
                         this.load_coordinators(cx);
                     }
                 }

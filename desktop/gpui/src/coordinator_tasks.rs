@@ -214,7 +214,7 @@ impl Threadbear {
                     }
                 }
                 if let Err(error) = result {
-                    this.show_error(error.message, cx);
+                    this.show_rpc_error(error, cx);
                     this.refresh_task_board(&before.project_id, cx);
                 }
                 cx.notify();
