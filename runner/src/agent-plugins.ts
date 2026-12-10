@@ -1133,7 +1133,10 @@ export class AgentPluginsStore {
       }
       // Read-only before it's in place, so it's never there writable.
       lockTree(tmp);
+      // macOS refuses to rename a read-only folder: only the top one opens, for the move.
+      fs.chmodSync(tmp, 0o700);
       fs.renameSync(tmp, dest);
+      fs.chmodSync(dest, 0o500);
       return expected;
     } catch (e) {
       if (fs.existsSync(tmp)) removeTree(tmp);
