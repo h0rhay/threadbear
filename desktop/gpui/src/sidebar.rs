@@ -944,7 +944,7 @@ impl Threadbear {
                 self.refresh_dock_badge();
             }
             Err(e) => {
-                self.show_error(e.message, cx);
+                self.show_rpc_error(e, cx);
                 if let Some(tok) = token {
                     let rollback = self.pending_updates.fail(id, tok, crate::now_ms());
                     if !rollback.is_empty() {
@@ -1465,7 +1465,7 @@ impl Threadbear {
                                         Ok(_) => {
                                             this.threads.remove(&id);
                                         }
-                                        Err(e) => this.show_error(e.message, cx),
+                                        Err(e) => this.show_rpc_error(e, cx),
                                     }
                                     cx.notify();
                                 })

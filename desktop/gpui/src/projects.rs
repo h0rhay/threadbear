@@ -378,7 +378,7 @@ impl Threadbear {
                                 this.replace_project(before);
                             }
                         }
-                        this.show_error(e.message, cx);
+                        this.show_rpc_error(e, cx);
                         // It may have gone through and only the reply been lost.
                         this.load_projects(cx);
                     }
@@ -438,7 +438,7 @@ impl Threadbear {
                     if was_open && this.projects.open.is_none() {
                         this.projects.open = Some(id.clone());
                     }
-                    this.show_error(e.message, cx);
+                    this.show_rpc_error(e, cx);
                     this.load_projects(cx);
                 }
                 cx.notify();
@@ -540,7 +540,7 @@ impl Threadbear {
                         if was_open && this.projects.open.as_deref() == Some(into.as_str()) {
                             this.projects.open = Some(id.clone());
                         }
-                        this.show_error(e.message, cx);
+                        this.show_rpc_error(e, cx);
                         this.load_projects(cx);
                     }
                 }
@@ -642,7 +642,7 @@ impl Threadbear {
                             this.open_project_page(&id, cx);
                         }
                     }
-                    Err(e) => this.show_error(e.message, cx),
+                    Err(e) => this.show_rpc_error(e, cx),
                 }
                 cx.notify();
             })
@@ -776,7 +776,7 @@ impl Threadbear {
                             this.replace_project(project);
                         }
                     }
-                    Err(e) => this.show_error(e.message, cx),
+                    Err(e) => this.show_rpc_error(e, cx),
                 }
                 cx.notify();
             })
@@ -901,7 +901,7 @@ impl Threadbear {
                                 this.notify_panes_summary(&thread, cx);
                             }
                         }
-                        this.show_error(e.message, cx);
+                        this.show_rpc_error(e, cx);
                     }
                 }
                 cx.notify();
@@ -937,7 +937,7 @@ impl Threadbear {
                         this.librarian.status =
                             Some(threadbear_core::librarian::Status::decode(&v["librarian"]))
                     }
-                    Err(e) => this.show_error(e.message, cx),
+                    Err(e) => this.show_rpc_error(e, cx),
                 }
                 cx.notify();
             })

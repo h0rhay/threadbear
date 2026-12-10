@@ -121,7 +121,11 @@ Then("there's no banner once the runner is back", async function (this: Threadbe
   await this.until('the banner gone', (d) => d.connection === 'connected' && !d.banner, 30_000);
 });
 
-Then('the Archived note names {string}', async function (this: ThreadbearWorld, title: string) {
+Then("there's no error bar once the runner is back", async function (this: ThreadbearWorld) {
+  await this.until('the error bar gone', (d) => d.connection === 'connected' && !d.error, 30_000);
+});
+
+Then('the Archived note names {string}',async function (this: ThreadbearWorld, title: string) {
   await this.until(`the Archived note naming "${title}"`, (d) => {
     const id = d.archivedNote;
     return id && (this.thread(d, title)?.id === id || d.selection?.id === id);

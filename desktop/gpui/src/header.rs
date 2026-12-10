@@ -1086,7 +1086,7 @@ impl Threadbear {
                             }
                         }
                     }
-                    Err(e) => this.show_error(e.message, cx),
+                    Err(e) => this.show_rpc_error(e, cx),
                 }
                 // A confirmed share settles on the sidebar's tick.
                 this.sidebar.wake_tick();
@@ -1981,7 +1981,7 @@ impl Threadbear {
                         "This Mac's runner is too old to use a reset. It updates by itself.".into(),
                         cx,
                     ),
-                    Err(e) => t.show_error(e.message, cx),
+                    Err(e) => t.show_rpc_error(e, cx),
                 }
                 cx.notify();
             })
@@ -2048,7 +2048,7 @@ impl Threadbear {
                             .into(),
                         cx,
                     ),
-                    Err(e) => t.show_error(e.message, cx),
+                    Err(e) => t.show_rpc_error(e, cx),
                 }
                 cx.notify();
             })
@@ -2510,7 +2510,7 @@ impl Threadbear {
             this.update(cx, |this, cx| {
                 this.continuing_refusal.remove(&thread);
                 if let Err(e) = sent {
-                    this.show_error(e.message, cx);
+                    this.show_rpc_error(e, cx);
                 }
                 cx.notify();
             })
@@ -2523,6 +2523,20 @@ impl Threadbear {
     pub(crate) fn show_error(&mut self, message: String, cx: &mut Context<Self>) {
         self.error_message = Some(message);
         cx.notify();
+    }
+
+    /// A request's failure in the error bar: one that never reached the
+    /// runner goes once the app reconnects, rather than staying for good.
+    pub(crate) fn show_rpc_error(
+        &mut self,
+        error: threadbear_client::runner::RpcError,
+        cx: &mut Context<Self>,
+    ) {
+        if error.gone_on_reconnect(self.client.connected_session().is_some()) {
+            self.show_connection_error(error.message, cx);
+        } else {
+            self.show_rpc_error(error, cx);
+        }
     }
 
     /// The error bar, about not being connected: out of date, and so gone,
@@ -2644,7 +2658,7 @@ impl Threadbear {
                             this.open(id, window, cx);
                         }
                     }
-                    Err(e) => this.show_error(e.message, cx),
+                    Err(e) => this.show_rpc_error(e, cx),
                 }
                 cx.notify();
             })

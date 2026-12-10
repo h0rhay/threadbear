@@ -879,7 +879,7 @@ impl Threadbear {
                             crate::reply_buttons::receive([button], &thread_id);
                         }
                     }
-                    Err(e) => this.show_error(e.message, cx),
+                    Err(e) => this.show_rpc_error(e, cx),
                 }
                 crate::reply_buttons::set_pressing(&thread_id, &id, false);
                 this.redraw_pane(cx);

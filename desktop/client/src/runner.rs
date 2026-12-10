@@ -176,6 +176,12 @@ impl RpcError {
         matches!(self.code, NOT_CONNECTED | CLOSED | TIMED_OUT)
     }
 
+    /// No connection, or it closed, and still none: the app's error bar
+    /// shows it as a connection error, which goes once it's back.
+    pub fn gone_on_reconnect(&self, connected_now: bool) -> bool {
+        !connected_now && matches!(self.code, NOT_CONNECTED | CLOSED)
+    }
+
     /// A send (or `threads.update`) the restarting runner refused before
     /// taking it, so sending again can't make two: "Thread not found" from
     /// a runner that has let the idle thread go, or its handing-over
@@ -1226,5 +1232,19 @@ mod tests {
         assert!(e(NOT_CONNECTED, "Not connected to the runner").turned_away_by_restart());
         // It may have arrived: that's for `send_through_restart` to find out.
         assert!(!e(CLOSED, "The connection to the runner closed").turned_away_by_restart());
+    }
+
+    // A thread archived while the app was reconnecting put "Not connected
+    // to the runner" in the error bar, and it stayed there all night once
+    // the app was back (8 Dec).
+    #[test]
+    fn a_lost_connection_is_for_the_bar_that_goes_on_reconnecting() {
+        let e = |code| RpcError::local(code, "x");
+        assert!(e(NOT_CONNECTED).gone_on_reconnect(false));
+        assert!(e(CLOSED).gone_on_reconnect(false));
+        // Back already: nothing will clear it, so it stays until dismissed.
+        assert!(!e(NOT_CONNECTED).gone_on_reconnect(true));
+        assert!(!e(TIMED_OUT).gone_on_reconnect(false));
+        assert!(!e(THREAD_NOT_FOUND).gone_on_reconnect(false));
     }
 }

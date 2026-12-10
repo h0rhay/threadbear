@@ -75,7 +75,7 @@ impl Threadbear {
                             t.toggle_under_threads(shell::CONNECTORS, cx);
                         }
                     }
-                    Err(e) if shown => t.show_error(e.message, cx),
+                    Err(e) if shown => t.show_rpc_error(e, cx),
                     Err(_) => {}
                 }
                 cx.notify();
