@@ -204,6 +204,23 @@ When("I ⌘-click a link in the agent's reply to the panel's page {string}", asy
   await followReplyLink(this, ownPage(page), true);
 });
 
+// Through the link's own menu, as a person sets it. The browser's choice is
+// named for Chrome where it's installed, "Open in Browser" elsewhere.
+When("I set Default for web links to the browser from a reply's link to the panel's page {string}", async function (this: ThreadbearWorld, page: string) {
+  const id = await threadId(this);
+  await this.app.do({ cmd: 'mock', method: 'stream', params: { threadId: id, text: `Here's [the page](${ownPage(page)}) to look at.`, hz: 60 } });
+  const row = await this.until('the streamed reply', (d) =>
+    d.transcript.rows.some((r) => r.kind === 'footer' && r.turn === 'turn_stream')
+      ? [...d.transcript.rows].reverse().find((r) => r.kind === 'assistant' && r.turn === 'turn_stream')
+      : undefined, 20_000);
+  let out = '';
+  for (const title of ['Open in Browser', 'Open in Google Chrome']) {
+    out = await this.app.do({ cmd: 'peek', row: row.id, words: 'the page', default: title });
+    if (!out.startsWith('error')) return;
+  }
+  assert.fail(out);
+});
+
 Then("the panel's page {string} opened in the browser", async function (this: ThreadbearWorld, page: string) {
   await waitOpened(this, ownPage(page));
 });

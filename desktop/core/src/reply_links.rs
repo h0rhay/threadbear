@@ -706,8 +706,14 @@ mod tests {
             WebLinkAction::Panel
         );
         assert!(WebLinkAction::to_its_panel(false, None));
-        assert!(WebLinkAction::to_its_panel(false, Some(WebLinkAction::Panel)));
-        assert!(!WebLinkAction::to_its_panel(false, Some(WebLinkAction::Browser)));
+        assert!(WebLinkAction::to_its_panel(
+            false,
+            Some(WebLinkAction::Panel)
+        ));
+        assert!(!WebLinkAction::to_its_panel(
+            false,
+            Some(WebLinkAction::Browser)
+        ));
         assert!(!WebLinkAction::to_its_panel(true, None));
     }
 

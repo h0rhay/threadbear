@@ -122,6 +122,18 @@ Feature: Web pages in a thread's panels
     When I ⌘-click a link in the agent's reply to the panel's page "/second"
     Then the panel's page "/second" opened in the browser
 
+  # With Default for web links set to the browser, a link to the panel's own
+  # site goes there too (George, 21 Dec: the Convex panel, with no
+  # deployment, took every dashboard link into the small pane).
+  @panel.web @web-runtime
+  Scenario: With Default set to the browser, a link in a reply to the panel's own site opens in the browser
+    Given the web runtime is installed
+    When I open the thread "Add dark mode to the dashboard"
+    And the thread's url panel shows the page server
+    And I set Default for web links to the browser from a reply's link to the panel's page "/second"
+    And I click a link in the agent's reply to the panel's page "/second"
+    Then the panel's page "/second" opened in the browser
+
   @panel.web @web-runtime
   Scenario: A new window on the panel's own site opens in the panel, and one to another site outside it
     Given the web runtime is installed
