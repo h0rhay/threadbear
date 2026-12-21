@@ -181,6 +181,13 @@ impl WebLinkAction {
             chosen
         }
     }
+
+    /// Whether a link to a web panel's own site opens in that panel: unless
+    /// ⌘ is held or Default was set to the browser (George, 21 Dec: the
+    /// Convex panel took every dashboard link into the small pane).
+    pub fn to_its_panel(command_key: bool, saved: Option<WebLinkAction>) -> bool {
+        !command_key && saved != Some(WebLinkAction::Browser)
+    }
 }
 
 // ---------------------------------------------------------------- Chrome's profiles
@@ -698,6 +705,10 @@ mod tests {
             WebLinkAction::for_click(false, WebLinkAction::Panel),
             WebLinkAction::Panel
         );
+        assert!(WebLinkAction::to_its_panel(false, None));
+        assert!(WebLinkAction::to_its_panel(false, Some(WebLinkAction::Panel)));
+        assert!(!WebLinkAction::to_its_panel(false, Some(WebLinkAction::Browser)));
+        assert!(!WebLinkAction::to_its_panel(true, None));
     }
 
     #[test]

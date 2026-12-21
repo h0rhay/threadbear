@@ -127,12 +127,16 @@ pub(crate) fn file_click() -> FileLinkAction {
 
 /// What a plain click on a web link does, in a reply or Highlights' Links.
 pub(crate) fn web_click() -> WebLinkAction {
+    web_click_saved().unwrap_or_default()
+}
+
+/// Default for web links as set in a link's menu, if it ever was.
+fn web_click_saved() -> Option<WebLinkAction> {
     with_prefs(|p| {
         p.web_link_click
             .as_deref()
             .and_then(WebLinkAction::from_key)
     })
-    .unwrap_or_default()
 }
 
 /// Whether a plain click on a PR link opens its panel beside the thread.
@@ -484,10 +488,12 @@ impl ThreadPane {
                 self.open_pr_link(&web, cx)
             }
             // A page on the site of one of the thread's web panels (a
-            // Storybook story) opens in that panel; ⌘-click still takes it
-            // to the browser.
+            // Storybook story) opens in that panel; ⌘-click, or Default set
+            // to the browser, still takes it to the browser.
             Some(LinkTarget::Web(web))
-                if !command && self.owns_pane(cx) && self.open_in_its_panel(&web, cx) => {}
+                if WebLinkAction::to_its_panel(command, web_click_saved())
+                    && self.owns_pane(cx)
+                    && self.open_in_its_panel(&web, cx) => {}
             Some(LinkTarget::Web(web)) => {
                 self.open_web_link(&web, WebLinkAction::for_click(command, web_click()), cx)
             }
