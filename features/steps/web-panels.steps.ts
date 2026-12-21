@@ -213,12 +213,16 @@ When("I set Default for web links to the browser from a reply's link to the pane
     d.transcript.rows.some((r) => r.kind === 'footer' && r.turn === 'turn_stream')
       ? [...d.transcript.rows].reverse().find((r) => r.kind === 'assistant' && r.turn === 'turn_stream')
       : undefined, 20_000);
-  let out = '';
+  let failure: unknown;
   for (const title of ['Open in Browser', 'Open in Google Chrome']) {
-    out = await this.app.do({ cmd: 'peek', row: row.id, words: 'the page', default: title });
-    if (!out.startsWith('error')) return;
+    try {
+      await this.app.do({ cmd: 'peek', row: row.id, words: 'the page', default: title });
+      return;
+    } catch (error) {
+      failure = error;
+    }
   }
-  assert.fail(out);
+  throw failure;
 });
 
 Then("the panel's page {string} opened in the browser", async function (this: ThreadbearWorld, page: string) {
