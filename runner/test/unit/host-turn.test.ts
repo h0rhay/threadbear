@@ -33,7 +33,10 @@ function host(t: { after: (f: () => void) => void }) {
     fs.rmSync(base, { recursive: true, force: true });
   });
   const order = path.join(base, 'order');
-  const said = () => (fs.existsSync(order) ? fs.readFileSync(order, 'utf8').trim().split('\n') : []);
+  const said = () => {
+    const ids = fs.existsSync(order) ? fs.readFileSync(order, 'utf8').trim() : '';
+    return ids ? ids.split('\n') : [];
+  };
   // A run whose command, like --on-host, drops its first/ mark once it has
   // the host, then says it started and holds the host until its end file is
   // there.
@@ -70,6 +73,9 @@ function host(t: { after: (f: () => void) => void }) {
 
 test("a landing's check waiting on a busy host goes before a check that was waiting there first", { skip }, async (t) => {
   const h = host(t);
+  // Shell redirection can create the log before echo writes the first id.
+  fs.writeFileSync(path.join(h.base, 'order'), '');
+  assert.deepEqual(h.said(), []);
   const busy = await h.hold('gate');
   const other = h.turn('after', 'wait', 'other');
   await until(() => other.output.includes('Waiting for another check on testhost'), 'the other check did not wait');
@@ -83,6 +89,7 @@ test("a landing's check waiting on a busy host goes before a check that was wait
   assert.deepEqual(h.said(), ['landing'], 'the other check ran beside the landing');
   h.end('landing');
   assert.equal(await landing.done, 0, landing.output);
+  assert.match(landing.output, /^Check host wait: \d+s$/m);
   await until(() => h.said().length === 2, 'the other check did not start after the landing');
   assert.deepEqual(h.said(), ['landing', 'other']);
   h.end('other');
@@ -202,4 +209,20 @@ test('every lockf it runs keeps its file, so a waiter and a later run lock the s
   const uses = [...text.matchAll(/\/usr\/bin\/lockf([^)\n]*)/g)];
   assert.ok(uses.length >= 2);
   for (const u of uses) assert.match(u[1], /(^|\s)-k(\s|$)/, u[0]);
+});
+
+test('host-turn.sh waiting says whether a run that goes first is waiting: only a mark someone holds', { skip }, async (t) => {
+  const h = host(t);
+  const ask = () => spawnSync('/bin/bash', [SCRIPT, 'waiting', path.join(h.base, 'first')]).status;
+  assert.equal(ask(), 1, 'no folder of marks yet');
+  fs.mkdirSync(path.join(h.base, 'first'));
+  fs.writeFileSync(path.join(h.base, 'first/killed'), '');
+  await h.hold('first/other.yielded');
+  assert.equal(ask(), 1, 'a mark nobody holds, and a note');
+  const waiting = await h.hold('first/omi-transcribe-1');
+  assert.equal(ask(), 0);
+  const gone = new Promise((r) => waiting.once('exit', r));
+  waiting.kill('SIGKILL');
+  await gone;
+  assert.equal(ask(), 1);
 });

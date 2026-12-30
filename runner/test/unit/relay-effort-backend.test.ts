@@ -41,6 +41,20 @@ test("commandArgs keeps an agent's mark, ceiling and outside source on a send, n
   assert.throws(() => commandArgs('send', { text: 'hi', by: 'agent', ceiling: 'root' }), /ceiling must be one of/);
 });
 
+test("commandArgs keeps an archive or unarchive's why, cut to 300 characters, and no other update's", () => {
+  assert.deepEqual(commandArgs('update', { unarchive: true, by: 'agent', why: ' from "Check-in" ' }), { unarchive: true, by: 'agent', why: 'from "Check-in"' });
+  assert.deepEqual(commandArgs('update', { archive: true, why: 'x'.repeat(400) }), { archive: true, why: 'x'.repeat(300) });
+  assert.deepEqual(commandArgs('update', { star: true, why: 'x' }), { star: true });
+  assert.deepEqual(commandArgs('update', { unarchive: true, why: 42 }), { unarchive: true });
+});
+
+test("commandArgs keeps Quiet inbox's shouldHaveShown verdict on an unarchive (API 156), and an archive's verdicts only on an archive", () => {
+  assert.deepEqual(commandArgs('update', { unarchive: true, verdict: 'shouldHaveShown' }), { unarchive: true, verdict: 'shouldHaveShown' });
+  assert.deepEqual(commandArgs('update', { unarchive: true, verdict: 'worked' }), { unarchive: true });
+  assert.deepEqual(commandArgs('update', { archive: true, verdict: 'shouldHaveShown' }), { archive: true });
+  assert.deepEqual(commandArgs('update', { archive: true, verdict: 'worked' }), { archive: true, verdict: 'worked' });
+});
+
 test('commandArgs accepts effort (and null) on update commands and rejects invalid or mixed ones', () => {
   for (const level of ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']) {
     assert.deepEqual(commandArgs('update', { effort: level }), { effort: level });
@@ -90,4 +104,42 @@ test('an effort-only update command from the main Mac keeps its applied result o
 
   // Only the main Mac's key may queue relay commands.
   assert.equal(await outcome(call(b.ctx, relay.queueCommand, { key: MINI_KEY, runnerId: MINI, threadId: 'B', kind: 'update', args: { effort: 'high' } })), 'forbidden');
+});
+
+test("commandArgs takes the user's access change alone, never an agent's or Plan first (API 187)", () => {
+  for (const permissionMode of ['full', 'auto', 'ask']) assert.deepEqual(commandArgs('update', { permissionMode }), { permissionMode });
+  for (const permissionMode of ['plan', 'root', '', null, 1]) assert.throws(() => commandArgs('update', { permissionMode }), /permissionMode must be one of full, auto, ask/);
+  for (const permissionMode of ['full', 'ask']) assert.throws(() => commandArgs('update', { permissionMode, by: 'agent' }), /only the user/);
+  for (const extra of [{ title: 'x' }, { effort: 'high' }, { accountId: 'a' }, { archive: true }, { from: 'phone' }, { pickedAt: 5 }]) assert.throws(() => commandArgs('update', { permissionMode: 'full', ...extra }), /one thing/);
+});
+
+test("an access change is queued by the main Mac's key alone, and keeps what that runner applied", async () => {
+  const b = await setup();
+  const ask = { runnerId: MINI, threadId: 'B', kind: 'update', args: { permissionMode: 'full' } };
+  assert.equal(await outcome(call(b.ctx, relay.queueCommand, { key: MINI_KEY, ...ask })), 'forbidden');
+  const cmd = await call(b.ctx, relay.queueCommand, { key: OWNER, ...ask });
+  assert.deepEqual(b.rows('commands').find((c) => c._id === cmd)!.args, { permissionMode: 'full', from: 'mac' });
+  await call(b.ctx, sync.takeCommand, { key: MINI_KEY, commandId: cmd });
+  await call(b.ctx, sync.finishCommand, { key: MINI_KEY, commandId: cmd, ok: true, result: JSON.stringify({ permissionMode: 'full' }) });
+  assert.deepEqual((await call(b.ctx, relay.commandState, { key: OWNER, commandId: cmd })).result, { permissionMode: 'full' });
+});
+
+test('an access change not taken within 15 seconds never applies, not even by asking again for a take whose answer was lost', async (t) => {
+  const b = await setup();
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const queue = async () => {
+    const commandId = await call(b.ctx, relay.queueCommand, { key: OWNER, runnerId: MINI, threadId: 'B', kind: 'update', args: { permissionMode: 'full' } });
+    return { commandId, take: () => call(b.ctx, sync.takeCommand, { key: MINI_KEY, commandId, attempt: 'attempt-1' }) };
+  };
+  const late = await queue();
+  now += 15_001;
+  assert.equal(await late.take(), false);
+  assert.equal((await call(b.ctx, relay.commandState, { key: OWNER, commandId: late.commandId })).state, 'failed');
+  const lost = await queue();
+  now += 15_000;
+  assert.equal(await lost.take(), true);
+  assert.equal(await lost.take(), true);
+  now += 1;
+  assert.equal(await lost.take(), false);
 });

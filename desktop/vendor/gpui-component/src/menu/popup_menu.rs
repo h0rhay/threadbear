@@ -62,6 +62,16 @@ pub enum PopupMenuItem {
         // Threadbear's change: a shortcut label shown on the right when the item
         // uses an on_click handler instead of a bound GPUI action.
         shortcut: Option<SharedString>,
+        // Unlike a shortcut, this is part of the accessible name.
+        detail: Option<SharedString>,
+        // Threadbear: tint the icon and the label on the right together.
+        accent: Option<gpui::Hsla>,
+        // Threadbear: the icon's own colour (a Tasks badge's dot), not the
+        // label's.
+        icon_color: Option<gpui::Hsla>,
+        // Threadbear: a line for the ones under it, some of them ticked
+        // (Some(true)) or not. See `heads`.
+        heads: Option<bool>,
     },
     /// A menu item with custom element render.
     ElementItem {
@@ -78,6 +88,8 @@ pub enum PopupMenuItem {
         label: SharedString,
         disabled: bool,
         menu: Entity<PopupMenu>,
+        // Threadbear: as an item's.
+        icon_color: Option<gpui::Hsla>,
     },
 }
 
@@ -96,7 +108,49 @@ impl PopupMenuItem {
             handler: None,
             trailing: None,
             shortcut: None,
+            detail: None,
+            accent: None,
+            icon_color: None,
+            heads: None,
         }
+    }
+
+    /// A detail that needs attention, such as a cost beside an action.
+    pub fn detail_color(mut self, color: gpui::Hsla) -> Self {
+        if let PopupMenuItem::Item { accent, .. } = &mut self {
+            *accent = Some(color);
+        }
+        self
+    }
+
+    /// Threadbear: the icon in a colour of its own, which the highlight
+    /// keeps. For an item or a submenu.
+    pub fn icon_color(mut self, color: gpui::Hsla) -> Self {
+        match &mut self {
+            PopupMenuItem::Item { icon_color, .. } | PopupMenuItem::Submenu { icon_color, .. } => {
+                *icon_color = Some(color);
+            }
+            _ => {}
+        }
+        self
+    }
+
+    /// Threadbear: a line that ticks all of the ones under it: its title
+    /// starts where their icons do, heavier, and `partly` has a dash for a
+    /// tick when only some are.
+    pub fn heads(mut self, partly: bool) -> Self {
+        if let PopupMenuItem::Item { heads, .. } = &mut self {
+            *heads = Some(partly);
+        }
+        self
+    }
+
+    /// Keep a status visible beside a long title and read both to VoiceOver.
+    pub fn detail(mut self, text: impl Into<SharedString>) -> Self {
+        if let PopupMenuItem::Item { detail, .. } = &mut self {
+            *detail = Some(text.into());
+        }
+        self
     }
 
     /// Threadbear's change: a shortcut display string ("⌘E") shown right-aligned
@@ -145,6 +199,7 @@ impl PopupMenuItem {
             label: label.into(),
             disabled: false,
             menu,
+            icon_color: None,
         }
     }
 
@@ -264,6 +319,10 @@ impl PopupMenuItem {
             handler: Some(Rc::new(move |_, _, cx| cx.open_url(&href))),
             trailing: None,
             shortcut: None,
+            detail: None,
+            accent: None,
+            icon_color: None,
+            heads: None,
         }
     }
 
@@ -311,6 +370,8 @@ impl PopupMenuItem {
 
     fn a11y_label(&self) -> Option<SharedString> {
         match self {
+            PopupMenuItem::Item { label, detail: Some(detail), .. } =>
+                Some(format!("{label}  ·  {detail}").into()),
             PopupMenuItem::Item { label, .. }
             | PopupMenuItem::Label(label)
             | PopupMenuItem::Submenu { label, .. } => Some(label.clone()),
@@ -824,6 +885,16 @@ impl PopupMenu {
         self.menu_items.push(
             PopupMenuItem::submenu(label, submenu).when_some(icon, |this, icon| this.icon(icon)),
         );
+        self
+    }
+
+    /// Threadbear: the last line's icon in a colour of its own
+    /// (`PopupMenuItem::icon_color`), for a submenu added with
+    /// `submenu_with_icon`.
+    pub fn last_icon_color(mut self, color: gpui::Hsla) -> Self {
+        if let Some(last) = self.menu_items.pop() {
+            self.menu_items.push(last.icon_color(color));
+        }
         self
     }
 
@@ -1347,6 +1418,19 @@ impl PopupMenu {
         const EDGE_PADDING: Pixels = px(4.);
         let item_height = mac_look::ROW_HEIGHT;
         let is_submenu = matches!(item, PopupMenuItem::Submenu { .. });
+        let accent = match item {
+            PopupMenuItem::Item { disabled: false, accent, .. } => *accent,
+            _ => None,
+        };
+        let icon_color = match item {
+            PopupMenuItem::Item { icon_color, .. } | PopupMenuItem::Submenu { icon_color, .. } => *icon_color,
+            _ => None,
+        };
+        let heads = match item {
+            PopupMenuItem::Item { heads, .. } => *heads,
+            _ => None,
+        };
+        let title_at = columns.icon.filter(|_| heads.is_some()).unwrap_or(columns.title);
         // A key is grey, and white on the highlight with the title.
         let secondary = if selected { look.highlight_label } else { look.secondary };
 
@@ -1357,7 +1441,8 @@ impl PopupMenu {
             // The title sits a point below the line's middle, as macOS's does.
             .pt(px(2.))
             .pb_0()
-            .pl(px(columns.title - mac_look::TITLE_BEARING))
+            .pl(px(title_at - mac_look::TITLE_BEARING))
+            .when(heads.is_some(), |this| this.font_weight(gpui::FontWeight::SEMIBOLD))
             // A title's advance runs about a point past its ink.
             .pr(px(mac_look::TRAILING - 1.))
             .gap_0()
@@ -1398,15 +1483,16 @@ impl PopupMenu {
         // the title on a line that can't be chosen.
         let leading = |checked: bool, icon: Option<Icon>, disabled: bool| -> Vec<AnyElement> {
             let at = |x: f32| div().absolute().top_0().bottom_0().left(px(x)).flex().items_center();
-            let check = columns.check.filter(|_| checked).map(|x| {
+            let mark = if heads == Some(true) { mac_look::PARTLY } else { mac_look::CHECKMARK };
+            let check = columns.check.filter(|_| checked || heads == Some(true)).map(|x| {
                 // SF's tick sits a point low, on the title's baseline side.
                 at(x - mac_look::CHECK_BEARING)
                     .pt(px(2.))
-                    .child(Icon::default().data(mac_look::CHECKMARK).with_size(mac_look::CHECK_SIZE))
+                    .child(Icon::default().data(mark).with_size(mac_look::CHECK_SIZE))
                     .into_any_element()
             });
             let icon = columns.icon.zip(icon).map(|(x, icon)| {
-                let color = if disabled { look.disabled } else { look.icon };
+                let color = if disabled { look.disabled } else { icon_color.or(accent).unwrap_or(look.icon) };
                 at(x - mac_look::ICON_BEARING).child(icon.with_size(mac_look::ICON_SIZE).text_color(color)).into_any_element()
             });
             check.into_iter().chain(icon).collect()
@@ -1453,6 +1539,7 @@ impl PopupMenu {
                 is_link,
                 trailing,
                 shortcut,
+                detail,
                 ..
             } => {
                 // Its space is kept while the line isn't highlighted, so the
@@ -1490,7 +1577,7 @@ impl PopupMenu {
                         shortcut.clone().map(|text| {
                             div()
                                 .flex_none()
-                                .text_color(secondary)
+                                .text_color(accent.unwrap_or(secondary))
                                 .whitespace_nowrap()
                                 .child(text)
                                 .into_any_element()
@@ -1508,16 +1595,21 @@ impl PopupMenu {
                 .child(
                     h_flex()
                         .w_full()
+                        .min_w_0()
                         .gap(px(mac_look::KEY_GAP))
                         .items_center()
                         .justify_between()
-                        .child(label.clone())
+                        // Only the title yields space at the menu's width limit.
+                        .child(div().min_w_0().truncate().child(label.clone()))
                         .when(show_link_icon, |this| {
                             this.child(
                                 Icon::new(IconName::ExternalLink)
                                     .with_size(mac_look::ICON_SIZE)
                                     .text_color(secondary),
                             )
+                        })
+                        .when_some(detail.clone(), |this, text| {
+                            this.child(div().flex_none().whitespace_nowrap().child(text))
                         })
                         .children(key)
                         .children(trailing),
@@ -1528,6 +1620,7 @@ impl PopupMenu {
                 label,
                 menu,
                 disabled,
+                ..
             } => this
                 .when(!disabled, |this| {
                     this.on_click(cx.listener(move |this, event, window, cx| {

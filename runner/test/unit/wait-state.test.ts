@@ -47,16 +47,10 @@ test('archiving is allowed from anywhere', () => {
 test('a few moves the table refuses', () => {
   assert.equal(allowed('done', 'card'), false, 'a card needs a turn');
   assert.equal(allowed('scheduled', 'landing'), false);
-  assert.equal(allowed('hibernating', 'job'), false);
+  assert.equal(allowed('hibernating', 'landing'), false);
 });
 
-test('a coordinator\'s helper keeps it busy, after anything asked of Mike', () => {
-  const idle: WaitInputs = { status: 'idle', needsYou: false, needs: 'nothing' };
-  assert.equal(waitStateOf(idle, { now, scheduled: true }), 'scheduled');
-  assert.equal(waitStateOf(idle, { now, scheduled: true, helpers: 1 }), 'job');
-  assert.equal(waitStateOf({ ...idle, needs: 'you', asks: [{}] }, { now, scheduled: true, helpers: 1 }), 'needsYou');
-  assert.equal(waitStateOf({ ...idle, pendingReviews: 1 }, { now, scheduled: false, helpers: 1 }), 'review');
-  assert.equal(waitStateOf({ ...idle, snoozedUntil: '2999-01-01T00:00:00Z' }, { now, scheduled: false, helpers: 1 }), 'hibernating');
+test('a job can start from anything a finished turn leaves', () => {
   for (const from of ['done', 'scheduled', 'needsYou', 'review'] as WaitState[]) assert.ok(allowed(from, 'job'), from);
 });
 
@@ -104,6 +98,46 @@ test('a thread summary says what it waits on, from its first turn to done, and a
   h.runner.markDirty(h.runner.threads.get(thread.id)!);
   await until(() => sent.length > 0, 'the marker');
   assert.equal(sent.length, 1);
+});
+
+test('a schedule watching its own work keeps a thread under Running, until it is paused, reworded or gone', async () => {
+  const h = makeHarness(tmpDir());
+  let schedules: Schedule[] = [];
+  h.runner.schedulesFor = () => schedules;
+  const { thread } = h.runner.create({ text: 'Upload it', accountId: 'claude-main' });
+  const s = h.adapter.sessions.at(-1)!;
+  s.init();
+  const check = { id: 's1', title: 'Upload finished', text: 'carry on', cron: '*/5 * * * *', whenText: 'Every 5 minutes (Australia/Perth)', threadId: thread.id, nextRunAt: '2099-01-01T00:00:00Z', waitingFor: 'the YouTube upload' } as Schedule;
+  schedules = [check];
+  s.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e1', name: END_TURN, kind: 'mcp', title: 'end_turn', input: { needs: 'nothing', snooze: '2h' } } });
+  s.text('m1', 'Uploading.');
+  s.result('completed');
+  // Its agent snoozing it as well doesn't put it away.
+  await until(() => h.runner.get(thread.id).waitState === 'job', 'under Running');
+  assert.ok(h.runner.get(thread.id).snoozedUntil);
+  assert.deepEqual(h.runner.get(thread.id).waitingForWork, { what: 'the YouTube upload', line: "Checked every 5 minutes. Carries on by itself once it's over." });
+  await until(() => !h.runner.dirty.has(thread.id), 'flushed');
+  const sent: (string | undefined)[] = [];
+  h.runner.onNotification((n) => {
+    if (n.method === 'thread.updated' && n.params.thread.id === thread.id) sent.push(n.params.thread.waitingForWork?.what);
+  });
+  const change = async (next: Schedule[], what: string | undefined) => {
+    sent.length = 0;
+    schedules = next;
+    h.runner.publish({ method: 'schedules.updated', params: { schedules } });
+    await until(() => sent.length > 0, 'the re-sent summary');
+    assert.equal(sent.at(-1), what);
+  };
+  await change([{ ...check, waitingFor: 'YouTube to process it' }], 'YouTube to process it');
+  await change([{ ...check, paused: true }], undefined);
+  await change([check], 'the YouTube upload');
+  // The user's own Hibernate does put it away.
+  h.runner.update({ threadId: thread.id, snoozedUntil: '2098-01-01T00:00:00Z' });
+  assert.equal(h.runner.get(thread.id).waitState, 'hibernating');
+  h.runner.update({ threadId: thread.id, snoozedUntil: null });
+  assert.equal(h.runner.get(thread.id).waitState, 'job');
+  await change([], undefined);
+  assert.notEqual(h.runner.get(thread.id).waitState, 'job');
 });
 
 test('the first schedule removed after a start re-sends its thread', async () => {
@@ -161,9 +195,9 @@ test('a summary says working as soon as a message of Mike\'s is queued for an id
   st.rt.queueFailed = true;
   assert.equal(h.runner.get(thread.id).waitState, 'needsYou');
   st.rt.queueFailed = undefined;
-  h.runner.holdTurns(thread.id, 'save');
+  h.runner.holdTurns(thread.id, 'handover');
   assert.equal(h.runner.get(thread.id).waitState, 'needsYou');
-  h.runner.releaseTurns(thread.id, 'save');
+  h.runner.releaseTurns(thread.id, 'handover');
   assert.equal(h.runner.get(thread.id).waitState, 'working');
   // A deferred schedule at the front waits for Mike's next message; one
   // from another thread doesn't move it on.

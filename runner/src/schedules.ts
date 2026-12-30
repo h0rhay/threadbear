@@ -11,9 +11,8 @@
 // its own file up once, keeps a live copy of the whole table (and a copy on
 // disk for when the backend can't be reached), and sends only its own,
 // each run taken with a claim first so it's sent once.
-import { screensOn, withScreens } from './runner-screens.ts';
-import type { ScreenInfo } from './screen.ts';
 import { CheckRefused, type CheckCard } from './patch-trust.ts';
+import { withoutOwnerSaid } from './owner-said.ts';
 import { type KeptCheck, CHECK_TIMEOUT_MS, checkLimitMs, checkOutcome, checkRunningElsewhere, checksRunningElsewhere, clearCheckRunning, dropKeptCheck, HELD_EXTRA, HELD_SKIP, heldToldAbout, keepCheck, markCheckRunning, MAX_CHECK_CHARS, MAX_CHECK_TIMEOUT_SECS, noteHeldTold, readKeptCheck, runCheck, type CheckResult } from './schedule-check.ts';
 import { forbiddenText } from './sync.ts';
 import fs from 'node:fs';
@@ -57,8 +56,8 @@ export type StoredSchedule = ScheduleRecord & { runnerId: string; whenText: stri
 // What a runner the backend knows of looks like, and what runners.list
 // answers with (docs/protocol.md, RunnerInfo).
 // version, release, startedAt and draining are what each runner's heartbeat
-// last said (sync.ts), for the app's Runners panel.
-export type BackendRunner = { id: string; name: string; lastSeenAt?: number; icon?: string; version?: string; release?: string; startedAt?: string; draining?: boolean; screen?: ScreenInfo };
+// last said (sync.ts), for the app's Settings > Runners.
+export type BackendRunner = { id: string; name: string; lastSeenAt?: number; icon?: string; version?: string; release?: string; startedAt?: string; draining?: boolean };
 export type RunnerInfo = {
   id: string;
   name: string;
@@ -70,10 +69,6 @@ export type RunnerInfo = {
   release?: string;
   startedAt?: string;
   draining?: boolean;
-  // Its screen's web address, from this runner's runner.json (runner-screens.ts).
-  screenUrl?: string;
-  // The screen Threadbear sets up on it (screen.ts), with runnerScreens on.
-  screen?: ScreenInfo;
 };
 // This runner, as runners.list has it first.
 type SelfRunner = { id: string; name: string; icon?: string; version?: string; release?: string; startedAt?: string };
@@ -118,15 +113,33 @@ export type ScheduleBackend = {
 // hasn't heard of yet: ran()'s arguments, when it was first tried, and for a
 // due run the nextRunAt it was due at (`slot`).
 type RanParams = Parameters<ScheduleBackend['ran']>[0];
-type UnrecordedRun = RanParams & { since: number; slot?: string };
+// `slots`: every slot it stands for, when it took the place of quiet runs before it.
+// `createdAt`: the schedule's, as another can be put in under its id.
+type UnrecordedRun = RanParams & { since: number; slot?: string; slots?: string[]; createdAt?: string };
 // What only this process keeps about one: how often it's been tried, whether
 // that's been warned of, and whether the backend has said yes (it's
 // forgotten once a row shows it, as a yes can come with the row edited).
-type HeldRun = UnrecordedRun & { tries?: number; warned?: boolean; acked?: boolean; retriedFor?: string };
+// `quiet`: one that found nothing, not told to the backend before then.
+type HeldRun = UnrecordedRun & { quiet?: number; tries?: number; warned?: boolean; acked?: boolean; retriedFor?: string };
 type Hold = { kind: 'due' | 'request'; expect: string; lost: boolean; timer?: TimerHandle };
 // convex/sync.ts claimSchedule's claim lasts 2 minutes; renewed well inside it.
 const CLAIM_RENEW_MS = 45_000;
+// A check that finds nothing sends nothing, so it needs no claim: claiming,
+// confirming and recording each one cost 25 to 40 KB of Convex I/O a run (28
+// Dec 2026), and one every minute alone was past the free plan. So while
+// Convex has taken a claim of the schedule within QUIET_CHECK_MS, its
+// check runs first, and a run that finds nothing is only written down here
+// (`unrecorded`), and told to Convex when it hasn't heard for QUIET_TELL_MS.
+// One that finds something is claimed before it's sent, as ever. Past
+// QUIET_CHECK_MS (offline, or just started) it's claimed first again.
+const QUIET_TELL_MS = 10 * 60_000;
+const QUIET_CHECK_MS = 20 * 60_000;
 const runKey = (r: RanParams) => `${r.scheduleId}\n${r.lastRun.at}\n${r.lastRun.outcome}\n${r.lastRun.threadId ?? ''}`;
+const stoodFor = (r: UnrecordedRun, slot: string) => r.slot === slot || r.slots?.includes(slot) === true;
+type Outcome = NonNullable<Schedule['lastRun']>;
+type ScheduleHistory = { id: string; createdAt: string; runs: Outcome[] };
+const MAX_HISTORY = 100;
+
 // The same run: two can share a millisecond (a run now straight after one
 // that failed), so the time alone doesn't say.
 const sameRun = (a: Schedule['lastRun'], b: NonNullable<Schedule['lastRun']>) => !!a && a.at === b.at && a.outcome === b.outcome && a.threadId === b.threadId;
@@ -174,6 +187,8 @@ export type CreateScheduleParams = {
   check?: string;
   // How long it may take, in seconds; absent, a minute.
   checkTimeoutSecs?: number;
+  // Schedule.waitingFor: the thread's own work it watches. Only with threadId.
+  waitingFor?: string;
   paused?: boolean;
   createdBy?: string;
   // The saved mode `createdBy` had when the call was allowed (the RPC
@@ -224,6 +239,8 @@ export type UpdateScheduleParams = {
   checkCard?: CheckCard;
   // null: back to a minute.
   checkTimeoutSecs?: number | null;
+  // null or "" takes it off: the thread hibernates between runs again.
+  waitingFor?: string | null;
   // Who's changing it, as a ceiling (CreateScheduleParams.ceiling): a new
   // text or title, or resuming it, takes the lower of this and the one it
   // had, or none for Mike's (full). Left out, the ceiling stays as it was.
@@ -272,7 +289,6 @@ export class Scheduler {
   private unlisten?: () => void;
   // This runner, as the backend knows it (sync.runnerId and its name).
   private self: SelfRunner;
-  private screens?: { self(): ScreenInfo | undefined; other(runnerId: string, sent: ScreenInfo | undefined, lastSeenAt?: number): ScreenInfo | undefined };
   // Whether this runner has a backend to attach to at all (sync is on).
   // Without one a backend copy on disk is taken back as the runner's own.
   private syncOn: boolean;
@@ -316,7 +332,8 @@ export class Scheduler {
   private activatingLoaded = false;
   // Schedule checks (schedule-check.ts).
   private home: string;
-  private check: (p: { command: string; cwd: string; home: string; scheduleId: string; timeoutMs?: number }) => Promise<CheckResult>;
+  private check: (p: { command: string; cwd: string; home: string; scheduleId: string; timeoutMs?: number; ownerVoice?: boolean }) => Promise<CheckResult>;
+  private ownerVoice?: { listed(scheduleId: string): boolean; line(scheduleId: string, words: string[], block: string, at: number): string };
   // Local runs waiting on their check or send, so a tick doesn't start another.
   private checking = new Set<string>();
   private sending = new Set<string>();
@@ -345,6 +362,10 @@ export class Scheduler {
   // until it lands.
   private unrecorded = new Map<string, HeldRun>();
   private recording = new Set<string>();
+  // When the backend last took a run or a claim of each schedule, and a claim
+  // alone: only that says it's still there (scheduleRan takes a run of one deleted).
+  private toldAt = new Map<string, number>();
+  private claimedAt = new Map<string, number>();
   // Claims this process holds while it checks, sends and records a run, by
   // schedule (hold): renewed before they lapse, as a check can run longer
   // than a claim lasts.
@@ -352,6 +373,8 @@ export class Scheduler {
   // One file a run, so two runner processes in a handover never write over
   // each other's (a list in one file would need a lock).
   private runsDir: string;
+  // Local observations only. Never attach history to a record sent to sync.
+  private history = new Map<string, ScheduleHistory>();
 
   constructor(deps: {
     runner: ScheduleRunner;
@@ -372,22 +395,18 @@ export class Scheduler {
     outsideElsewhere?: (threadId: string) => string | undefined;
     self?: SelfRunner;
     syncOn?: boolean;
-    runCheck?: (p: { command: string; cwd: string; home: string; scheduleId: string; timeoutMs?: number }) => Promise<CheckResult>;
-    // Box mode (box-mode.ts): this runner keeps no schedules at all. Every
-    // way in that would make, change or run one throws this, and nothing
-    // here ever arms a timer, runs a check or touches schedules.json.
-    refuse?: string;
+    runCheck?: (p: { command: string; cwd: string; home: string; scheduleId: string; timeoutMs?: number; ownerVoice?: boolean }) => Promise<CheckResult>;
+    // Schedules the user listed as hearing their own voice (owner-said.ts):
+    // whether this is one, and the signed line for the words its check
+    // matched, to go under that check's output `block`.
+    ownerVoice?: { listed(scheduleId: string): boolean; line(scheduleId: string, words: string[], block: string, at: number): string };
     // Where a move of the thread has got to (moves.ts MoveState), while it's moving from here.
     moving?: (threadId: string) => string | undefined;
-    // Runner screens (screen.ts): this Mac's, and another's as its
-    // heartbeat said it (or fresher), for runners.list.
-    screens?: { self(): ScreenInfo | undefined; other(runnerId: string, sent: ScreenInfo | undefined, lastSeenAt?: number): ScreenInfo | undefined };
   }) {
-    this.screens = deps.screens;
-    this.refuse = deps.refuse;
     this.runner = deps.runner;
     this.home = deps.home;
     this.check = deps.runCheck ?? runCheck;
+    this.ownerVoice = deps.ownerVoice;
     this.self = deps.self ?? { id: 'runner', name: 'this Mac' };
     this.syncOn = deps.syncOn ?? false;
     this.elsewhere = deps.elsewhere ?? (() => false);
@@ -407,7 +426,6 @@ export class Scheduler {
     this.zone = deps.zone ?? localZone;
   }
 
-  private readonly refuse?: string;
 
   // ------------------------------------------------------------ ceilings
   //
@@ -475,7 +493,7 @@ export class Scheduler {
   }
 
   private setCeiling(rec: ScheduleRecord, ceiling: PermissionMode): void {
-    if (!rec.threadId || this.refuse) return;
+    if (!rec.threadId) return;
     this.readCeilings()[rec.id] = { createdAt: rec.createdAt, threadId: rec.threadId, ceiling };
     this.writeCeilings();
   }
@@ -614,7 +632,7 @@ export class Scheduler {
   // can't be read here yet (on a draining runner that doesn't say): it's
   // tried again later, and counts as Ask meanwhile.
   private bindOld(rec: ScheduleRecord): PermissionMode | undefined {
-    if (!rec.threadId || this.refuse || !this.mine(rec)) return undefined;
+    if (!rec.threadId || !this.mine(rec)) return undefined;
     // Only one made before this runner first bound any: one made since
     // has had its own from the start, so with none kept (the file lost)
     // it's Ask, never bound afresh at what its maker has now.
@@ -863,14 +881,16 @@ export class Scheduler {
     }
   }
 
-  // Box mode: every way to make, change or run a schedule says why not.
-  private refused(): void {
-    if (this.refuse) throw new RpcError(ErrorCode.badParams, this.refuse);
-  }
-
   start(): void {
-    if (this.refuse) return;
-    const saved = readJsonSync<{ version?: number; schedules?: ScheduleRecord[] }>(this.file);
+    const saved = readJsonSync<{ version?: number; schedules?: ScheduleRecord[]; history?: ScheduleHistory[] }>(this.file);
+    if (Array.isArray(saved?.history)) {
+      for (const entry of saved.history) {
+        if (entry && Array.isArray(entry.runs)) {
+          const runs = entry.runs.filter((r) => typeof r?.at === 'string' && typeof r.outcome === 'string').slice(0, MAX_HISTORY);
+          this.history.set(entry.id, { ...entry, runs });
+        }
+      }
+    }
     if (!saved && fs.existsSync(this.file)) this.log.error('schedules.json could not be read; starting with none', { file: this.file });
     // Version 2 is the backend's copy. With sync on it stays one (nothing is
     // sent until the backend is attached and says so); with sync turned off
@@ -885,6 +905,7 @@ export class Scheduler {
         delete s.runRequestedAt;
       }
       this.setItem(s.id, s);
+      this.rememberOutcome(s);
       // The backend's copy from last time: one missing from its first
       // snapshot now was deleted while this runner was away.
       if (copy && this.syncOn) this.shown.add(s.id);
@@ -971,7 +992,7 @@ export class Scheduler {
   // logged and tried again on the next heartbeat; meanwhile a runner still
   // on its own file keeps sending from it.
   async attach(backend: ScheduleBackend): Promise<void> {
-    if (this.refuse || this.backend || this.attaching || this.stopped) return;
+    if (this.backend || this.attaching || this.stopped) return;
     this.attaching = true;
     try {
       if (this.mode === 'local') await this.moveUp(backend);
@@ -1103,11 +1124,8 @@ export class Scheduler {
   /** runners.list: this runner first, then the backend's others by name. */
   async runners(): Promise<RunnerInfo[]> {
     const { id, name, icon, version, release, startedAt } = this.self;
-    // A runner's screen only with the experiment on here (runner-screens.ts).
-    const screens = this.screens && screensOn(this.home) ? this.screens : undefined;
-    const myScreen = screens?.self();
-    const me: RunnerInfo = { id, name, ...(icon ? { icon } : {}), online: true, self: true, ...(version ? { version } : {}), ...(release ? { release } : {}), ...(startedAt ? { startedAt } : {}), ...(myScreen ? { screen: myScreen } : {}) };
-    if (!this.backend) return withScreens(this.home, [me]);
+    const me: RunnerInfo = { id, name, ...(icon ? { icon } : {}), online: true, self: true, ...(version ? { version } : {}), ...(release ? { release } : {}), ...(startedAt ? { startedAt } : {}) };
+    if (!this.backend) return [me];
     const now = this.clock.now();
     // Only the main key lists every runner (docs/protocol/keys.md, "Runner keys"):
     // on a runner key, this runner is the only one there is.
@@ -1115,30 +1133,26 @@ export class Scheduler {
     try {
       all = await this.backend.runners();
     } catch (e) {
-      if (forbiddenText(e)) return withScreens(this.home, [me]);
+      if (forbiddenText(e)) return [me];
       throw e;
     }
     for (const r of all) this.learn(r);
     const others = all
       .filter((r) => r.id !== this.self.id && r.lastSeenAt !== undefined && now - r.lastSeenAt < FORGET_MS)
-      .map((r) => {
-        const screen = screens?.other(r.id, r.screen, r.lastSeenAt);
-        return {
-          id: r.id,
-          name: r.name,
-          ...(r.icon ? { icon: r.icon } : {}),
-          online: r.lastSeenAt !== undefined && now - r.lastSeenAt < ONLINE_MS,
-          ...(r.lastSeenAt !== undefined ? { lastSeenAt: new Date(r.lastSeenAt).toISOString() } : {}),
-          self: false,
-          ...(r.version ? { version: r.version } : {}),
-          ...(r.release ? { release: r.release } : {}),
-          ...(r.startedAt ? { startedAt: r.startedAt } : {}),
-          ...(r.draining ? { draining: true } : {}),
-          ...(screen ? { screen } : {}),
-        };
-      })
+      .map((r) => ({
+        id: r.id,
+        name: r.name,
+        ...(r.icon ? { icon: r.icon } : {}),
+        online: r.lastSeenAt !== undefined && now - r.lastSeenAt < ONLINE_MS,
+        ...(r.lastSeenAt !== undefined ? { lastSeenAt: new Date(r.lastSeenAt).toISOString() } : {}),
+        self: false,
+        ...(r.version ? { version: r.version } : {}),
+        ...(r.release ? { release: r.release } : {}),
+        ...(r.startedAt ? { startedAt: r.startedAt } : {}),
+        ...(r.draining ? { draining: true } : {}),
+      }))
       .sort((a, b) => a.name.localeCompare(b.name));
-    return withScreens(this.home, [me, ...others]);
+    return [me, ...others];
   }
 
   // An id or a name from runners.list, as an id.
@@ -1213,6 +1227,33 @@ export class Scheduler {
       if (cwd) out.push({ command: rec.check, cwd });
     }
     return out;
+  }
+
+  private rememberOutcome(rec: ScheduleRecord): Outcome[] {
+    const previous = this.history.get(rec.id);
+    const runs = previous?.createdAt === rec.createdAt ? previous.runs : [];
+    const latest = rec.lastRun;
+    if (latest && typeof latest.at === 'string' && !runs.some((r) => sameRun(r, latest))) {
+      runs.unshift({ ...latest, ...(typeof latest.note === 'string' ? { note: latest.note.slice(0, 1024) } : {}) });
+      runs.sort((a, b) => b.at.localeCompare(a.at));
+      if (runs.length > MAX_HISTORY) runs.length = MAX_HISTORY;
+    }
+    if (runs.length) this.history.set(rec.id, { id: rec.id, createdAt: rec.createdAt, runs });
+    else this.history.delete(rec.id);
+    return runs;
+  }
+
+  listHistory(id: string): Outcome[] {
+    const rec = this.mustGet(id);
+    return [...this.rememberOutcome(rec)];
+  }
+
+  // Until timers can wake a stopped machine, leave the runner hosting
+  // scheduled work up. A check in flight also needs to finish its receipt.
+  busyForSleep(): boolean {
+    if (this.inFlight.size || this.runningNow.size) return true;
+    for (const rec of this.items.values()) if (!rec.paused && !rec.finishedAt && this.mine(rec)) return true;
+    return false;
   }
 
   list(threadId?: string): Schedule[] {
@@ -1324,7 +1365,6 @@ export class Scheduler {
   // ------------------------------------------------------------ mutations
 
   async create(p: CreateScheduleParams): Promise<Schedule> {
-    this.refused();
     const text = p.text?.trim();
     if (!text) throw bad('text is required');
     if ((p.cron === undefined) === (p.at === undefined)) throw bad('Give either at (once) or cron (repeating).');
@@ -1332,7 +1372,7 @@ export class Scheduler {
     const away = runnerId !== this.self.id;
     if (p.accountId && p.poolId) throw bad('Give accountId or poolId, not both: a pool picks the login.');
     if (p.provider && !p.poolId) throw bad('provider is for a schedule with a poolId: a login has its own.');
-    if (p.modelFallback && (p.threadId || !p.poolId || !p.model?.trim())) throw bad('modelFallback needs a named pool and model on a new-thread schedule.');
+    if (p.modelFallback !== undefined && (p.threadId || !p.poolId || !p.model?.trim())) throw bad('modelFallback needs a named pool and model on a new-thread schedule.');
     if (away && p.threadId) throw bad("A schedule that sends to a thread runs on that thread's runner; leave runnerId out.");
     if (p.threadId && p.starThreads) throw bad("starThreads is for a schedule that starts a new thread each time; star the thread itself instead.");
     const now = this.iso();
@@ -1373,9 +1413,10 @@ export class Scheduler {
       if (p.permissionMode) rec.permissionMode = p.permissionMode;
       if (p.starThreads) rec.starThreads = true;
     }
-    if (p.modelFallback) rec.modelFallback = true;
+    if (p.modelFallback !== undefined) rec.modelFallback = p.modelFallback;
     if (p.check?.trim()) rec.check = checkedCheck(p.check);
     if (p.checkTimeoutSecs !== undefined) rec.checkTimeoutSecs = checkedTimeout(p.checkTimeoutSecs);
+    if (p.waitingFor?.trim()) rec.waitingFor = checkedWork(p.waitingFor, rec.threadId);
     if (p.createdBy) rec.createdBy = p.createdBy;
     if (this.mode === 'backend') rec.runnerId = runnerId;
     // The thread that asked still has the access the call was allowed
@@ -1443,7 +1484,6 @@ export class Scheduler {
   private updating: Promise<unknown> = Promise.resolve();
 
   update(p: UpdateScheduleParams): Promise<Schedule> {
-    if (this.refuse) return Promise.reject(new RpcError(ErrorCode.badParams, this.refuse));
     return this.serialize(() => this.updateNow(p));
   }
 
@@ -1510,6 +1550,10 @@ export class Scheduler {
       if (p.checkTimeoutSecs === null) delete rec.checkTimeoutSecs;
       else rec.checkTimeoutSecs = checkedTimeout(p.checkTimeoutSecs);
     }
+    if (p.waitingFor !== undefined) {
+      if (p.waitingFor?.trim()) rec.waitingFor = checkedWork(p.waitingFor, rec.threadId);
+      else delete rec.waitingFor;
+    }
     if (!rec.threadId) {
       if (p.cwd !== undefined) rec.cwd = away ? p.cwd.trim() || undefined : this.checkedFolder(p.cwd);
       if (rec.cwd === undefined) delete rec.cwd;
@@ -1537,9 +1581,9 @@ export class Scheduler {
         if (p.provider) throw bad('provider is for a schedule with a poolId: a login has its own.');
         delete rec.provider;
       }
-      if (p.modelFallback && (!rec.poolId || !rec.model?.trim())) throw bad('modelFallback needs a named pool and model on a new-thread schedule.');
-      if (p.modelFallback === true) rec.modelFallback = true;
-      else if (p.modelFallback === false || !rec.poolId || !rec.model?.trim()) delete rec.modelFallback;
+      if (p.modelFallback !== undefined && (!rec.poolId || !rec.model?.trim())) throw bad('modelFallback needs a named pool and model on a new-thread schedule.');
+      if (!rec.poolId || !rec.model?.trim()) delete rec.modelFallback;
+      else if (p.modelFallback !== undefined) rec.modelFallback = p.modelFallback;
       if (p.effort !== undefined) setOrDelete(rec, 'effort', p.effort);
       if (p.permissionMode !== undefined) rec.permissionMode = p.permissionMode;
       if (p.starThreads === true) rec.starThreads = true;
@@ -1598,7 +1642,6 @@ export class Scheduler {
 
   delete(scheduleId: string, expectedAuthority?: string): Promise<Record<string, never>> {
     return this.serialize(async () => {
-      this.refused();
       const rec = this.mustGet(scheduleId);
       this.checkAuthority(rec, expectedAuthority);
       if (rec.threadId && this.mine(rec)) this.refusePacked(rec.threadId);
@@ -1656,7 +1699,6 @@ export class Scheduler {
   // schedule's own. Left out, Mike (full), as from the app or tb; the RPC
   // gate says a thread's own.
   async runNow(scheduleId: string, by: PermissionMode = 'full', expectedAuthority?: string): Promise<{ schedule: Schedule; threadId?: string; turnId?: string; queued?: boolean }> {
-    this.refused();
     if (this.runningNow.has(scheduleId)) throw new RpcError(ErrorCode.busy, 'This schedule is already being run; try again in a moment.');
     this.runningNow.add(scheduleId);
     try {
@@ -1689,7 +1731,10 @@ export class Scheduler {
     }
     this.notMidCheck(rec);
     const res = await this.send(rec, true, this.keptFor(rec), undefined, by);
-    if (res.outcome !== 'sent') throw new RpcError(ErrorCode.other, res.note ?? "Couldn't run it.");
+    if (res.outcome !== 'sent') {
+      this.changed();
+      throw new RpcError(ErrorCode.other, res.note ?? "Couldn't run it.");
+    }
     // A one-off run now has used its time: that slot isn't due again.
     const slot = rec.at ? rec.nextRunAt : undefined;
     if (this.mode === 'local') this.completeLocal(rec, rec.at ?? rec.nextRunAt, true);
@@ -1704,9 +1749,9 @@ export class Scheduler {
   // stays sent; one the backend can't be told of yet is written down first
   // and tried again until it lands (`unrecorded` says why).
   // `slot`: the nextRunAt a due run was claimed at.
-  private async recordRun(rec: ScheduleRecord, sent: boolean, request?: string, slot?: string): Promise<void> {
+  private async recordRun(rec: ScheduleRecord, sent: boolean, request?: string, slot?: string, quiet = false): Promise<void> {
     if (!this.backend || !rec.lastRun) return;
-    const run: UnrecordedRun = {
+    const run: HeldRun = {
       scheduleId: rec.id,
       lastRun: { ...rec.lastRun },
       sent,
@@ -1716,33 +1761,82 @@ export class Scheduler {
       ...(rec.finishedAt && rec.at ? { expectAt: rec.at } : {}),
       ...(request ? { request } : {}),
       since: this.clock.now(),
+      createdAt: rec.createdAt,
       ...(slot ? { slot } : {}),
     };
+    // One of no slot, while an edit waits for a run before it to be told: the
+    // next time it has is the slot that ran, so it says nothing of the time.
+    const waiting = slot ? undefined : [...this.unrecorded.values()].find((r) => r.scheduleId === rec.id && this.unsettled(r));
+    if (waiting) run.expectUpdatedAt = waiting.expectUpdatedAt;
+    else if (!quiet) {
+      // And the slots of quiet ones before it: told right after them, its later
+      // lastRun has them forgotten, and an edit not heard of here yet would
+      // leave their slot due again with nothing to say it ran.
+      const slots = [...this.unrecorded.values()].filter((r) => r.scheduleId === rec.id && r.quiet !== undefined && r.slot).flatMap((r) => r.slots ?? [r.slot!]);
+      if (slots.length) run.slots = [...new Set([...slots, ...(slot ? [slot] : [])])];
+    }
+    const before = quiet ? this.keepQuiet(run) : [];
     this.unrecorded.set(runKey(run), run);
     // On disk before it's sent: if this process goes before the backend
     // answers, the next one still knows the run happened.
-    this.saveRun(run);
+    // Those it stands for go only then, or a crash between loses their slots.
+    if (this.saveRun(run)) for (const key of before) this.forgetRun(key);
     await this.recordRuns(rec.id);
   }
 
+  // A run that found nothing waits to be told (QUIET_TELL_MS), and takes the
+  // place of the one waiting before it: the backend only needs the last, from
+  // the slot its row still says. Says which it stands for.
+  private keepQuiet(run: HeldRun): string[] {
+    const before: string[] = [];
+    const slots: string[] = [];
+    run.quiet = (this.toldAt.get(run.scheduleId) ?? -Infinity) + QUIET_TELL_MS;
+    for (const [key, r] of [...this.unrecorded]) {
+      if (r.scheduleId !== run.scheduleId || r.quiet === undefined || r.acked || r.tries || r.retriedFor !== undefined || r.expectUpdatedAt !== run.expectUpdatedAt || this.recording.has(key)) continue;
+      if (r.slot) slots.push(...(r.slots ?? [r.slot]));
+      before.push(key);
+    }
+    if (run.slot && slots.length) {
+      run.slots = [...new Set([...slots, run.slot])];
+      run.slot = run.slots[0]!;
+    }
+    return before;
+  }
+
+  // Convex has an older slot than this runner while one waits, and refuses a
+  // claim of the next: false when it couldn't be told.
+  private async tellQuiet(scheduleId: string): Promise<boolean> {
+    const waiting = () => [...this.unrecorded.values()].some((r) => r.scheduleId === scheduleId && r.quiet !== undefined && !r.acked);
+    if (waiting()) await this.recordRuns(scheduleId, true);
+    return !waiting();
+  }
+
   // Tells the backend about a schedule's unrecorded runs, oldest first,
-  // stopping at the first that fails (tried again next tick).
-  private async recordRuns(scheduleId: string): Promise<void> {
+  // stopping at the first that fails (tried again next tick). A quiet one
+  // waits its time, unless something after it is to be told (`all`).
+  private async recordRuns(scheduleId: string, all = false): Promise<void> {
     const backend = this.backend;
     if (!backend) return;
     for (const [key, run] of [...this.unrecorded]) {
-      if (run.scheduleId !== scheduleId || run.acked) continue;
+      if (run.scheduleId !== scheduleId) continue;
+      if (run.acked) {
+        if (this.unsettled(run)) return;
+        continue;
+      }
+      if (!all && run.quiet !== undefined && run.quiet > this.clock.now() && ![...this.unrecorded.values()].some((r) => r.scheduleId === scheduleId && r.quiet === undefined && !r.acked)) continue;
       // Already being told (a run now while a tick is at it): in order, so
       // the rest wait for it too.
       if (this.recording.has(key)) return;
       this.recording.add(key);
+      const { since: _s, slot: _sl, slots: _ss, createdAt: _c, tries: _t, warned: _w, acked: _a, retriedFor: _rf, quiet: _q, ...p } = run;
       try {
-        const { since: _s, slot: _sl, tries: _t, warned: _w, acked: _a, retriedFor: _rf, ...p } = run;
         await backend.ran(p);
+        this.toldAt.set(scheduleId, this.clock.now());
         // A yes for what was sent: if an edit came in meanwhile and the run
         // took its updatedAt (overlayUnrecorded), it's told again with that.
         if (run.expectUpdatedAt === p.expectUpdatedAt) run.acked = true;
         if (run.tries) this.log.info('recorded a schedule run in the backend after retrying', { scheduleId, tries: run.tries });
+        if (!run.acked || this.unsettled(run)) return;
       } catch (e) {
         run.tries = (run.tries ?? 0) + 1;
         const late = this.clock.now() - run.since > UNRECORDED_WARN_MS;
@@ -1757,6 +1851,14 @@ export class Scheduler {
     }
   }
 
+  // Edited since, and the row still says a slot it stands for: it's told
+  // again with the edit's updatedAt before any run after it is. A later
+  // lastRun in the row has it forgotten, and its slot would be due again.
+  private unsettled(run: HeldRun): boolean {
+    const rec = this.items.get(run.scheduleId);
+    return rec?.nextRunAt !== undefined && !rec.paused && rec.updatedAt !== run.expectUpdatedAt && stoodFor(run, rec.nextRunAt);
+  }
+
   // Each unrecorded run laid over its row as the backend will have it once
   // told: its last run, its count and its next time, so the row a
   // subscription (or the next runner) brings back doesn't make it due again.
@@ -1769,12 +1871,12 @@ export class Scheduler {
   private overlayUnrecorded(): void {
     for (const [key, run] of [...this.unrecorded]) {
       const rec = this.items.get(run.scheduleId);
-      if (!rec || !this.mine(rec) || (rec.lastRun && rec.lastRun.at > run.lastRun.at)) {
+      if (!rec || !this.mine(rec) || (run.createdAt !== undefined && run.createdAt !== rec.createdAt) || (rec.lastRun && rec.lastRun.at > run.lastRun.at)) {
         this.forgetRun(key);
         continue;
       }
       const recorded = sameRun(rec.lastRun, run.lastRun);
-      const stale = run.slot !== undefined && rec.nextRunAt === run.slot && !rec.paused;
+      const stale = rec.nextRunAt !== undefined && stoodFor(run, rec.nextRunAt) && !rec.paused;
       // If we already retried this recorded run against the row's current
       // `updatedAt` and the backend kept `nextRunAt` on `run.slot`, the backend
       // deliberately preserved a same-time rearm: forget the superseded run so
@@ -1785,6 +1887,12 @@ export class Scheduler {
         continue;
       }
       if (stale && rec.updatedAt !== run.expectUpdatedAt) {
+        // Nothing to wait for now, if it was a quiet one.
+        if (run.quiet !== undefined) run.quiet = 0;
+      }
+      // Only once the backend has it: told first as it was, so the backend can
+      // tell a rearm at the same time from a rename (postRearm).
+      if (stale && rec.updatedAt !== run.expectUpdatedAt && (recorded || run.acked)) {
         run.expectUpdatedAt = rec.updatedAt;
         run.retriedFor = rec.updatedAt;
         run.acked = false;
@@ -1807,7 +1915,7 @@ export class Scheduler {
   // Whether this slot of a schedule has already run here, waiting to be
   // recorded: it's never claimed again.
   private slotRan(scheduleId: string, slot: string): boolean {
-    for (const r of this.unrecorded.values()) if (r.scheduleId === scheduleId && r.slot === slot) return true;
+    for (const r of this.unrecorded.values()) if (r.scheduleId === scheduleId && stoodFor(r, slot)) return true;
     return false;
   }
 
@@ -1899,14 +2007,16 @@ export class Scheduler {
     return path.join(this.runsDir, `${crypto.createHash('sha256').update(key).digest('hex').slice(0, 32)}.json`);
   }
 
-  private saveRun(run: HeldRun): void {
-    const { tries: _t, warned: _w, acked: _a, ...r } = run;
+  private saveRun(run: HeldRun): boolean {
+    const { tries: _t, warned: _w, acked: _a, quiet: _q, ...r } = run;
     try {
       fs.mkdirSync(this.runsDir, { recursive: true });
       atomicWriteFileSync(this.runFile(runKey(r)), `${JSON.stringify(r)}\n`);
+      return true;
     } catch (e) {
       // Still held here, so this process won't send it again.
       this.log.warn('could not save a schedule run waiting to be recorded', { scheduleId: r.scheduleId, error: String(e) });
+      return false;
     }
   }
 
@@ -1931,7 +2041,6 @@ export class Scheduler {
   // ------------------------------------------------------------------ runs
 
   private tick(): void {
-    if (this.refuse) return;
     // Left by a process that stopped before it checked them, another
     // runner's included (that one can't check them): settled now.
     this.loadActivating();
@@ -1995,7 +2104,7 @@ export class Scheduler {
       if (live.at === slot) this.finish(live);
       return;
     }
-    if (live.nextRunAt === slot && !manual) this.plan(live);
+    if (live.nextRunAt === slot && !manual) this.planAfterRun(live);
   }
 
   // The backend's version of tick: the same runs, each taken with a claim
@@ -2003,7 +2112,6 @@ export class Scheduler {
   // schedules.run requests other runners left for ours. Nothing is sent
   // until the backend is attached.
   private async backendTick(): Promise<void> {
-    if (this.refuse) return;
     this.timer?.cancel();
     this.timer = undefined;
     if (this.stopped) return;
@@ -2020,7 +2128,7 @@ export class Scheduler {
       for (const row of [...this.items.values()]) {
         let rec = row;
         if (!this.mine(rec)) continue;
-        if (this.dispatching.has(rec.id) || this.sending.has(rec.id)) continue;
+        if (this.dispatching.has(rec.id) || this.sending.has(rec.id) || this.runningNow.has(rec.id)) continue;
         if (rec.finishedAt && now - Date.parse(rec.finishedAt) > KEEP_FINISHED_MS) {
           await backend.remove(rec.id).catch(() => {});
           this.deleteItem(rec.id);
@@ -2037,15 +2145,47 @@ export class Scheduler {
           }
           await this.runRequested(backend, rec);
         }
+        // As it is now: the ones before it, and its own above, take a while.
+        const current = this.items.get(rec.id);
+        if (!current || !this.mine(current) || this.runningNow.has(rec.id)) continue;
+        rec = current;
         if (rec.paused || !rec.nextRunAt || Date.parse(rec.nextRunAt) > now) continue;
         if (this.frozenForMove(rec.threadId) || this.stillActivating(rec)) continue;
-        if (this.slotRan(rec.id, rec.nextRunAt) || this.ranElsewhere(rec.id, (r) => r.slot === rec.nextRunAt)) continue;
+        if (this.slotRan(rec.id, rec.nextRunAt) || this.ranElsewhere(rec.id, (r) => stoodFor(r, rec.nextRunAt!))) continue;
         const due = rec.nextRunAt;
+        // What the check runs as: the record can change in place while it
+        // runs and while the claim is confirmed below, and its result is
+        // only for that command in that folder (Codex's review).
+        const checkedAs = { command: rec.check, folder: rec.check ? this.checkFolder(rec) : undefined };
+        let early: Awaited<ReturnType<Scheduler['checked']>>;
+        if (rec.check && now - (this.claimedAt.get(rec.id) ?? -Infinity) <= QUIET_CHECK_MS) {
+          // Handed over while the ones before it waited: the next runner's to check.
+          if (this.stopped) return;
+          early = await this.checked(rec);
+          if (this.stopped) continue;
+          // As it is now (stillClaimed says why), and nothing is held to let go of.
+          const after = this.items.get(rec.id);
+          if (early === 'later' || !after || !this.mine(after) || after.createdAt !== rec.createdAt || after.paused || after.finishedAt || after.nextRunAt !== due) continue;
+          if (this.runningNow.has(rec.id) || this.frozenForMove(after.threadId)) continue;
+          if (after.check !== checkedAs.command || this.checkFolder(after) !== checkedAs.folder) continue;
+          rec = after;
+          if (early && 'skip' in early) {
+            await this.send(rec, false, early);
+            if (rec.at) this.finish(rec);
+            else this.planAfterRun(rec);
+            await this.recordRun(rec, false, undefined, due, !rec.at);
+            continue;
+          }
+          // To be sent. What the check printed is kept until it is.
+        }
+        if (!(await this.tellQuiet(rec.id)) || this.stopped) continue;
         const claimed = await backend.claim(rec.id, 'due', due).catch((e) => {
           this.log.warn('could not claim a schedule run', { scheduleId: rec.id, error: String(e) });
           return false;
         });
         if (!claimed || this.stopped) continue;
+        this.claimedAt.set(rec.id, this.clock.now());
+        this.toldAt.set(rec.id, this.clock.now());
         this.hold(backend, rec.id, 'due', due);
         // The record as it is now: the subscription may have brought a
         // newer one (its check changed) or none (deleted, maybe by another
@@ -2053,11 +2193,11 @@ export class Scheduler {
         const fresh = this.stillDue(backend, rec, due);
         if (!fresh) continue;
         rec = fresh;
-        // What the check runs as: the record can change in place while it
-        // runs and while the claim is confirmed below, and its result is
-        // only for that command in that folder (Codex's review).
-        const checkedAs = { command: rec.check, folder: rec.check ? this.checkFolder(rec) : undefined };
-        const checked = await this.checked(rec);
+        if (!early) {
+          checkedAs.command = rec.check;
+          checkedAs.folder = rec.check ? this.checkFolder(rec) : undefined;
+        }
+        const checked = early ?? (await this.checked(rec));
         if (this.stopped) continue;
         const after = this.stillDue(backend, rec, due);
         if (!after) continue;
@@ -2088,6 +2228,11 @@ export class Scheduler {
           await this.release(backend, rec.id);
           continue;
         }
+        // Run now took what it printed while this waited, or is about to: checked afresh next look.
+        if (this.sending.has(rec.id) || this.runningNow.has(rec.id) || (checked && 'extra' in checked && this.wasDelivered(rec.id, checked))) {
+          await this.release(backend, rec.id);
+          continue;
+        }
         rec = sending;
         if (rec.threadId && this.elsewhere(rec.threadId)) {
           this.dispatching.add(rec.id);
@@ -2097,7 +2242,7 @@ export class Scheduler {
               return;
             }
             if (rec.at) this.finish(rec);
-            else this.plan(rec);
+            else this.planAfterRun(rec);
             await this.recordRun(rec, res.outcome === 'sent', undefined, slot);
             this.changed();
           }).catch((e) => this.log.warn('could not finish a scheduled send to the old runner', { scheduleId: rec.id, error: String(e) }))
@@ -2110,7 +2255,7 @@ export class Scheduler {
           continue;
         }
         if (rec.at) this.finish(rec);
-        else this.plan(rec);
+        else this.planAfterRun(rec);
         await this.recordRun(rec, res.outcome === 'sent', undefined, slot);
       }
       this.changed();
@@ -2241,7 +2386,7 @@ export class Scheduler {
     // refused the send, or the runner stopped mid-check): send that rather
     // than asking again, as a check that keeps state won't print it twice.
     const command = rec.check;
-    const id = rec.id;
+    const { id, createdAt } = rec;
     const timeoutMs = checkLimitMs(rec.checkTimeoutSecs);
     const kept = this.keptFor(rec);
     if (kept) return kept;
@@ -2259,16 +2404,20 @@ export class Scheduler {
     } catch {
       // It still runs; another process just can't see it is.
     }
-    const run = this.check({ command, cwd, home: this.home, scheduleId: id, timeoutMs })
+    // Listed now, as the check begins: one added to the list while it runs
+    // isn't vouched for until its next run.
+    const ownerVoice = this.ownerVoice?.listed(id) === true;
+    const run = this.check({ command, cwd, home: this.home, scheduleId: id, timeoutMs, ...(ownerVoice ? { ownerVoice } : {}) })
       .catch((e: unknown) => ({ ok: false as const, output: '', why: String(e) }))
       .then((r) => {
-        const out = checkOutcome(r);
+        const out = checkOutcome(r, ownerVoice ? (words, block) => this.ownerVoice!.line(id, words, block, this.clock.now()) : undefined);
         // Deleted meanwhile: nothing to send it with.
         const now = this.items.get(id);
-        if (!now) return 'later' as const;
+        // Another put in under its id: what this printed isn't the new one's.
+        if (!now || now.createdAt !== createdAt) return 'later' as const;
         let res: typeof out | Carried = out;
         if ('extra' in out) {
-          const kept = { check: command, at: this.iso(), extra: out.extra, cwd };
+          const kept = { check: command, at: this.iso(), extra: out.extra, cwd, createdAt };
           try {
             keepCheck(this.home, id, kept);
           } catch (e) {
@@ -2354,6 +2503,10 @@ export class Scheduler {
     return { extra: why ? `\n\nIts check wasn't run: ${why}` : HELD_EXTRA, held: hash };
   }
 
+  private wasDelivered(id: string, c: { check?: string; kept?: string }): boolean {
+    return this.delivered.has(`${id}\n${c.check}\n${c.kept}`);
+  }
+
   // Run now doesn't run the check, but sends what it kept and no thread
   // has seen, rather than leaving it to a next run a one-off won't have.
   private keptFor(rec: ScheduleRecord): Carried | undefined {
@@ -2363,6 +2516,8 @@ export class Scheduler {
     // What it printed in another folder isn't this run's (the schedule was
     // moved since): it's checked afresh where it is now (Codex's review).
     if (kept.cwd !== undefined && kept.cwd !== this.checkFolder(rec)) return undefined;
+    // Nor what one before it under its id printed, kept by a runner on its way out.
+    if (kept.createdAt !== undefined && kept.createdAt !== rec.createdAt) return undefined;
     return { extra: kept.extra, kept: kept.at, check: kept.check };
   }
 
@@ -2438,7 +2593,7 @@ export class Scheduler {
     const at = this.iso();
     // Only the generated suffix carries new check data, never quoted text
     // in the reminder body. Held notices are delivered only once as well.
-    const preserve = Boolean(checked && 'extra' in checked && (checked.held || checked.extra.endsWith('\n```')));
+    const preserve = Boolean(checked && 'extra' in checked && (checked.held || withoutOwnerSaid(checked.extra).endsWith('\n```')));
     const text = `[Scheduled: "${rec.title}", ${this.whenText(rec)}]\n\n${rec.text}${checked && 'extra' in checked ? checked.extra : ''}`;
     const record = (outcome: 'sent' | 'skipped' | 'failed', threadId?: string, note?: string) => {
       rec.lastRun = { at, outcome, ...(threadId ? { threadId } : {}), ...(note ? { note } : {}) };
@@ -2591,8 +2746,19 @@ export class Scheduler {
       rec.nextRunAt = rec.at;
       return;
     }
-    const t = nextRun(parseCron(rec.cron!), this.clock.now(), rec.timezone ?? this.zone());
-    if (t !== undefined) rec.nextRunAt = new Date(t).toISOString();
+    const nextMs = nextRun(parseCron(rec.cron ?? ''), this.clock.now(), rec.timezone ?? this.zone());
+    if (nextMs !== undefined) rec.nextRunAt = new Date(nextMs).toISOString();
+  }
+
+  // A synced repeat rule or time zone can come back redacted. Only
+  // tolerate that after a run, so an edit or resume still reports it.
+  private planAfterRun(rec: ScheduleRecord): void {
+    try {
+      this.plan(rec);
+    } catch {
+      // plan cleared nextRunAt. The run can now be recorded once.
+      this.log.warn('Cannot schedule another run until the repeat rule or time zone is corrected', { scheduleId: rec.id });
+    }
   }
 
   private finish(rec: ScheduleRecord): void {
@@ -2633,7 +2799,10 @@ export class Scheduler {
     const stored = [...this.items.values()];
     const version = this.mode === 'backend' ? 2 : 1;
     try {
-      atomicWriteFileSync(this.file, `${JSON.stringify({ version, schedules: stored }, null, 2)}\n`);
+      for (const id of this.history.keys()) if (!this.items.has(id)) this.history.delete(id);
+      for (const rec of stored) this.rememberOutcome(rec);
+      const history = [...this.history.values()];
+      atomicWriteFileSync(this.file, `${JSON.stringify({ version, schedules: stored, history }, null, 2)}\n`);
       this.saveFailed = false;
     } catch (e) {
       // Said once until it saves, as it reaches Sentry.
@@ -2744,6 +2913,13 @@ function checkedTimeout(secs: number): number {
   return secs;
 }
 
+// Drawn after "Waiting for" on a row and a card: one short line.
+const MAX_WORK_CHARS = 60;
+function checkedWork(what: string, threadId: string | undefined): string {
+  if (!threadId) throw bad('waitingFor is for a schedule that messages a thread waiting on its own work.');
+  return cutSafely(what.replace(/\s+/g, ' ').trim().replace(/^waiting for /i, '').replace(/[.…]+$/, ''), MAX_WORK_CHARS, '…');
+}
+
 function checkedCheck(command: string): string {
   const c = command.trim();
   if (c.length > MAX_CHECK_CHARS) throw bad(`check must be at most ${MAX_CHECK_CHARS} characters`);
@@ -2759,6 +2935,7 @@ function setOrDelete<K extends 'model' | 'effort'>(rec: ScheduleRecord, key: K, 
 
 export function scheduleMethods(s: Scheduler): Record<string, (p: Record<string, unknown>) => unknown> {
   return {
+    'schedules.history': (p) => ({ runs: s.listHistory(reqStr(p, 'scheduleId')) }),
     'schedules.list': (p) => ({ schedules: s.list(str(p, 'threadId')) }),
     'runners.list': async () => ({ runners: await s.runners() }),
     'schedules.create': async (p) => ({
@@ -2781,6 +2958,7 @@ export function scheduleMethods(s: Scheduler): Record<string, (p: Record<string,
         check: str(p, 'check'),
         ...checkCardOf(p),
         checkTimeoutSecs: num(p, 'checkTimeoutSecs'),
+        waitingFor: str(p, 'waitingFor'),
         paused: bool(p, 'paused'),
         createdBy: str(p, 'createdBy'),
         ...outsideParam(p),
@@ -2814,6 +2992,7 @@ export function scheduleMethods(s: Scheduler): Record<string, (p: Record<string,
       if (p.ifCheck !== undefined) upd.ifCheck = reqStr(p, 'ifCheck');
       if (p.expectedAuthority !== undefined) upd.expectedAuthority = reqStr(p, 'expectedAuthority');
       if (p.checkTimeoutSecs !== undefined) upd.checkTimeoutSecs = p.checkTimeoutSecs === null ? null : num(p, 'checkTimeoutSecs');
+      if (p.waitingFor !== undefined) upd.waitingFor = p.waitingFor === null ? null : str(p, 'waitingFor');
       // The changing thread, as the RPC gate stamps it; left out, Mike.
       if (p.by !== undefined) upd.by = reqStr(p, 'by');
       Object.assign(upd, outsideParam(p));

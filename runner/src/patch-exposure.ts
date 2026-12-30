@@ -1,25 +1,27 @@
-// When an agent below Full access could have written a patch folder with
-// nothing to stop it (docs/protocol/trust.md, "Trusting a repo's patches").
+// When an agent below Full access could have written a `.threadbear` folder
+// with nothing to stop it (docs/protocol/trust.md, "Trusting a repo's worktree
+// setup").
 //
-// A trusted repo's patches load as they are, later versions too, like an
-// installed extension. What keeps that safe is that a thread on Ask, Auto or
-// Plan can't write a `.threadbear` folder: Claude's sandbox denies it on a
-// Mac, and the runner refuses an edit tool's write there for every agent.
-// Where that can't hold, the runner notes the time instead, and a patch file
-// changed in that time asks again rather than loading:
+// A trusted repo's worktree.json counts as it is, later versions too. The
+// runner refuses an edit tool's write to a
+// `.threadbear` folder below Full access for every agent, and in Auto
+// Claude's classifier is told not to write one (auto-mode-rules.ts).
+// Where more could write one, the runner notes the time, and a folder
+// changed in that time waits for you again:
 //
-// - Claude's Edit, Write and NotebookEdit run in the CLI, outside its
-//   sandbox, so a link swapped between the runner's check and the write
-//   could still land one in a patch folder: each such call below Full
-//   access is a window, from the check to its result.
-// - On Linux the sandbox only takes exact paths, so a `.threadbear` folder
-//   made somewhere new (a fresh worktree of a trusted repo) isn't covered,
-//   and Windows has no sandbox at all: there a whole session below Full
-//   access is a window, from its start (or its switch down) to its end.
+// - Claude's Edit, Write and NotebookEdit below Full access, as a link
+//   swapped between the runner's check and the write could still land one
+//   in one: each such call, from the check to its result.
+// - On Linux and Windows, a Claude session below Full access as a whole,
+//   from its start (or its switch down) to its end, as they always were.
+//   Not on a Mac, where these windows were kept short when Claude's
+//   sandbox covered its shell: since that went (Mike, 17 Dec 2026) a shell
+//   below Full on a Mac can write one without a window noticing,
+//   part of the same-user gap SECURITY.md accepts.
 // - Codex's extra filesystem access, when you allow it for a turn: the turn.
 //
 // A file's ctime is when its bytes or name last changed, and nothing but the
-// kernel sets it on a Mac or Linux, so a patch folder entry whose ctime falls
+// kernel sets it on a Mac or Linux, so an entry of the folder whose ctime falls
 // in a window was changed while such an agent could have done it. Windows
 // lets a program set it, so there the runner compares the folder's bytes
 // with what it last saw instead (patch-trust.ts).
@@ -33,7 +35,7 @@ import { atomicWriteFileSync } from './fsutil.ts';
 // A file's ctime and the runner's clock are the same clock, but a write can
 // land a little after the tool's result is read, and a coarse disk rounds.
 export const EXPOSURE_SLACK_MS = 2000;
-// Windows older than this are forgotten (a patch folder first looked at
+// Windows older than this are forgotten (a .threadbear first looked at
 // later than that, untouched since, isn't held).
 const EXPOSURE_KEPT_MS = 90 * 24 * 60 * 60 * 1000;
 const MAX_WINDOWS = 5000;
@@ -258,9 +260,11 @@ export function setExposure(e: Exposure): Exposure {
   return was;
 }
 
-// What a session below Full access opens on this platform: a window for
-// each edit tool call (a Mac, where the sandbox covers its shell), or for
-// the whole session (Linux and Windows, where it can't, or doesn't).
+// Whether a Claude session below Full access is a window as a whole on this
+// platform (Linux and Windows), or only its edit tool calls are (a Mac).
+// How strict this is didn't change when Threadbear stopped sending Claude
+// a sandbox (Mike, 17 Dec 2026): a whole-session window on a Mac would hold
+// every ordinary patch change while any restricted CLI sat warm.
 export function sessionExposed(platform: NodeJS.Platform = process.platform): boolean {
   return platform !== 'darwin';
 }

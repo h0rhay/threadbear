@@ -7,7 +7,7 @@
 // Times that depend on the calendar take a `DateTime` in the time zone to use
 // (the Mac's own in the app, a fixed one in the tests), as the Swift functions
 // take a `Calendar`.
-use crate::inbox::{parse_ms, BackgroundTask, ThreadSummary};
+use crate::inbox::{parse_ms, BackgroundTask, JobIs, ThreadSummary};
 use chrono::{DateTime, Datelike, Duration, TimeZone, Timelike};
 use serde::Deserialize;
 
@@ -172,32 +172,8 @@ impl RowAction {
         !(self == RowAction::Delete && t.is_remote())
     }
 
-    /// `enabled`, knowing whether the thread is on a virtual runner
-    /// (`RemoteRunner.box`): an archived one of those can be deleted from
-    /// here, as there's no Mac to delete it on. The backend deletes its
-    /// save, any kept machine and its rows (convex/boxes.ts deleteThread).
-    pub fn enabled_on(self, t: &ThreadSummary, on_box: bool) -> bool {
-        self.enabled(t) || (self == RowAction::Delete && on_box)
-    }
-
-    /// `tip`, knowing whether the thread is on a virtual runner
-    /// (`RemoteRunner.box`).
-    pub fn tip_on(self, t: &ThreadSummary, on_box: bool) -> &'static str {
-        if self == RowAction::Delete && on_box {
-            return "Delete chat…";
-        }
-        self.tip(t)
-    }
-
-    /// What the dialog says Delete does: a virtual runner's thread has no
-    /// trash to go to.
-    pub fn delete_warning(on_box: bool) -> &'static str {
-        if on_box {
-            "This removes the chat, its saved copy and its cloud machine. It can't be undone."
-        } else {
-            "This removes the chat from Threadbear and moves it to the runner's trash. It can't be undone in the app."
-        }
-    }
+    /// What the dialog says Delete does.
+    pub const DELETE_WARNING: &'static str = "This removes the chat from Threadbear and moves it to the runner's trash. It can't be undone in the app.";
 
     /// Its SF Symbol, which `gpui/src/icons.rs` maps to the bundled icon.
     pub fn symbol(self, t: &ThreadSummary) -> &'static str {
@@ -288,6 +264,8 @@ struct StartedBy {
 
 /// The line under the title of a thread Mike didn't start: a symbol for who
 /// started it, then its place, who and why in the tooltip (`ThreadByline`).
+/// Open Anything puts the same symbol where a thread's icon goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Byline {
     pub symbol: String,
     pub tip: String,
@@ -322,6 +300,9 @@ pub fn byline(t: &ThreadSummary) -> Option<Byline> {
         "librarian" => from.map_or("Started by the librarian".to_string(), |f| {
             format!("Started by the librarian, from: {f}")
         }),
+        // A schedule's thread from before they carried a label has none.
+        "schedule" if started.label.is_empty() => "Started by a schedule".to_string(),
+        _ if started.label.is_empty() => "Started by a tool".to_string(),
         _ => format!("Started by {}", started.label),
     };
     let tip = match started.why.filter(|w| !w.is_empty()) {
@@ -498,8 +479,60 @@ pub fn background_short(tasks: &[BackgroundTask]) -> String {
     }
 }
 
-/// The descriptions, one per line, for the tooltip (`BackgroundWork.detail`).
-pub fn background_detail(tasks: &[BackgroundTask]) -> String {
+/// What a row's jobs are doing between them: "In line 57m", "Working 9m",
+/// "Gone quiet 34m", or "6 working 20m" with several, the longest one's time.
+/// One at work speaks for the row, then one in line: a thread isn't stuck
+/// while either goes on. It's called quiet only when every job is known to be
+/// (one that isn't may be busy). None when the runner couldn't tell, and the
+/// row keeps `background_short`'s words.
+pub fn jobs_doing(tasks: &[BackgroundTask], now_ms: i64) -> Option<(JobIs, String)> {
+    let running: Vec<&BackgroundTask> = tasks.iter().filter(|t| !t.finished).collect();
+    let states: Vec<_> = running.iter().filter_map(|t| t.state.as_ref()).collect();
+    let is = [JobIs::Working, JobIs::Queued, JobIs::Quiet]
+        .into_iter()
+        .find(|is| states.iter().any(|s| s.is == *is))?;
+    if is == JobIs::Quiet && states.len() < running.len() {
+        return None;
+    }
+    let those: Vec<_> = states.iter().filter(|s| s.is == is).collect();
+    let since = those.iter().filter_map(|s| s.since_ms()).min();
+    let words = doing_words(is, since, now_ms);
+    Some((
+        is,
+        if running.len() == 1 {
+            capitalized(&words)
+        } else {
+            format!("{} {words}", those.len())
+        },
+    ))
+}
+
+/// "in line 57m". Under a minute it's the word alone, as the list only
+/// redraws every 20 seconds for these.
+fn doing_words(is: JobIs, since_ms: Option<i64>, now_ms: i64) -> String {
+    let word = match is {
+        JobIs::Queued => "in line",
+        JobIs::Working => "working",
+        JobIs::Quiet => "gone quiet",
+    };
+    match since_ms {
+        Some(since) if now_ms - since >= 60_000 => {
+            format!("{word} {}", working_label(since, now_ms))
+        }
+        _ => word.to_owned(),
+    }
+}
+
+fn capitalized(words: &str) -> String {
+    let mut chars = words.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
+/// The descriptions, one per line, for the tooltip, each with what it's
+/// doing when that's known (`BackgroundWork.detail`).
+pub fn background_detail(tasks: &[BackgroundTask], now_ms: i64) -> String {
     tasks
         .iter()
         .map(|t| {
@@ -510,6 +543,9 @@ pub fn background_detail(tasks: &[BackgroundTask]) -> String {
             };
             if t.finished {
                 format!("{name} (finished)")
+            } else if let Some(state) = &t.state {
+                let words = doing_words(state.is, state.since_ms(), now_ms);
+                format!("{name} \u{b7} {words}")
             } else {
                 name
             }
@@ -542,7 +578,7 @@ fn count(n: usize, kind: &str) -> String {
 /// How a thread hibernated in Mike's words says when it wakes (`WakeWords`).
 pub const WAKE_MENU_TITLE: &str = "Wake when…";
 pub const WAKE_PLACEHOLDER: &str =
-    "at the weekend, in a few weeks, next time I talk about woodworking";
+    "Friday, Sam replies about the fence, next time I talk about woodworking";
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
@@ -566,17 +602,6 @@ struct WaitingOn {
     until: Option<String>,
     #[serde(default, deserialize_with = "crate::wire::field")]
     done: bool,
-}
-
-/// The time a snoozed thread wakes by, if it has a real one: the runner's
-/// 9999-12-31 for a topic or restart isn't one (`WakeWords.time`).
-fn wake_time(t: &ThreadSummary) -> Option<i64> {
-    // 200 years from 1970: any real time is well before it.
-    const FAR_OFF: i64 = 200 * 365 * 86_400 * 1000;
-    if t.snoozed_until_restart == Some(true) {
-        return None;
-    }
-    t.snoozed_until_ms().filter(|&until| until < FAR_OFF)
 }
 
 /// The most of a waited-on thread's title "Waiting on" shows.
@@ -647,7 +672,7 @@ pub fn wake_row<Tz: TimeZone>(t: &ThreadSummary, now: &DateTime<Tz>) -> Option<(
                 .join("; ")
         };
         let mut tip = format!("Back when {what}");
-        if let Some(time) = wake_time(t) {
+        if let Some(time) = t.wake_time() {
             tip += &format!(", or {} at the latest", until_words(time, now));
         }
         return Some((format!("Waiting on {names}"), format!("{tip}.")));
@@ -666,7 +691,7 @@ pub fn wake_row<Tz: TimeZone>(t: &ThreadSummary, now: &DateTime<Tz>) -> Option<(
     } else {
         format!("Back when you next talk about {topic}")
     };
-    if let Some(time) = wake_time(t) {
+    if let Some(time) = t.wake_time() {
         tip += &format!(", or {} at the latest", until_words(time, now));
     }
     let who = if wake.agent { "The agent" } else { "You" };
@@ -678,7 +703,8 @@ pub const RUNS_WAIT_ROW: &str = "Until its GitHub workflows finish";
 
 /// What a thread waiting on its own work is waiting for, and the tooltip
 /// (`ThreadSummary::waiting_on_work`): threads it waits to hear from, as a
-/// Hibernating row says them, GitHub workflows finishing, or Mike's app
+/// Hibernating row says them, work a schedule watches (an upload), GitHub
+/// workflows finishing, or Mike's app
 /// restarting onto what it landed.
 pub fn work_wait_row<Tz: TimeZone>(
     t: &ThreadSummary,
@@ -691,9 +717,12 @@ pub fn work_wait_row<Tz: TimeZone>(
     {
         return wake_row(t, now);
     }
+    if let Some(work) = t.own_work() {
+        return Some((format!("Waiting for {}", work.what), work.line.clone()));
+    }
     if t.awaiting_runs == Some(true) {
         let mut tip = "Back when the GitHub workflow runs it waits on finish".to_string();
-        if let Some(time) = wake_time(t) {
+        if let Some(time) = t.wake_time() {
             tip += &format!(", or {} at the latest", until_words(time, now));
         }
         return Some((RUNS_WAIT_ROW.to_string(), format!("{tip}.")));
@@ -704,7 +733,7 @@ pub fn work_wait_row<Tz: TimeZone>(
     let unlanded = t.waiting_to_land()?;
     let wake: WakeWhen = crate::wire::read(t.wake_when.clone()?)?;
     let mut tip = format!("{unlanded}. Back when {}", wake.topic?);
-    if let Some(time) = wake_time(t) {
+    if let Some(time) = t.wake_time() {
         tip += &format!(", or {} at the latest", until_words(time, now));
     }
     Some(("Waiting to land".to_string(), format!("{tip}.")))
@@ -766,6 +795,9 @@ pub enum TrailingKind {
     Working,
     /// The grey spinner and what's running.
     Background,
+    /// A dot and what the jobs left running are doing: blue at work, grey in
+    /// line, amber gone quiet.
+    Jobs(JobIs),
     /// Red.
     Failed,
     /// Secondary.
@@ -853,6 +885,15 @@ pub fn trailing<Tz: TimeZone>(
                 }
             }
             if mode == RowMode::Hibernating {
+                // Whom it waits for is the row's second line (person_wait.rs):
+                // only the latest it waits goes here.
+                if let Some(wait) = t.person_wait(now.timestamp_millis()) {
+                    return Trailing {
+                        text: wait.by(now),
+                        kind: TrailingKind::Quiet,
+                        tip: Some(wait.tip(now)),
+                    };
+                }
                 if let Some((text, tip)) = wake_row(t, now) {
                     return Trailing {
                         text,
@@ -897,7 +938,7 @@ pub fn trailing<Tz: TimeZone>(
             }
         }
         RowStatus::Working => {
-            let elapsed = working_label(t.activity_ms(), now_ms);
+            let elapsed = working_label(t.working_since_ms(now_ms), now_ms);
             let text = if look.labelled {
                 format!("Working {elapsed}")
             } else {
@@ -911,10 +952,18 @@ pub fn trailing<Tz: TimeZone>(
         }
         RowStatus::Background => {
             let tasks = t.background_tasks();
-            Trailing {
-                text: background_short(&tasks),
-                kind: TrailingKind::Background,
-                tip: Some(background_detail(&tasks)),
+            let tip = Some(background_detail(&tasks, now_ms));
+            match jobs_doing(&tasks, now_ms) {
+                Some((is, text)) => Trailing {
+                    text,
+                    kind: TrailingKind::Jobs(is),
+                    tip,
+                },
+                None => Trailing {
+                    text: background_short(&tasks),
+                    kind: TrailingKind::Background,
+                    tip,
+                },
             }
         }
         RowStatus::NeedsYou => Trailing {
@@ -988,7 +1037,7 @@ pub fn busy_prompt(t: &ThreadSummary, archive: bool) -> (String, String) {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnoozePreset {
     pub id: &'static str,
-    pub title: &'static str,
+    pub title: std::borrow::Cow<'static, str>,
     pub until_ms: i64,
 }
 
@@ -999,6 +1048,7 @@ impl SnoozePreset {
             "evening" => "sunset",
             "tomorrow" => "sunrise",
             "monday" => "briefcase",
+            "custom" => "calendar",
             _ => "clock",
         }
     }
@@ -1011,9 +1061,11 @@ pub const SNOOZE_UNTIL_RESTART: &str = "Until the runner restarts";
 pub const OR_EMPTY_INBOX_TIP: &str = "Or if inbox empties";
 pub const SNOOZE_PICK_TITLE: &str = "Pick a time…";
 
-/// The snooze menu: 1 hour, this evening 6 pm, tomorrow 9 am, next Monday
-/// 9 am (`Snooze.presets`).
-pub fn snooze_presets<Tz: TimeZone>(now: &DateTime<Tz>) -> Vec<SnoozePreset> {
+/// Built-in choices followed by the last time selected in the calendar.
+pub fn snooze_presets<Tz: TimeZone>(
+    now: &DateTime<Tz>,
+    custom_ms: Option<i64>,
+) -> Vec<SnoozePreset> {
     let tz = now.timezone();
     let now_ms = now.timestamp_millis();
     let at = |day: &DateTime<Tz>, hour: u32| -> Option<i64> {
@@ -1023,14 +1075,14 @@ pub fn snooze_presets<Tz: TimeZone>(now: &DateTime<Tz>) -> Vec<SnoozePreset> {
     };
     let mut presets = vec![SnoozePreset {
         id: "hour",
-        title: "1 hour",
+        title: "1 hour".into(),
         until_ms: now_ms + 3_600_000,
     }];
     if let Some(evening) = at(now, 18).filter(|&e| e - now_ms > 3_600_000) {
         // Hidden within the hour before 6 pm, where it would duplicate "1 hour".
         presets.push(SnoozePreset {
             id: "evening",
-            title: "This evening, 6 pm",
+            title: "This evening, 6 pm".into(),
             until_ms: evening,
         });
     }
@@ -1038,15 +1090,37 @@ pub fn snooze_presets<Tz: TimeZone>(now: &DateTime<Tz>) -> Vec<SnoozePreset> {
     if let Some(nine) = at(&tomorrow, 9) {
         presets.push(SnoozePreset {
             id: "tomorrow",
-            title: "Tomorrow, 9 am",
+            title: "Tomorrow, 9 am".into(),
             until_ms: nine,
         });
     }
     if let Some(monday) = next_monday(now).and_then(|m| at(&m, 9)) {
         presets.push(SnoozePreset {
             id: "monday",
-            title: "Next Monday, 9 am",
+            title: "Next Monday, 9 am".into(),
             until_ms: monday,
+        });
+    }
+    // "1 hour" moves with the clock. Keep an exact time even if the two
+    // happen to coincide when the menu opens.
+    if let Some(date) = custom_ms
+        .filter(|&ms| ms > now_ms && !presets.iter().any(|p| p.id != "hour" && p.until_ms == ms))
+        .and_then(|ms| tz.timestamp_millis_opt(ms).single())
+    {
+        let day = if same_day(&date, now) {
+            "Today".to_owned()
+        } else if now.date_naive().succ_opt() == Some(date.date_naive()) {
+            "Tomorrow".to_owned()
+        } else if date.clone() - now.clone() > Duration::days(300) {
+            date.naive_local().format("%a %-d %b %Y").to_string()
+        } else {
+            date.naive_local().format("%a %-d %b").to_string()
+        };
+        let time = clock(&date).replace(":00", "");
+        presets.push(SnoozePreset {
+            id: "custom",
+            title: format!("{day}, {time}").into(),
+            until_ms: date.timestamp_millis(),
         });
     }
     presets
@@ -1062,7 +1136,7 @@ fn next_monday<Tz: TimeZone>(now: &DateTime<Tz>) -> Option<DateTime<Tz>> {
 /// A preset's date, worked out when it's chosen (`Snooze.date`): "This
 /// evening" chosen too late to make sense falls back to an hour.
 pub fn snooze_date<Tz: TimeZone>(preset_id: &str, now: &DateTime<Tz>) -> i64 {
-    snooze_presets(now)
+    snooze_presets(now, None)
         .into_iter()
         .find(|p| p.id == preset_id)
         .map_or(now.timestamp_millis() + 3_600_000, |p| p.until_ms)
@@ -1469,81 +1543,13 @@ pub fn sticky_section(
     })
 }
 
-/// What a thread on a virtual runner's row says at its right, from its box
-/// (`RemoteRunner.box`), in place of the time: None when the box is up and
-/// the thread's own status is what matters. Starting and waking take the
-/// grey spinner background work has; asleep reads as plainly as a time.
-pub fn box_trailing(b: &crate::remote::RunnerBox) -> Option<Trailing> {
-    use crate::remote::TokenNeed;
-    let line = |text: &str, kind: TrailingKind, tip: String| {
-        Some(Trailing {
-            text: text.to_owned(),
-            kind,
-            tip: Some(tip),
-        })
-    };
-    if b.needs_token() {
-        let login = b.login.as_deref().unwrap_or("its Claude login");
-        let tip = if b.token == Some(TokenNeed::Dead) {
-            format!("Claude refused the cloud token for {login}. Open the thread to make a new one; the message goes once it's set.")
-        } else {
-            format!("{login} has no cloud token yet. Open the thread to make one; the message goes once it's set.")
-        };
-        return line("Needs a cloud token", TrailingKind::Quiet, tip);
-    }
-    if b.waiting {
-        return line("Waiting for room", TrailingKind::Quiet, "Its virtual runner has as many machines up as it's allowed. It wakes, with the message, when one sleeps.".into());
-    }
-    if b.unreachable {
-        return line("Not answering", TrailingKind::Quiet, "Its machine hasn't checked in for five minutes. Threadbear is asking the provider about it.".into());
-    }
-    match b.state.as_str() {
-        "creating" | "starting" => line(
-            "Starting a machine",
-            TrailingKind::Background,
-            "A machine is booting for it and getting the repo. The message goes once it's up."
-                .into(),
-        ),
-        "waking" | "retiring" => line(
-            "Waking",
-            TrailingKind::Background,
-            "Its machine is coming back for the message.".into(),
-        ),
-        "asleep" => line(
-            "Asleep",
-            TrailingKind::Quiet,
-            "Its machine sleeps while the thread's idle. A message wakes it.".into(),
-        ),
-        "failed" => line(
-            "Couldn't start",
-            TrailingKind::Failed,
-            "A machine couldn't be started for it. The next message tries again.".into(),
-        ),
-        _ => None,
-    }
-}
-
-/// A thread on a virtual runner whose box waits on a cloud token needs Mike:
-/// its row takes the needs-you dot, as a question does, rather than the
-/// Working look its sidebar row's "starting" would give it.
-pub fn dress_box(t: &mut ThreadSummary, b: &crate::remote::RunnerBox) {
-    if !b.needs_token() {
-        return;
-    }
-    t.needs_you = true;
-    t.wait_state = Some("needsYou".to_owned());
-    if matches!(t.status.as_str(), "starting" | "running") {
-        t.status = "idle".to_owned();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::{FixedOffset, TimeZone};
-    use serde_json::json;
+    use serde_json::{json, Value};
 
-    fn thread(over: serde_json::Value) -> ThreadSummary {
+    fn thread(over: Value) -> ThreadSummary {
         let mut v = json!({ "id": "t", "title": "A thread", "cwd": "/Users/alex/dev/misc", "status": "idle", "lastActivityAt": "2026-11-09T08:00:00Z", "preview": "", "lastSeq": 5, "lastSeenSeq": 5 });
         v.as_object_mut()
             .unwrap()
@@ -1621,6 +1627,28 @@ mod tests {
     }
 
     #[test]
+    fn a_message_into_a_turn_leaves_its_timer_alone() {
+        // Another thread's message 56 minutes in: the row said 39m while the
+        // thread itself said 1h 35m (22 Dec 2026).
+        let now = at("2026-12-22T05:42:41Z");
+        let mut t = thread(json!({
+            "status": "running",
+            "turnStartedAt": "2026-12-22T04:07:41Z",
+            "lastActivityAt": "2026-12-22T05:03:41Z",
+        }));
+        let says = |t: &ThreadSummary| {
+            let look = RowLook::of(t, Some("running"));
+            trailing(t, &look, RowMode::Inbox, &now, None).text
+        };
+        assert_eq!(says(&t), "1h 35m");
+        // A runner from before the field, or a time that can't be right.
+        for bad in [None, Some("0001-01-01T00:00:00Z".to_owned())] {
+            t.turn_started_at = bad;
+            assert_eq!(says(&t), "39m");
+        }
+    }
+
+    #[test]
     fn working_timer() {
         assert_eq!(working_label(0, 53_000), "53s");
         assert_eq!(working_label(0, 240_000), "4m");
@@ -1663,6 +1691,8 @@ mod tests {
             text: "Look at the nightly run".into(),
             thread_id: None,
             at: at.map(String::from),
+            work: false,
+            pr: None,
         };
         assert_eq!(
             loose_end_line(&end("booked", Some("2026-11-12T22:30:00Z")), &now),
@@ -1720,8 +1750,8 @@ mod tests {
             list.iter()
                 .map(|(kind, finished)| BackgroundTask {
                     kind: kind.to_string(),
-                    description: String::new(),
                     finished: *finished,
+                    ..BackgroundTask::default()
                 })
                 .collect::<Vec<_>>()
         };
@@ -1739,6 +1769,87 @@ mod tests {
             "2 jobs"
         );
         assert_eq!(background_short(&tasks(&[("agent", true)])), "Finishing");
+    }
+
+    #[test]
+    fn a_row_says_what_its_jobs_are_doing() {
+        let now = at("2026-12-28T06:00:00Z");
+        let job =
+            |state: Value| json!({ "kind": "shell", "description": "npm test", "state": state });
+        let state = |is: &str, since: &str| job(json!({ "is": is, "since": since }));
+        let row = |jobs: Vec<Value>| {
+            let t = thread(json!({ "background": jobs }));
+            let look = RowLook::of(&t, Some("running"));
+            let said = trailing(&t, &look, RowMode::Inbox, &now, None);
+            (said.text, said.kind, said.tip.unwrap_or_default())
+        };
+        let queued = || state("queued", "2026-12-28T05:03:00Z");
+        let working = || state("working", "2026-12-28T05:51:00Z");
+        let quiet = || state("quiet", "2026-12-28T05:26:00Z");
+        let says = |jobs: Vec<Value>, text: &str, kind: TrailingKind| {
+            let said = row(jobs);
+            assert_eq!((said.0.as_str(), said.1), (text, kind));
+        };
+        says(
+            vec![queued()],
+            "In line 57m",
+            TrailingKind::Jobs(JobIs::Queued),
+        );
+        says(
+            vec![working()],
+            "Working 9m",
+            TrailingKind::Jobs(JobIs::Working),
+        );
+        says(
+            vec![quiet()],
+            "Gone quiet 34m",
+            TrailingKind::Jobs(JobIs::Quiet),
+        );
+        let just_now = state("working", "2026-12-28T05:59:30Z");
+        says(
+            vec![just_now],
+            "Working",
+            TrailingKind::Jobs(JobIs::Working),
+        );
+
+        // Several: the ones at work, then in line, with the longest's time.
+        let earlier = state("working", "2026-12-28T05:40:00Z");
+        says(
+            vec![working(), earlier, queued(), quiet()],
+            "2 working 20m",
+            TrailingKind::Jobs(JobIs::Working),
+        );
+        says(
+            vec![queued(), quiet()],
+            "1 in line 57m",
+            TrailingKind::Jobs(JobIs::Queued),
+        );
+
+        // Not told, or in words this app doesn't know: as before.
+        let unknown = || json!({ "kind": "shell", "description": "npm test" });
+        says(vec![unknown()], "1 job", TrailingKind::Background);
+        says(
+            vec![state("paused", "2026-12-28T05:03:00Z")],
+            "1 job",
+            TrailingKind::Background,
+        );
+        says(
+            vec![job(json!("queued"))],
+            "1 job",
+            TrailingKind::Background,
+        );
+        says(vec![quiet(), unknown()], "2 jobs", TrailingKind::Background);
+
+        // The tip says each one's.
+        assert_eq!(
+            row(vec![queued(), unknown()]).2,
+            "npm test \u{b7} in line 57m\nnpm test"
+        );
+        // Stopping them still counts them.
+        let t = thread(json!({ "background": [queued()] }));
+        assert!(busy_prompt(&t, true)
+            .1
+            .contains("still has 1 job in the background"));
     }
 
     #[test]
@@ -1850,6 +1961,19 @@ mod tests {
         assert!(out.tip.as_deref().is_some_and(
             |t| t.starts_with("Back when the GitHub workflow runs it waits on finish, or ")
         ));
+        let uploading = json!({ "needs": "nothing", "waitState": "job", "waitingForWork": { "what": "the YouTube upload", "line": "Checked every 5 minutes. Carries on by itself once it's over." } });
+        let for_upload = thread(uploading.clone());
+        let look = RowLook::of(&for_upload, Some("running"));
+        assert!(!look.done, "no tick: it's still uploading");
+        let out = trailing(&for_upload, &look, RowMode::Inbox, &now, None);
+        assert_eq!(
+            (out.text.as_str(), out.kind),
+            ("Waiting for the YouTube upload", TrailingKind::Background)
+        );
+        // Put away by hand, it's Hibernating like any other.
+        let mut put_away = uploading;
+        put_away["waitState"] = json!("hibernating");
+        assert!(!thread(put_away).waiting_on_work());
         let landing = thread(
             json!({ "needs": "nothing", "snoozedUntil": "9999-12-31T00:00:00.000Z", "wakeWhen": { "said": "when the landing finishes", "topic": "the landing has finished", "agent": true }, "looseEnds": { "seq": 4, "ends": [{ "kind": "unlanded", "text": "1 commit on thread/x isn't on main" }] } }),
         );
@@ -1892,9 +2016,38 @@ mod tests {
     }
 
     #[test]
+    fn hibernate_reuses_one_exact_time_until_it_passes() {
+        let now = at("2026-12-21T10:00:00+11:00");
+        let chosen = at("2026-12-22T14:00:00+11:00");
+        let last = |when, saved| {
+            snooze_presets(&when, Some(saved))
+                .into_iter()
+                .find(|p| p.id == "custom")
+        };
+        let ms = chosen.timestamp_millis();
+        let shortcut = last(now, ms).unwrap();
+        assert_eq!(shortcut.title, "Tomorrow, 2 pm");
+        assert_eq!(shortcut.until_ms, ms);
+        assert_eq!(
+            last(chosen - Duration::hours(1), ms).unwrap().title,
+            "Today, 2 pm"
+        );
+        assert!(last(chosen, ms).is_none());
+        assert!(last(chosen + Duration::minutes(1), ms).is_none());
+        for preset in snooze_presets(&now, None) {
+            if preset.id != "hour" {
+                assert!(last(now, preset.until_ms).is_none());
+            }
+        }
+        let later = at("2027-01-06T15:05:00+11:00").timestamp_millis();
+        assert_eq!(last(now, later).unwrap().title, "Wed 6 Jan, 3:05 pm");
+        assert!(last(now, i64::MAX).is_none());
+    }
+
+    #[test]
     fn hibernate_presets() {
         let now = at("2026-11-09T14:00:00+11:00"); // a Monday afternoon
-        let presets = snooze_presets(&now);
+        let presets = snooze_presets(&now, None);
         let ids: Vec<&str> = presets.iter().map(|p| p.id).collect();
         assert_eq!(ids, ["hour", "evening", "tomorrow", "monday"]);
         assert_eq!(
@@ -1914,7 +2067,7 @@ mod tests {
         // Within the hour before 6 pm, the evening one goes.
         let late = at("2026-11-09T17:30:00+11:00");
         assert_eq!(
-            snooze_presets(&late)
+            snooze_presets(&late, None)
                 .iter()
                 .map(|p| p.id)
                 .collect::<Vec<_>>(),
@@ -2106,18 +2259,6 @@ mod tests {
             "Delete it on the Mac it runs on"
         );
         assert_eq!(RowAction::Delete.tip(&plain), "Delete chat…");
-        // A virtual runner's thread has no Mac to delete it on: the backend
-        // deletes it, so its trash works. Nothing else changes for it.
-        assert!(RowAction::Delete.enabled_on(&elsewhere, true));
-        assert!(!RowAction::Delete.enabled_on(&elsewhere, false));
-        assert!(RowAction::Delete.enabled_on(&plain, false));
-        assert_eq!(RowAction::Delete.tip_on(&elsewhere, true), "Delete chat…");
-        assert_eq!(
-            RowAction::Delete.tip_on(&elsewhere, false),
-            "Delete it on the Mac it runs on"
-        );
-        assert!(RowAction::delete_warning(true).contains("cloud machine"));
-        assert!(RowAction::delete_warning(false).contains("trash"));
     }
 
     #[test]
@@ -2140,6 +2281,11 @@ mod tests {
         assert_eq!(line.symbol, "clock");
         assert_eq!(line.tip, "Started by Schedule (every morning)");
         assert!(byline(&loose).is_none());
+        // One from before a starter carried its name still reads whole.
+        let unnamed = thread(json!({ "startedBy": { "kind": "schedule" } }));
+        assert_eq!(byline(&unnamed).unwrap().tip, "Started by a schedule");
+        let tool = thread(json!({ "startedBy": { "kind": "tool" } }));
+        assert_eq!(byline(&tool).unwrap().tip, "Started by a tool");
     }
 
     #[test]
@@ -2242,7 +2388,7 @@ mod tests {
         // A fixed zone west of Melbourne, so a day boundary falls differently.
         let tz = FixedOffset::east_opt(-8 * 3600).unwrap();
         let now = tz.with_ymd_and_hms(2026, 11, 9, 20, 0, 0).unwrap();
-        let evening = snooze_presets(&now)
+        let evening = snooze_presets(&now, None)
             .iter()
             .find(|p| p.id == "tomorrow")
             .unwrap()
@@ -2252,113 +2398,6 @@ mod tests {
             tz.with_ymd_and_hms(2026, 11, 10, 9, 0, 0)
                 .unwrap()
                 .timestamp_millis()
-        );
-    }
-    // A thread on a virtual runner says what its box is doing, quietly
-    // (docs/virtual-runners.md, "What it's like when it's done").
-    #[test]
-    fn a_box_threads_row_says_what_its_box_is_doing() {
-        use crate::remote::{RunnerBox, TokenNeed};
-        let b = |state: &str| RunnerBox {
-            state: state.into(),
-            ..Default::default()
-        };
-        let line = |r: RunnerBox| box_trailing(&r).map(|t| (t.text, t.kind));
-        assert_eq!(
-            line(b("creating")),
-            Some(("Starting a machine".into(), TrailingKind::Background))
-        );
-        assert_eq!(
-            line(b("starting")),
-            Some(("Starting a machine".into(), TrailingKind::Background))
-        );
-        assert_eq!(
-            line(b("waking")),
-            Some(("Waking".into(), TrailingKind::Background))
-        );
-        assert_eq!(
-            line(b("asleep")),
-            Some(("Asleep".into(), TrailingKind::Quiet))
-        );
-        assert_eq!(
-            line(b("awake")),
-            None,
-            "an awake box's thread says what the thread's doing"
-        );
-        assert_eq!(line(b("saving")), None);
-        assert_eq!(line(b("something new")), None);
-        let needs = RunnerBox {
-            state: "needsToken".into(),
-            token: Some(TokenNeed::None),
-            login: Some("mike@example.com".into()),
-            ..Default::default()
-        };
-        let t = box_trailing(&needs).unwrap();
-        assert_eq!(
-            (t.text.as_str(), t.kind),
-            ("Needs a cloud token", TrailingKind::Quiet)
-        );
-        assert!(t.tip.unwrap().contains("mike@example.com"));
-        let dead = RunnerBox {
-            state: "awake".into(),
-            token: Some(TokenNeed::Dead),
-            login: Some("mike@example.com".into()),
-            ..Default::default()
-        };
-        assert!(box_trailing(&dead)
-            .unwrap()
-            .tip
-            .unwrap()
-            .contains("refused"));
-        let waiting = RunnerBox {
-            state: "asleep".into(),
-            waiting: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            line(waiting),
-            Some(("Waiting for room".into(), TrailingKind::Quiet))
-        );
-        let silent = RunnerBox {
-            state: "awake".into(),
-            unreachable: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            line(silent),
-            Some(("Not answering".into(), TrailingKind::Quiet))
-        );
-    }
-
-    // Needing a token is needing Mike: the needs-you dot, not a new mark,
-    // and not the Working look its index row's "starting" would give.
-    #[test]
-    fn a_box_thread_waiting_on_a_token_needs_you() {
-        use crate::remote::{RunnerBox, TokenNeed};
-        let mut t = thread(json!({ "status": "starting" }));
-        dress_box(
-            &mut t,
-            &RunnerBox {
-                state: "needsToken".into(),
-                token: Some(TokenNeed::None),
-                ..Default::default()
-            },
-        );
-        let look = RowLook::of(&t, Some("inbox"));
-        assert!(t.needs_you && look.unread && look.emphasised);
-        assert_eq!(look.status, RowStatus::Time);
-        let mut booting = thread(json!({ "status": "starting" }));
-        dress_box(
-            &mut booting,
-            &RunnerBox {
-                state: "starting".into(),
-                ..Default::default()
-            },
-        );
-        assert!(!booting.needs_you);
-        assert_eq!(
-            booting.status, "starting",
-            "a box that's starting isn't changed"
         );
     }
 }

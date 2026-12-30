@@ -17,8 +17,10 @@ use crate::tips::Tip as _;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
+use threadbear_core::card_carry;
+use threadbear_core::card_keys;
 use threadbear_core::composer::{self, OWN_ANSWER};
-use threadbear_core::reducer::{Ask, AskNote, AsksCard, RowContent};
+use threadbear_core::reducer::{Ask, AskNote, AskRule, AsksCard, RowContent};
 
 /// What Mike has picked on the open card, kept with the composer so it
 /// survives moving to another thread and back (AppModel's askPicks, nextPicks
@@ -26,20 +28,25 @@ use threadbear_core::reducer::{Ask, AskNote, AsksCard, RowContent};
 #[derive(Default)]
 pub(crate) struct CardState {
     pub(crate) source_seq: Option<i64>,
+    /// What it asks: a typed answer goes with its question to the next card
+    /// (composer_carry.rs).
+    questions: Vec<Ask>,
     /// The card these are for.
     pub(crate) seq: Option<i64>,
     pub(crate) picks: BTreeMap<i64, i64>,
     pub(crate) notes: BTreeMap<i64, AskNote>,
     pub(crate) next_picks: BTreeSet<i64>,
     pub(crate) explain: BTreeSet<i64>,
+    /// Follow-ups started in a new thread from their ⋯ menu
+    /// (`threads.carryOn`): on their way, then the thread each made.
+    carried: BTreeMap<i64, CarriedOn>,
     /// Whether the open asks card in the transcript is currently scrolled out
     /// of view, so the composer shows the slim sticky jump bar and picked chips.
     pub(crate) offscreen: bool,
     /// Pre-extracted pane info while `ThreadPane::render_item` draws the open
     /// asks card, so `AskHost` never reads back into the pane mid-update.
     render_ctx: Option<TranscriptCardRenderCtx>,
-    /// The answer just picked with a click: its button fills and hops, or
-    /// its row's circle pops (juice::pick_fill). Never set under Reduce
+    /// The answer just picked with a click: its row's circle pops. Never set under Reduce
     /// Motion. Timed from the first frame that draws it (`pick_started`),
     /// not from the click, so a click that holds the main thread delays the
     /// motion rather than eating it, as the archive flight's is.
@@ -48,10 +55,19 @@ pub(crate) struct CardState {
     /// The follow-up just ticked on the done card, the same.
     ticked: Option<usize>,
     tick_started: std::cell::Cell<Option<Instant>>,
-    /// The last answer that filled, for scripts (`dump`'s `juice`).
+    /// The last answer tick animation, for scripts (`dump`'s `juice`).
     pub(crate) last_fill: Option<(usize, i64)>,
     /// The ask a paged card is showing.
     pub(crate) page: usize,
+    /// A press on ‹ or › came while the cursor was in the showing ask's
+    /// box: the press itself takes the cursor before the click turns the
+    /// page (`turn_page`).
+    arrow_from_box: bool,
+    /// The page just answered, until the card moves on from it: a number
+    /// pressed meanwhile could be meant for either ask, so it does nothing.
+    leaving: Option<usize>,
+    /// The ask whose rows were last drawn with their number keys.
+    keys_on: Option<usize>,
     /// The slide between two pages while it's going (CardDeck).
     slide: Option<PageSlide>,
     slide_serial: u64,
@@ -62,15 +78,151 @@ pub(crate) struct CardState {
     subs: Vec<Subscription>,
 }
 
+/// The answers typed on a card and not sent, and what they answer.
+pub(crate) struct TypedAnswers {
+    pub(crate) source_seq: i64,
+    pub(crate) asked: Vec<Ask>,
+    pub(crate) notes: BTreeMap<i64, AskNote>,
+}
+
+impl CardState {
+    /// What's typed on it, none of it sent (`clear_picks`). None before any
+    /// card's been up.
+    pub(crate) fn typed_answers(&self) -> Option<TypedAnswers> {
+        Some(TypedAnswers {
+            source_seq: self.source_seq?,
+            asked: self.questions.clone(),
+            notes: card_carry::typed_answers(&self.picks, &self.notes),
+        })
+    }
+
+    /// The state once a card's gone and what was typed on it has been moved.
+    pub(crate) fn after(source_seq: i64, last: &CardState) -> CardState {
+        CardState {
+            seq: Some(source_seq),
+            source_seq: Some(source_seq),
+            offscreen: last.offscreen,
+            ..Default::default()
+        }
+    }
+
+    /// Something else's box for an ask, made again with the words it has now.
+    pub(crate) fn forget_box(&mut self, ask: i64) {
+        if let Ok(ask) = usize::try_from(ask) {
+            self.inputs.remove(&ask);
+        }
+    }
+}
+
+/// A follow-up's Start it in a new thread, from the click to the runner's
+/// answer.
+#[derive(Clone)]
+enum CarriedOn {
+    Starting,
+    /// The new thread's id.
+    Started(String),
+}
+
+/// How wide a follow-up's ⋯ menu is: its words fit, and the menu's right
+/// edge sits under the ⋯ (A of Mike's mockups, 21 Dec 2026).
+const FOLLOW_UP_MENU_WIDTH: f32 = 230.;
+
+/// A follow-up's ⋯: faint at rest, brighter while the pointer's on its row
+/// (`group`), filled under the pointer or while its menu's open. A trigger
+/// `dropdown_menu` can open a menu from, as `MenuLabel` is.
+#[derive(IntoElement)]
+struct MoreDots {
+    inner: Stateful<Div>,
+    bright: Hsla,
+    fill: Hsla,
+}
+
+impl MoreDots {
+    /// `on`: Ask what this means is on for the row, so the ⋯ is in the
+    /// accent, as the row's ? was, and says so without opening it.
+    fn new(id: SharedString, group: SharedString, on: bool, open: bool, cx: &App) -> Self {
+        let (bright, fill) = (style::label_text(cx), style::hover_fill(cx));
+        let (rest, row_hover) = if on {
+            (style::accent(cx), style::accent(cx))
+        } else {
+            (style::faint_text(cx), style::secondary_label(cx))
+        };
+        let inner = style::group_hover_text(
+            div()
+                .id(id)
+                .flex_none()
+                .size(px(22.))
+                .rounded(px(5.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_color(rest),
+            group,
+            row_hover,
+        )
+        .hover(move |s| s.bg(fill).text_color(bright))
+        .child(Icon::from(IconName::Ellipsis).with_size(px(15.)));
+        use gpui_kit::component::Selectable as _;
+        Self {
+            inner,
+            bright,
+            fill,
+        }
+        .selected(open)
+    }
+
+    fn into_inner(self) -> Stateful<Div> {
+        self.inner
+    }
+}
+
+impl RenderOnce for MoreDots {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        self.inner
+    }
+}
+
+impl Styled for MoreDots {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.inner.style()
+    }
+}
+
+impl InteractiveElement for MoreDots {
+    fn interactivity(&mut self) -> &mut Interactivity {
+        self.inner.interactivity()
+    }
+}
+
+impl gpui_kit::component::Selectable for MoreDots {
+    /// Its menu's open: lit as under the pointer, so it's clear whose menu it is.
+    fn selected(mut self, open: bool) -> Self {
+        if open {
+            self.inner = self.inner.bg(self.fill).text_color(self.bright);
+        }
+        self
+    }
+    fn is_selected(&self) -> bool {
+        false
+    }
+}
+
+impl gpui_kit::component::menu::DropdownMenu for MoreDots {}
+
 /// Pane-owned info handed into `Composer::render_transcript_open_card` so the
 /// card never calls `pane.read(cx)` while `ThreadPane::render_item` holds a
 /// mutable borrow of the pane.
 struct TranscriptCardRenderCtx {
     origin: crate::open_gate::Origin,
     cwd: String,
-    is_coordinator: bool,
+    hides_done_archive: bool,
     is_archived: bool,
+    /// Waiting for a person: its card says so instead of Done.
+    person_waiting: bool,
     link_cards: std::cell::RefCell<HashMap<(String, String), AnyElement>>,
+    /// The thread's tasks by number, for a `#N` in a done card's row.
+    tasks: std::sync::Arc<HashMap<u64, crate::task_pills::Pill>>,
 }
 
 /// Each Something else box's place in the window, by ask, for a file let go
@@ -153,6 +305,25 @@ impl Composer {
         threadbear_core::sidebar::work_wait_row(thread, &threadbear_core::chrono::Local::now())
     }
 
+    /// The line under the card's title while it waits on its own work.
+    fn own_work_line(&self, cx: &App) -> Option<String> {
+        let app = self.app.upgrade()?;
+        let thread = app.read(cx).threads.get(self.thread_id.as_ref()?)?;
+        let line = &thread.own_work()?.line;
+        (!line.is_empty()).then(|| line.clone())
+    }
+
+    /// Whether the thread's hibernating until a person writes.
+    fn person_waiting(&self, cx: &App) -> bool {
+        if let Some(ctx) = &self.card.render_ctx {
+            return ctx.person_waiting;
+        }
+        let Some(pane) = self.pane.upgrade() else {
+            return false;
+        };
+        pane.read(cx).person_wait().is_some()
+    }
+
     /// The done card's title: Done, or what it's waiting on with a spinner.
     /// A long thread title ends in "…" short of Archive, the whole of it in
     /// the tip (25 Nov: one ran on under the button).
@@ -179,23 +350,31 @@ impl Composer {
     /// The card's state, reset when a new card turns up: it opens on its
     /// first unanswered ask.
     /// The words in its Something else boxes from before a restart come
-    /// back (drafts.rs).
+    /// back (drafts.rs), and those typed on the last card and not sent come
+    /// over (composer_carry.rs).
     fn sync_card(&mut self, card: &AsksCard, cx: &mut Context<Self>) {
         if self.card.source_seq != Some(card.source_seq) {
-            let offscreen = self.card.offscreen;
+            let previous = std::mem::take(&mut self.card);
             self.card = CardState {
                 seq: Some(card.seq),
                 source_seq: Some(card.source_seq),
-                offscreen,
+                questions: card.asks.clone(),
+                offscreen: previous.offscreen,
                 ..Default::default()
             };
-            if self.restore_card_notes(card.source_seq) {
-                // Told to the transcript once this draw is done.
-                let this = cx.weak_entity();
-                cx.defer(move |cx| {
-                    this.update(cx, |c, cx| c.push_card_state(cx)).ok();
-                });
-            }
+            let restored = self.restore_card_notes(card.source_seq);
+            // Once this draw is done: the transcript may be what's drawing
+            // it, and both of these read or change that.
+            let (this, last) = (cx.weak_entity(), previous.typed_answers());
+            cx.defer(move |cx| {
+                this.update(cx, |c, cx| {
+                    if restored {
+                        c.push_card_state(cx);
+                    }
+                    c.carry_typed_answers(last, cx);
+                })
+                .ok();
+            });
         }
         self.card.seq = Some(card.seq);
         self.card
@@ -221,6 +400,16 @@ impl Composer {
                 }
             }
         }
+        // The ask a paged card was showing, not question 1 again.
+        if self.card.page == 0 {
+            if let Some(page) = crate::drafts::saved(&crate::drafts::card_page_key(thread, seq))
+                .and_then(|d| d.text.trim().parse::<usize>().ok())
+                .filter(|p| *p > 0 && *p < self.card.questions.len())
+            {
+                self.card.page = page;
+                any = true;
+            }
+        }
         for (ask, draft) in crate::drafts::saved_card(thread, seq) {
             if self
                 .card
@@ -239,7 +428,7 @@ impl Composer {
             );
             self.card.picks.insert(ask, OWN_ANSWER);
             // A box made empty while a handover waited is made again with them.
-            self.card.inputs.remove(&(ask as usize));
+            self.card.forget_box(ask);
             any = true;
         }
         any
@@ -253,6 +442,8 @@ impl Composer {
                 self.push_card_state(cx);
                 cx.notify();
             }
+            // Or its last card's, if that went while the other app was up.
+            self.carry_typed_answers(None, cx);
         }
         if let Some(pane) = self.pane.upgrade() {
             pane.update(cx, |p, cx| p.restore_question_boxes(cx));
@@ -260,8 +451,9 @@ impl Composer {
     }
 
     /// The card's and questions' boxes for the drafts file: the open card's
-    /// boxes answered with Something else, or none once it's answered.
-    /// Nothing said until the transcript's in, or the card's been drawn.
+    /// boxes answered with Something else, or the last card's until what's
+    /// typed there has gone somewhere, and none once it's answered.
+    /// Nothing said until the transcript's in, or a card's been drawn.
     pub(crate) fn box_drafts(&self, cx: &App) -> crate::drafts::ThreadBoxes {
         let (Some(thread), Some(pane)) = (self.thread_id.as_deref(), self.pane.upgrade()) else {
             return Default::default();
@@ -269,31 +461,36 @@ impl Composer {
         if !pane.read(cx).is_loaded() {
             return Default::default();
         }
+        // What's typed on the last card, still to go somewhere.
+        let unsent = || {
+            self.unsent_answers(cx)
+                .map(|typed| crate::drafts::card_boxes(thread, typed.source_seq, typed.notes))
+        };
         let card = match self.open_card(cx).filter(|c| !c.is_done()) {
-            None => Some(Vec::new()),
+            None => Some(unsent().unwrap_or_default()),
             Some(card) if self.card.source_seq == Some(card.source_seq) => {
-                let mut boxes: Vec<(String, crate::drafts::Draft)> = self
-                    .card
-                    .notes
-                    .iter()
-                    .filter(|(ask, _)| self.card.picks.get(ask) == Some(&OWN_ANSWER))
-                    .map(|(ask, note)| {
-                        (
-                            crate::drafts::card_key(thread, card.source_seq, *ask),
-                            crate::drafts::Draft {
-                                text: note.text.clone(),
-                                images: note.images.clone(),
-                            },
-                        )
-                    })
-                    .collect();
+                let typed = card_carry::typed_answers(&self.card.picks, &self.card.notes);
+                let mut boxes = crate::drafts::card_boxes(thread, card.source_seq, typed);
                 let key = crate::drafts::card_picks_key(thread, card.source_seq);
                 boxes.extend(
                     crate::drafts::picks_draft(&self.card.picks, self.card.picks.is_empty())
                         .map(|d| (key, d)),
                 );
+                if is_paged(&card) && self.card.page > 0 {
+                    boxes.push((
+                        crate::drafts::card_page_key(thread, card.source_seq),
+                        crate::drafts::Draft {
+                            text: self.card.page.to_string(),
+                            images: Vec::new(),
+                        },
+                    ));
+                }
                 Some(boxes)
             }
+            // Another card's come and this hasn't been drawn since: the last
+            // keys on the one before may not be in the file yet.
+            // None left says so, or ones he's deleted would come back.
+            Some(_) if self.card.source_seq.is_some() => Some(unsent().unwrap_or_default()),
             Some(_) => None,
         };
         let (questions, open) = pane.read(cx).question_box_drafts(cx);
@@ -388,11 +585,13 @@ impl Composer {
         }
         if !picked && option != OWN_ANSWER && is_paged(&card) {
             let page = self.card.page;
+            self.card.leaving = Some(page);
             cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor()
                     .timer(Duration::from_millis(300))
                     .await;
                 this.update_in(cx, |this, _window, cx| {
+                    this.card.leaving = None;
                     if this.card.page != page {
                         return;
                     }
@@ -412,6 +611,70 @@ impl Composer {
         } else if !picked {
             self.focus(window, cx);
             crate::web_panels::keyboard_to_app(window);
+        }
+    }
+
+    /// The ask the number keys answer (card_keys.rs), while they do: the
+    /// message box and nothing else is where he's typing, it's empty, and
+    /// the card's on screen, so a number never picks an answer he can't see.
+    fn number_keys_ask(&self, card: &AsksCard, window: &Window, cx: &App) -> Option<usize> {
+        if card.is_done()
+            || self.card.offscreen
+            || self.editing.is_some()
+            || !self.input.read(cx).value().is_empty()
+            || self
+                .card
+                .inputs
+                .values()
+                .any(|i| i.read(cx).focus_handle(cx).is_focused(window))
+        {
+            return None;
+        }
+        let answerable: Vec<bool> = (0..card.asks.len()).map(|i| card.can_answer(i)).collect();
+        card_keys::front(
+            &answerable,
+            &self.card.picks,
+            is_paged(card).then_some(self.card.page),
+        )
+    }
+
+    /// A number pressed in the message box, before the box types it. True
+    /// when it was the card's.
+    pub(crate) fn number_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let digit = Some(&event.keystroke)
+            .filter(|k| !k.modifiers.modified())
+            .and_then(|k| card_keys::digit(&k.key));
+        let Some((digit, card)) = digit.zip(self.open_card(cx)) else {
+            return false;
+        };
+        self.sync_card(&card, cx);
+        let Some(ask) = self.number_keys_ask(&card, window, cx) else {
+            return false;
+        };
+        // Held down, a key repeats, and a second pick takes the first back.
+        if event.is_held {
+            return true;
+        }
+        let choices = composer::choices(&card.asks[ask]).len();
+        match card_keys::answer(digit, choices) {
+            Some(answer) if self.card.leaving != Some(ask) => {
+                self.pick_answer(ask, answer, window, cx);
+            }
+            _ => crate::composer_answers::beep(),
+        }
+        true
+    }
+
+    /// The message box changed: the numbers beside the answers show only
+    /// while they'd pick one.
+    pub(crate) fn number_keys_follow_box(&self, cx: &mut App) {
+        if self.card.keys_on.is_some() != self.input.read(cx).value().is_empty() {
+            self.notify_transcript_card(cx);
         }
     }
 
@@ -463,6 +726,11 @@ impl Composer {
         cx: &mut Context<Self>,
     ) {
         let key = index as i64;
+        // On its way to a new thread: ticked again, it would go with this
+        // thread's next message as well.
+        if matches!(self.card.carried.get(&key), Some(CarriedOn::Starting)) {
+            return;
+        }
         let pick_one = self.open_card(cx).is_some_and(|c| c.next_pick_one());
         if !self.card.next_picks.remove(&key) {
             if pick_one {
@@ -498,12 +766,144 @@ impl Composer {
         crate::web_panels::keyboard_to_app(window);
     }
 
+    /// A follow-up's Start it in a new thread: the runner makes a thread of
+    /// Mike's for it, in this one's folder and login, and leaves a note here
+    /// (`threads.carryOn`). He stays on this thread, as he may start two or
+    /// three; the row says it's on its way, then links to the new thread, or
+    /// the error bar says why the runner refused.
+    ///
+    /// `text` and `source` are the row's words and the card's as the menu
+    /// opened: a card a newer turn has put up since, or whose row there
+    /// says something else, starts nothing rather than the wrong row.
+    pub(crate) fn carry_on_follow_up(
+        &mut self,
+        index: usize,
+        text: String,
+        source: i64,
+        cx: &mut Context<Self>,
+    ) {
+        let key = index as i64;
+        if self.card.carried.contains_key(&key) {
+            return;
+        }
+        let (Some(card), Some(thread_id), Some(app)) = (
+            self.open_card(cx),
+            self.thread_id.clone(),
+            self.app.upgrade(),
+        ) else {
+            return;
+        };
+        if card.source_seq != source || card.next.get(index) != Some(&text) {
+            return;
+        }
+        self.card.carried.insert(key, CarriedOn::Starting);
+        // The new thread has it now: still ticked, it would go with this
+        // thread's next message too (even while the start is on its way),
+        // and two agents would do it. Put back if the start fails.
+        let (was_ticked, was_explained) = (
+            self.card.next_picks.remove(&key),
+            self.card.explain.remove(&key),
+        );
+        if was_ticked || was_explained {
+            self.push_card_state(cx);
+        }
+        self.notify_transcript_card(cx);
+        cx.notify();
+        let params = json!({ "threadId": thread_id, "index": index, "text": text });
+        let going = crate::call_action(app.read(cx).client.clone(), "threads.carryOn", params);
+        cx.spawn(async move |this, cx| {
+            let res = going.await;
+            this.update(cx, |this, cx| {
+                // The card it was for, not one a newer turn has put up since.
+                let same = this.card.source_seq == Some(source);
+                let put_back = |this: &mut Self, cx: &mut Context<Self>| {
+                    this.card.carried.remove(&key);
+                    // A pick-one card holds one pick: not back over another
+                    // row picked meanwhile.
+                    let pick_one = this.open_card(cx).is_some_and(|c| c.next_pick_one());
+                    let ticked = was_ticked && !(pick_one && !this.card.next_picks.is_empty());
+                    if ticked {
+                        this.card.next_picks.insert(key);
+                    }
+                    if was_explained {
+                        this.card.explain.insert(key);
+                    }
+                    if ticked || was_explained {
+                        this.push_card_state(cx);
+                    }
+                };
+                match res {
+                    Ok(v) => {
+                        let made = serde_json::from_value::<threadbear_core::inbox::ThreadSummary>(
+                            v["thread"].clone(),
+                        );
+                        match made {
+                            Ok(t) => {
+                                if same {
+                                    this.card
+                                        .carried
+                                        .insert(key, CarriedOn::Started(t.id.clone()));
+                                    // Ticked again while it was starting.
+                                    let unticked = this.card.next_picks.remove(&key);
+                                    if this.card.explain.remove(&key) || unticked {
+                                        this.push_card_state(cx);
+                                    }
+                                }
+                                if let Some(app) = this.app.upgrade() {
+                                    app.update(cx, |app, cx| {
+                                        app.store_reply_summary(t);
+                                        cx.notify();
+                                    });
+                                }
+                            }
+                            Err(_) if same => put_back(this, cx),
+                            Err(_) => {}
+                        }
+                    }
+                    Err(e) => {
+                        // Put back only when the runner refused it, so
+                        // nothing was made. A timeout or a lost connection
+                        // (a relay's Convex wait gives the runner's "other")
+                        // may yet start it there: the row stays off this
+                        // thread's next message, and starting it again gets
+                        // the same thread (carryOn's once per row).
+                        use threadbear_client::runner::{
+                            BAD_PARAMS, BUSY, METHOD_NOT_FOUND, NOT_ALLOWED,
+                        };
+                        let refused =
+                            matches!(e.code, BAD_PARAMS | BUSY | METHOD_NOT_FOUND | NOT_ALLOWED);
+                        if same && refused {
+                            put_back(this, cx);
+                        } else if same {
+                            this.card.carried.remove(&key);
+                        }
+                        if let Some(app) = this.app.upgrade() {
+                            app.update(cx, |app, cx| app.show_error(e.message, cx));
+                        }
+                    }
+                }
+                this.notify_transcript_card(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// ‹ and ›, and moving on after a pick: the asks slide like a deck while
     /// the heading stays put (ComposerCardHost.showPage). A click meanwhile
     /// goes to the page it's sliding to.
     fn set_page(&mut self, page: usize, cx: &mut Context<Self>) {
         let from = self.card.page;
         self.card.page = page;
+        if from != page {
+            // The page goes in the drafts file (`card_page_key`), so a crash
+            // brings back the one he was on too.
+            let app = self.app.clone();
+            cx.defer(move |cx| {
+                app.update(cx, |app, cx| app.drafts_changed(cx)).ok();
+            });
+        }
         if from != page {
             self.card.slide_serial += 1;
             let serial = self.card.slide_serial;
@@ -529,6 +929,39 @@ impl Composer {
         }
         self.notify_transcript_card(cx);
         cx.notify();
+    }
+
+    /// ‹ or ›: the page, and the cursor with it when it was in the box of
+    /// the ask going out of sight. A page out of sight isn't drawn, so keys
+    /// and a paste (Voice Type's) sent to its box went nowhere (16 Dec
+    /// 2026): they go to the new page's Something else box if it's open,
+    /// else to the message box.
+    fn turn_page(&mut self, page: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let from = self.card.page;
+        let was_in_box =
+            std::mem::take(&mut self.card.arrow_from_box) || self.in_page_box(window, cx);
+        self.set_page(page, cx);
+        if !was_in_box || from == page {
+            return;
+        }
+        if self.card.picks.get(&(page as i64)) == Some(&OWN_ANSWER) {
+            self.focus_answer_box(page, window, cx);
+        } else {
+            self.focus(window, cx);
+            crate::web_panels::keyboard_to_app(window);
+        }
+    }
+
+    /// The cursor's in the box of the ask the card is showing.
+    fn in_page_box(&self, window: &Window, cx: &App) -> bool {
+        self.card
+            .inputs
+            .get(&self.card.page)
+            .is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    fn note_arrow_press(&mut self, window: &Window, cx: &App) {
+        self.card.arrow_from_box = self.in_page_box(window, cx);
     }
 
     pub(crate) fn set_asks_card_offscreen(&mut self, offscreen: bool, cx: &mut Context<Self>) {
@@ -592,6 +1025,8 @@ impl Composer {
             window,
             move |this, input, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Change => this.answer_box_changed(input, cx),
+                // The number keys go while he's in here, and come back after.
+                InputEvent::Focus | InputEvent::Blur => this.notify_transcript_card(cx),
                 InputEvent::PressEnter {
                     secondary,
                     shift: false,
@@ -748,7 +1183,26 @@ impl Composer {
         }
         let answers_json: Vec<Value> = answers
             .iter()
-            .map(|(_, a)| json!({ "action": a.action, "answer": a.answer }))
+            .map(|(i, a)| {
+                let mut answer = json!({ "action": a.action, "answer": a.answer });
+                let ask = card.asks.get(*i);
+                // The buttons it drew, and what a rule card drew in place of
+                // its words: a card is drawn from the thread's events, so the
+                // runner checks these against the proposal before it acts.
+                if let Some(ask) = ask {
+                    answer["options"] = json!(composer::choices(ask));
+                }
+                if let Some(rule) = ask.and_then(|ask| ask.rule.as_ref()) {
+                    answer["rule"] = rule.to_json();
+                }
+                // And whether it drew anything beside the words and buttons
+                // (a reason, a note under a button, a link): a rule card of
+                // the runner's has none, so one that did isn't acted on.
+                if ask.is_some_and(Ask::draws_extras) {
+                    answer["extras"] = json!(true);
+                }
+                answer
+            })
             .collect();
         let images = composer::note_images(&card.asks, &picks, &self.card.notes);
         Some((
@@ -806,10 +1260,7 @@ impl Composer {
             return None;
         };
         self.sync_card(&card, cx);
-        if self.done_card_empty(&card, cx) {
-            return None;
-        }
-        if !self.card.offscreen {
+        if !self.card.offscreen || (card.is_done() && self.person_waiting(cx)) {
             return None;
         }
         // Keep arrival state aligned even when opening a thread scrolled up
@@ -840,9 +1291,11 @@ impl Composer {
         card: &AsksCard,
         origin: crate::open_gate::Origin,
         cwd: String,
-        is_coordinator: bool,
+        hides_done_archive: bool,
         is_archived: bool,
+        person_waiting: bool,
         link_cards: HashMap<(String, String), AnyElement>,
+        tasks: std::sync::Arc<HashMap<u64, crate::task_pills::Pill>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -855,9 +1308,11 @@ impl Composer {
         self.card.render_ctx = Some(TranscriptCardRenderCtx {
             origin,
             cwd,
-            is_coordinator,
+            hides_done_archive,
             is_archived,
+            person_waiting,
             link_cards: std::cell::RefCell::new(link_cards),
+            tasks,
         });
         let body = if card.is_done() {
             self.render_done_card(card, settle.filter(|_| !cx.reduce_motion()), window, cx)
@@ -902,10 +1357,10 @@ impl Composer {
     /// of the transcript viewport: shows its status, follow-up/still-open
     /// count, a Jump ↓ pill back to the card, and the Archive button.
     fn render_sticky_done_bar(&self, card: &AsksCard, cx: &mut Context<Self>) -> AnyElement {
-        let subtitle = sticky_done_subtitle(card);
+        let subtitle = sticky_done_subtitle(card, self.own_work_line(cx).is_some());
         let accent = style::accent(cx);
         let pane = self.pane.clone();
-        let archive = (!card.still_running() && !self.done_heading_dropped(cx))
+        let archive = (!card.still_running())
             .then(|| self.render_done_archive("sticky-done-archive", cx))
             .flatten();
         let left = if card.still_running() {
@@ -965,7 +1420,7 @@ impl Composer {
                             .child(sub),
                     )
                 })
-        } else if !self.done_heading_dropped(cx) {
+        } else {
             h_flex()
                 .flex_1()
                 .min_w_0()
@@ -993,24 +1448,6 @@ impl Composer {
                             .truncate()
                             .text_size(px(style::size::SMALL))
                             .text_color(style::secondary_label(cx))
-                            .child(sub),
-                    )
-                })
-        } else {
-            h_flex()
-                .flex_1()
-                .min_w_0()
-                .items_center()
-                .gap(px(6.))
-                .when_some(subtitle, |row, sub| {
-                    row.child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(style::size::LABEL))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(style::label_text(cx))
                             .child(sub),
                     )
                 })
@@ -1169,7 +1606,7 @@ impl Composer {
             .find(|(i, _)| card.can_answer(*i) && !filled.contains_key(&(*i as i64)))
             .map(|(_, ask)| ask)
             .or_else(|| card.asks.first())?;
-        let plain = threadbear_core::sidebar::preview_plain(&ask.action);
+        let plain = threadbear_core::sidebar::preview_plain(ask.preview_words());
         (!plain.is_empty()).then_some(plain)
     }
 
@@ -1177,29 +1614,11 @@ impl Composer {
     /// falling back to reading the pane directly outside transcript rendering.
     fn thread_flags(&self, cx: &App) -> Option<(bool, bool)> {
         if let Some(ctx) = &self.card.render_ctx {
-            return Some((ctx.is_coordinator, ctx.is_archived));
+            return Some((ctx.hides_done_archive, ctx.is_archived));
         }
         let pane = self.pane.upgrade()?;
         let summary = &pane.read(cx).summary;
-        Some((summary.is_coordinator(), summary.is_archived()))
-    }
-
-    /// A coordinator is never archived, so its done card has no Done
-    /// heading (26 Nov: Mike saw a lone "Done" on one), and with no
-    /// follow-ups or loose ends it has nothing to show at all. Waiting on
-    /// its own work, it still says what for.
-    fn done_heading_dropped(&self, cx: &App) -> bool {
-        self.thread_flags(cx)
-            .is_some_and(|(is_coordinator, _)| is_coordinator)
-            && self.waiting_on_work(cx).is_none()
-    }
-
-    fn done_card_empty(&self, card: &AsksCard, cx: &App) -> bool {
-        card.is_done()
-            && !card.still_running()
-            && card.next.is_empty()
-            && card.loose_ends.as_ref().is_none_or(|ends| ends.is_empty())
-            && self.done_heading_dropped(cx)
+        Some((summary.hides_done_archive(), summary.is_archived()))
     }
 
     /// Whether this composer is currently drawing an open Done card with its
@@ -1209,12 +1628,16 @@ impl Composer {
         let Some(card) = self.open_card(cx) else {
             return false;
         };
-        card.is_done() && !card.still_running() && !self.done_heading_dropped(cx)
+        card.is_done()
+            && !card.still_running()
+            && self
+                .thread_flags(cx)
+                .is_some_and(|(hides_done_archive, _)| !hides_done_archive)
     }
 
     fn render_done_archive(&self, id: &'static str, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (is_coordinator, is_archived) = self.thread_flags(cx)?;
-        if is_coordinator {
+        let (hides_done_archive, is_archived) = self.thread_flags(cx)?;
+        if hides_done_archive {
             return None;
         }
         // Already archived, it offers the way back instead (26 Nov: an
@@ -1264,6 +1687,7 @@ impl Composer {
     ) -> AnyElement {
         let mut column = v_flex().w_full();
         let this = cx.entity().downgrade();
+        let open_link = self.chip_opener(&this);
         // Background work still going (a land, a build, sub-agents): not done
         // yet, whatever the agent said, so no Done and no Archive until it's
         // over (Ville, 12 Nov). What's running is the transcript's last line.
@@ -1285,7 +1709,9 @@ impl Composer {
         // from, or the app restarting onto what it landed): what for, with a
         // spinner, as it hasn't finished (19 Nov: one waiting to land read
         // Done and was archived with nothing landed).
-        if !card.still_running() && !self.done_heading_dropped(cx) {
+        // Waiting for a person, the card above says what for and it isn't
+        // done (rows/person_wait.rs): only its follow-ups are left here.
+        if !card.still_running() && !self.person_waiting(cx) {
             let heading = self.done_heading(tick, cx);
             column = column.child(
                 h_flex()
@@ -1300,9 +1726,17 @@ impl Composer {
                     ),
             );
         }
+        // Work it started and is waiting on (an upload): how often that's
+        // looked at. Its check's next run isn't when the thread is back, so
+        // it isn't under "Coming back" (22 Dec 2026).
+        let work = self.own_work_line(cx);
+        if let Some(line) = &work {
+            column = column.child(small_label(line.clone(), cx));
+        }
         // What's still open (doneText): a booked check-in alone goes under
         // "Coming back", as it doesn't stop an archive.
-        if let Some(ends) = &card.loose_ends {
+        let shown_ends = card_ends(card, work.is_some());
+        if let Some(ends) = &shown_ends {
             if !ends.is_empty() {
                 let open = ends.iter().any(|e| !e.is_booked());
                 column = column.child(small_label(
@@ -1324,13 +1758,30 @@ impl Composer {
                         crate::icons::symbol("exclamationmark.circle")
                             .text_color(style::needs_you_text(cx))
                     };
+                    // An unmerged PR's chip in its words: "[repo #59] isn't merged".
+                    let line_words = match &end.pr {
+                        Some(pr) => crate::chips::row_words(
+                            &format!("loose-end-{n}"),
+                            vec![
+                                crate::chips::RowPiece::Chip(crate::chips::ChipKind::Pr {
+                                    title: pr.label.clone(),
+                                    url: pr.url.clone(),
+                                }),
+                                crate::chips::RowPiece::Words(format!(" {}", pr.after)),
+                            ],
+                            open_link.clone(),
+                            window,
+                            cx,
+                        ),
+                        None => end.line(&threadbear_core::chrono::Local).into_any_element(),
+                    };
                     let words = div()
                         .flex_1()
                         .min_w_0()
                         .text_size(px(style::size::BODY))
                         .line_height(px(style::size::BODY_LINE))
                         .text_color(style::label_text(cx))
-                        .child(end.line(&threadbear_core::chrono::Local));
+                        .child(line_words);
                     let mut line = h_flex()
                         .id(("loose-end", n))
                         .w_full()
@@ -1365,10 +1816,437 @@ impl Composer {
                 }
             }
         }
+        let closes = self.task_close_rows(cx);
+        if !closes.is_empty() {
+            column = self.render_done_tasks(column, &closes, cx);
+        }
         if !card.next.is_empty() {
             column = self.render_done_follow_ups(column, card, &this, window, cx);
         }
         column.into_any_element()
+    }
+
+    /// The user's tasks an agent finished in this thread, theirs to close
+    /// with a tick: (id, number, title, ticked and so closed). None with
+    /// Tasks off or on another runner's thread.
+    fn task_close_rows(&self, cx: &App) -> Vec<(String, u32, String, bool)> {
+        let (Some(app), Some(thread_id)) = (self.app.upgrade(), self.thread_id.as_ref()) else {
+            return Vec::new();
+        };
+        let state = app.read(cx);
+        if !state.task_workspace_on() || state.threads.get(thread_id).is_none_or(|t| t.is_remote())
+        {
+            return Vec::new();
+        }
+        state
+            .tasks_closing_with(thread_id)
+            .into_iter()
+            .filter_map(|t| {
+                let on = t.closing.as_ref()?.on;
+                Some((t.id.clone(), t.number, t.title.clone(), on))
+            })
+            .collect()
+    }
+
+    /// The Tasks strip: the user's tasks an agent finished here. A tick
+    /// closes one there and then; an untick opens it again.
+    fn render_done_tasks(
+        &self,
+        mut column: Div,
+        closes: &[(String, u32, String, bool)],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let Some(app) = self.app.upgrade() else {
+            return column;
+        };
+        column = column.child(small_label("Tasks", cx));
+        for (n, (task_id, number, title, on)) in closes.iter().enumerate() {
+            let (app, task_id, on) = (app.clone(), task_id.clone(), *on);
+            let line = h_flex()
+                .id(("task-close", n))
+                .w_full()
+                .items_start()
+                .mt(px(if n == 0 { 3. } else { 6. }))
+                .pl(px(metrics::ROW_INSET))
+                .pr(px(8.))
+                .py(px(5.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(|s| s.bg(style::hover_fill(cx)))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(metrics::ROW_WORDS - metrics::ROW_INSET))
+                        .h(px(style::size::BODY_LINE))
+                        .flex()
+                        .items_center()
+                        .child(tick_circle(on, None, cx)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(style::size::BODY))
+                        .line_height(px(style::size::BODY_LINE))
+                        .text_color(style::label_text(cx))
+                        .child(format!("Close #{number} {title}")),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .ml(px(8.))
+                        .text_size(px(style::size::SMALL))
+                        .line_height(px(style::size::BODY_LINE))
+                        .text_color(style::secondary_label(cx))
+                        .child(if on {
+                            "Closed"
+                        } else {
+                            "Agent says it's finished"
+                        }),
+                );
+            column = column.child(
+                crate::highlights::tipped(
+                    line,
+                    if on {
+                        "Closed. Untick to open it again"
+                    } else {
+                        "The agent says this is finished. Tick to close the task now"
+                    },
+                )
+                .on_click(move |_, _, cx| {
+                    app.update(cx, |app, cx| app.set_task_closing(&task_id, !on, cx));
+                }),
+            );
+        }
+        column
+    }
+
+    /// Where a follow-up's Save as a task saves it: the app and this
+    /// thread, with Tasks on and the thread this runner's. None hides the
+    /// menu's item, as the icon was hidden before it.
+    fn follow_up_save_target(
+        &self,
+        cx: &App,
+    ) -> Option<(WeakEntity<crate::app::Threadbear>, String)> {
+        let app = self.app.upgrade()?;
+        let state = app.read(cx);
+        if !state.task_workspace_on() {
+            return None;
+        }
+        let thread = state.threads.get(self.thread_id.as_ref()?)?;
+        if thread.is_remote() {
+            return None;
+        }
+        Some((self.app.clone(), thread.id.clone()))
+    }
+
+    /// The thread follow-up `index` was started in: from the note the
+    /// runner leaves on the thread (so after a restart too), else from the
+    /// reply to this app's own `threads.carryOn`.
+    fn follow_up_started(&self, card: &AsksCard, index: usize) -> Option<String> {
+        match self.card.carried.get(&(index as i64)) {
+            Some(CarriedOn::Started(id)) => Some(id.clone()),
+            _ => card.started_next.get(&(index as i64)).cloned(),
+        }
+    }
+
+    /// A follow-up's ⋯ (A of Mike's mockups, 21 Dec 2026): faint, brighter
+    /// while the pointer's on its row, and its menu holds what the row's
+    /// own icons did: Add to my next message, Start it in a new thread, Save
+    /// as a task, then Ask what this means. A click on it never ticks the
+    /// row. A spinner in its place while Start it in a new thread is on
+    /// its way, taking no clicks.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a row's state goes in as its own values, as render_done_follow_ups has them"
+    )]
+    fn follow_up_more_button(
+        &self,
+        index: usize,
+        text: &str,
+        ticked: bool,
+        explained: bool,
+        started: Option<String>,
+        group: SharedString,
+        this: &gpui::WeakEntity<Self>,
+        cx: &App,
+    ) -> AnyElement {
+        const TIP: &str = "More for this follow-up";
+        let id = SharedString::from(format!("follow-up-more-{index}"));
+        let slot = || {
+            div()
+                .flex_none()
+                .mx(px(6.))
+                .h(px(style::size::BODY_LINE))
+                .flex()
+                .items_center()
+        };
+        if matches!(
+            self.card.carried.get(&(index as i64)),
+            Some(CarriedOn::Starting)
+        ) {
+            return slot()
+                .child(
+                    crate::highlights::tipped_as(
+                        div()
+                            .id(id)
+                            .size(px(22.))
+                            .flex()
+                            .items_center()
+                            .justify_center(),
+                        "Starting it in a new thread",
+                        Role::Image,
+                    )
+                    .child(
+                        crate::spinner::Spinner::new()
+                            .color(style::quiet_text(cx))
+                            .with_size(px(12.)),
+                    ),
+                )
+                .into_any_element();
+        }
+        let save = self.follow_up_save_target(cx);
+        // What Start it in a new thread does from here: open the thread it
+        // started, or start one for the row as it is now.
+        let start = match started {
+            Some(id) => Some(Err(id)),
+            None => self.card.source_seq.map(Ok),
+        };
+        let text = text.to_owned();
+        let this = this.clone();
+        let build = std::rc::Rc::new(
+            move |menu: gpui_kit::component::menu::PopupMenu,
+                  owner: AnyWindowHandle,
+                  _: &mut Window,
+                  _: &mut Context<gpui_kit::component::menu::PopupMenu>| {
+                use gpui_kit::component::menu::PopupMenuItem;
+                // Each runs in the thread's window once the menu has gone:
+                // the menu may be in a window of its own (popup_host.rs).
+                let run = |act: std::rc::Rc<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)>| {
+                    let this = this.clone();
+                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        let (this, act) = (this.clone(), act.clone());
+                        cx.defer(move |cx| {
+                            owner
+                                .update(cx, |_, window, cx| {
+                                    this.update(cx, |c, cx| act(c, window, cx)).ok();
+                                })
+                                .ok();
+                        });
+                    }
+                };
+                let mut menu = menu.min_w(px(FOLLOW_UP_MENU_WIDTH)).item(
+                    PopupMenuItem::new("Add to my next message")
+                        .icon(crate::icons::symbol("text.bubble"))
+                        .checked(ticked)
+                        .on_click(run(std::rc::Rc::new(move |c, window, cx| {
+                            c.toggle_follow_up(index, window, cx)
+                        }))),
+                );
+                match start.clone() {
+                    Some(Ok(source)) => {
+                        let text = text.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new("Start it in a new thread")
+                                .icon(crate::icons::symbol("square.and.pencil"))
+                                .on_click(run(std::rc::Rc::new(move |c, _, cx| {
+                                    c.carry_on_follow_up(index, text.clone(), source, cx)
+                                }))),
+                        );
+                    }
+                    Some(Err(id)) => {
+                        let target = format!("thread:{id}");
+                        menu = menu.item(
+                            PopupMenuItem::new("Open the new thread")
+                                .icon(crate::icons::symbol("arrow.up.forward"))
+                                .on_click(run(std::rc::Rc::new(move |c, window, cx| {
+                                    c.open_ask_link(&target, window, cx)
+                                }))),
+                        );
+                    }
+                    None => {}
+                }
+                if let Some((app, thread_id)) = save.clone() {
+                    let text = text.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Save as a task")
+                            .icon(crate::icons::symbol("checklist"))
+                            .on_click(run(std::rc::Rc::new(move |_, window, cx| {
+                                app.update(cx, |app, cx| {
+                                    app.capture_follow_up(&thread_id, &text, window, cx)
+                                })
+                                .ok();
+                            }))),
+                    );
+                }
+                menu.separator().item(
+                    PopupMenuItem::new("Ask what this means")
+                        .icon(crate::icons::symbol("questionmark.circle"))
+                        .checked(explained)
+                        .on_click(run(std::rc::Rc::new(move |c, window, cx| {
+                            c.toggle_explain(index, window, cx)
+                        }))),
+                )
+            },
+        );
+        let dots =
+            |id: SharedString, open: bool| MoreDots::new(id, group.clone(), explained, open, cx);
+        // The press is the ⋯'s alone: without this the row under it took
+        // the click too and ticked itself.
+        let own_press =
+            |el: Div| el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        if crate::popup_host::supported() {
+            let bounds_cell = std::rc::Rc::new(std::cell::Cell::new(Bounds::default()));
+            let capture = bounds_cell.clone();
+            let tag = SharedString::from(format!("follow-up-more-{index}"));
+            let open = crate::popup_host::is_open_for(&tag);
+            let trigger = crate::highlights::tipped(dots(id, open).into_inner(), TIP)
+                .on_click(move |event: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    let mut at = bounds_cell.get();
+                    if at.is_empty() {
+                        at = Bounds::new(event.position(), size(px(1.), px(1.)));
+                    }
+                    // Its right edge under the ⋯'s, as the mockup has it:
+                    // the popup lines its left edge up with the anchor's.
+                    let width = px(FOLLOW_UP_MENU_WIDTH);
+                    let anchor = Bounds::new(
+                        point(at.right() - width, at.origin.y),
+                        size(width, at.size.height),
+                    );
+                    let owner = window.window_handle();
+                    let build = build.clone();
+                    crate::popup_host::open_menu(
+                        tag.clone(),
+                        true,
+                        anchor,
+                        width,
+                        window,
+                        cx,
+                        move |menu, popup_window, cx| build(menu, owner, popup_window, cx),
+                    );
+                    window.refresh();
+                })
+                .child(
+                    canvas(move |bounds, _, _| capture.set(bounds), |_, _, _, _| {})
+                        .absolute()
+                        .inset_0(),
+                );
+            return own_press(slot()).child(trigger).into_any_element();
+        }
+        use gpui_kit::component::menu::DropdownMenu as _;
+        own_press(slot())
+            .child(
+                crate::highlights::tipped(div().id(id).flex_none(), TIP).child(
+                    dots(
+                        SharedString::from(format!("follow-up-more-dots-{index}")),
+                        false,
+                    )
+                    .dropdown_menu_with_anchor(
+                        gpui_kit::Anchor::TopRight,
+                        move |menu, window, cx| {
+                            let owner = window.window_handle();
+                            build(menu, owner, window, cx)
+                        },
+                    ),
+                ),
+            )
+            .into_any_element()
+    }
+
+    /// Under a follow-up started in a new thread: "Started in a new
+    /// thread", in the accent as a link is, opening that thread. A click
+    /// on it doesn't tick the row.
+    fn follow_up_started_line(
+        &self,
+        index: usize,
+        thread_id: String,
+        this: &gpui::WeakEntity<Self>,
+        cx: &App,
+    ) -> AnyElement {
+        let this = this.clone();
+        let accent = style::accent(cx);
+        crate::highlights::tipped(
+            h_flex()
+                .id(("follow-up-started", index))
+                .mt(px(2.))
+                .gap(px(4.))
+                .items_center()
+                .cursor_pointer()
+                .text_size(px(style::size::LABEL))
+                .line_height(px(17.))
+                .text_color(accent)
+                .child("Started in a new thread")
+                .child(
+                    crate::icons::symbol("arrow.up.forward")
+                        .with_size(px(11.))
+                        .text_color(accent),
+                ),
+            "Open the thread it started",
+        )
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            if let Some(this) = this.upgrade() {
+                let target = format!("thread:{thread_id}");
+                this.update(cx, |this, cx| this.open_ask_link(&target, window, cx));
+            }
+        })
+        .into_any_element()
+    }
+
+    /// " [pr: README images #59] [thread: Fix login]": a row's chips, for
+    /// the dump; nothing for a row with none.
+    #[cfg(feature = "automation")]
+    fn chips_said(text: &str, tasks: &HashMap<u64, crate::task_pills::Pill>, cx: &App) -> String {
+        crate::chips::row_pieces(text, tasks, cx)
+            .map(|pieces| {
+                crate::chips::described_pieces(&pieces)
+                    .iter()
+                    .map(|c| format!(" [{c}]"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// A chip's click on the card: its link, followed as the card's links are.
+    fn chip_opener(&self, this: &gpui::WeakEntity<Self>) -> crate::chips::OpenLink {
+        let this = this.clone();
+        std::rc::Rc::new(move |target: &str, window: &mut Window, cx: &mut App| {
+            let Some(this) = this.upgrade() else {
+                return;
+            };
+            let target = target.to_owned();
+            this.update(cx, |this, cx| this.open_ask_link(&target, window, cx));
+        })
+    }
+
+    /// A follow-up's words: its PRs, threads, tasks and cards as chips
+    /// among them (B of Mike's mockups, 17 Dec 2026), its other links as
+    /// their words; just its words when it has none.
+    fn follow_up_words(
+        &self,
+        index: usize,
+        text: &str,
+        this: &gpui::WeakEntity<Self>,
+        window: &Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let tasks = self
+            .card
+            .render_ctx
+            .as_ref()
+            .map(|ctx| ctx.tasks.clone())
+            .unwrap_or_default();
+        match crate::chips::row_pieces(text, &tasks, cx) {
+            Some(pieces) => crate::chips::row_words(
+                &format!("follow-up-{index}"),
+                pieces,
+                self.chip_opener(this),
+                window,
+                cx,
+            ),
+            None => threadbear_core::chips::link_words(text).into_any_element(),
+        }
     }
 
     fn render_done_follow_ups(
@@ -1388,7 +2266,9 @@ impl Composer {
             },
             cx,
         ));
+        let mut first = true;
         for (index, follow_up) in card.next.iter().enumerate() {
+            let top = if std::mem::take(&mut first) { 3. } else { 6. };
             let (ticked, explained) = (
                 self.card.next_picks.contains(&(index as i64)),
                 self.card.explain.contains(&(index as i64)),
@@ -1405,17 +2285,19 @@ impl Composer {
                 window.request_animation_frame();
             }
             let this2 = this.clone();
-            let this3 = this.clone();
+            let group = SharedString::from(format!("follow-up-row-{index}"));
+            let started = self.follow_up_started(card, index);
             // A row is a body line, 8 over and 8 under; its hover fill
             // reaches 5 past the line each way (drawHoveredRow), so the
             // fills sit 6 apart.
             column = column.child(
                 h_flex()
                     .id(("follow-up", index))
+                    .group(group.clone())
                     .role(Role::Button)
                     .w_full()
                     .items_start()
-                    .mt(px(if index == 0 { 3. } else { 6. }))
+                    .mt(px(top))
                     .pl(px(metrics::ROW_INSET))
                     .py(px(5.))
                     .rounded(px(6.))
@@ -1453,7 +2335,9 @@ impl Composer {
                                     .text_size(px(style::size::BODY))
                                     .line_height(px(style::size::BODY_LINE))
                                     .text_color(style::label_text(cx))
-                                    .child(follow_up.clone()),
+                                    .child(
+                                        self.follow_up_words(index, follow_up, this, window, cx),
+                                    ),
                             )
                             .when(suggested, |s| {
                                 s.child(
@@ -1474,40 +2358,16 @@ impl Composer {
                                                 .child("Recommended"),
                                         ),
                                 )
+                            })
+                            // Started in a new thread from its ⋯: a link to
+                            // that thread, and he stays on this one.
+                            .when_some(started.clone(), |s, id| {
+                                s.child(self.follow_up_started_line(index, id, this, cx))
                             }),
                     )
-                    .child(
-                        div()
-                            .id(("follow-up-explain", index))
-                            .role(Role::Button)
-                            .flex_none()
-                            .mx(px(8.))
-                            .size(px(22.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_full()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(style::hover_fill(cx)))
-                            .child(
-                                Icon::from(IconName::CircleQuestionMark)
-                                    .with_size(px(14.))
-                                    .text_color(if explained {
-                                        style::accent(cx)
-                                    } else {
-                                        style::quiet_text(cx)
-                                    }),
-                            )
-                            .tip("Ask what this means")
-                            .on_click(move |_, window, cx| {
-                                cx.stop_propagation();
-                                if let Some(this) = this3.upgrade() {
-                                    this.update(cx, |this, cx| {
-                                        this.toggle_explain(index, window, cx)
-                                    });
-                                }
-                            }),
-                    ),
+                    .child(self.follow_up_more_button(
+                        index, follow_up, ticked, explained, started, group, this, cx,
+                    )),
             );
         }
         column
@@ -1523,6 +2383,7 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.card.keys_on = self.number_keys_ask(card, window, cx);
         let paged = is_paged(card);
         let page = self.card.page.min(card.asks.len().saturating_sub(1));
         let words = asks_card_title(card);
@@ -1548,7 +2409,15 @@ impl Composer {
                 cx,
             ));
         if paged {
-            let (this_back, this_next) = (this.clone(), this);
+            let (this_back, this_next) = (this.clone(), this.clone());
+            let press = move || {
+                let this = this.clone();
+                move |window: &mut Window, cx: &mut App| {
+                    if let Some(this) = this.upgrade() {
+                        this.update(cx, |this, cx| this.note_arrow_press(window, cx));
+                    }
+                }
+            };
             let right = h_flex()
                 .flex_none()
                 .items_center()
@@ -1558,9 +2427,12 @@ impl Composer {
                     "Previous ask",
                     ("page-back", 0usize),
                     cx,
-                    move |_, _, cx| {
+                    press(),
+                    move |_, window, cx| {
                         if let Some(this) = this_back.upgrade() {
-                            this.update(cx, |this, cx| this.set_page(page.saturating_sub(1), cx));
+                            this.update(cx, |this, cx| {
+                                this.turn_page(page.saturating_sub(1), window, cx)
+                            });
                         }
                     },
                 ))
@@ -1579,9 +2451,10 @@ impl Composer {
                     "Next ask",
                     ("page-next", 0usize),
                     cx,
-                    move |_, _, cx| {
+                    press(),
+                    move |_, window, cx| {
                         if let Some(this) = this_next.upgrade() {
-                            this.update(cx, |this, cx| this.set_page(page + 1, cx));
+                            this.update(cx, |this, cx| this.turn_page(page + 1, window, cx));
                         }
                     },
                 ));
@@ -1738,10 +2611,14 @@ pub(crate) trait AskHost: Sized + 'static {
         cx: &mut Context<Self>,
     );
     /// When this answer was picked, if that was a click a moment ago: its
-    /// button fills and hops, or its row's circle pops. None where a host
+    /// row's circle pops. None where a host
     /// doesn't animate its picks.
     fn ask_picked_at(&self, _ask: usize, _option: i64) -> Option<Instant> {
         None
+    }
+    /// Whether the number keys answer this ask now.
+    fn ask_has_keys(&self, _ask: usize) -> bool {
+        false
     }
     fn ask_open_link(&mut self, target: &str, window: &mut Window, cx: &mut Context<Self>);
     /// The card a link button shows while the pointer rests on it (a page's
@@ -1799,7 +2676,7 @@ pub(crate) trait AskHost: Sized + 'static {
     }
 
     /// An ask: its paragraph (numbered on a card of several), where, its
-    /// links, and its answers as buttons or rows, with Something else's box.
+    /// links, and its answers as rows, with Something else's box.
     #[expect(
         clippy::too_many_lines,
         reason = "baselined at 295 lines when the lint was turned on (20 Nov 2026); split it when it's next worked on"
@@ -1817,13 +2694,12 @@ pub(crate) trait AskHost: Sized + 'static {
         let picking = picked
             .and_then(|p| self.ask_picked_at(index, p))
             .map(|at| at.elapsed())
-            .filter(|e| *e < threadbear_core::juice::PICK);
+            .filter(|e| *e < threadbear_core::juice::TICK_POP);
         if picking.is_some() {
             window.request_animation_frame();
         }
-        let choices = composer::choices(ask);
         // A numbered ask's text starts past its number, as in a list in a
-        // message; its buttons line up with the text, not the number.
+        // message; its rows line up with the text, not the number.
         let indent = if numbered {
             px(metrics::INDENT)
         } else {
@@ -1834,13 +2710,19 @@ pub(crate) trait AskHost: Sized + 'static {
         let (origin, cwd) = self.ask_place(cx);
         // The paragraph, 12 under what's above, in a message's markdown, so a
         // list in the why looks the way it would in the message.
-        let text = crate::open_gate::reading_markdown_view(
-            ("ask-text", index),
-            ask_paragraph(ask),
-            origin,
-            &cwd,
-        )
-        .style(self.ask_reading_style(cx));
+        // A rule card's question is the runner's own words about a rule, so
+        // plain text like the blocks under it: nothing in a rule is markup.
+        let text = match &ask.rule {
+            Some(rule) => div().w_full().child(rule.title.clone()).into_any_element(),
+            None => crate::open_gate::reading_markdown_view(
+                ("ask-text", index),
+                ask_paragraph(ask),
+                origin,
+                &cwd,
+            )
+            .style(self.ask_reading_style(cx))
+            .into_any_element(),
+        };
         let paragraph = if numbered {
             // The number where a list's goes (MarkdownRenderer.markerStart).
             h_flex()
@@ -1866,6 +2748,9 @@ pub(crate) trait AskHost: Sized + 'static {
                 .line_height(px(style::size::BODY_LINE))
                 .child(paragraph),
         );
+        if let Some(rule) = &ask.rule {
+            block = block.child(rule_change(rule, indent, cx));
+        }
         // A quiet line of its own, 2 under the paragraph.
         if let Some(place) = ask.where_.as_deref().filter(|w| !w.is_empty()) {
             block = block.child(
@@ -1892,8 +2777,7 @@ pub(crate) trait AskHost: Sized + 'static {
                     .map(|target| (n, link.title.clone(), target))
             })
             .collect();
-        let has_links = !links.is_empty();
-        if has_links {
+        if !links.is_empty() {
             let mut row = h_flex()
                 .w_full()
                 .pl(indent)
@@ -1952,98 +2836,7 @@ pub(crate) trait AskHost: Sized + 'static {
             }
             block = block.child(row);
         }
-        if ask.option_notes.is_empty() {
-            // Buttons on 38 pt lines that wrap, 2 and then 6 under what's
-            // above, four spaces apart, with Something else… after them.
-            let mut buttons = h_flex()
-                .w_full()
-                .pl(indent)
-                // 6 under the links' line, or 2 and 6 under the words.
-                .mt(px(if has_links {
-                    metrics::BUTTONS_BEFORE
-                } else {
-                    metrics::ASK_AFTER + metrics::BUTTONS_BEFORE
-                }))
-                .py(px(half))
-                .flex_wrap()
-                .gap_x(px(metrics::BUTTON_GAP))
-                .gap_y(px(half * 2.));
-            for (n, choice) in choices.iter().enumerate() {
-                let is_picked = picked == Some(n as i64);
-                let look = if is_picked {
-                    ButtonLook::Picked
-                } else if ask.suggested == Some(n) {
-                    ButtonLook::Suggested
-                } else {
-                    ButtonLook::Plain
-                };
-                let title = if is_picked {
-                    format!("✓ {choice}")
-                } else {
-                    choice.clone()
-                };
-                let this = this.clone();
-                let button = match picking.filter(|_| is_picked) {
-                    Some(since) => picking_button(
-                        ("answer", index * 100 + n),
-                        &title,
-                        "Pick this answer",
-                        since,
-                        cx,
-                    ),
-                    None => card_button(
-                        ("answer", index * 100 + n),
-                        &title,
-                        look,
-                        "Pick this answer",
-                        cx,
-                    ),
-                };
-                buttons = buttons.child(button.on_click(move |_, window, cx| {
-                    if let Some(this) = this.upgrade() {
-                        this.update(cx, |this, cx| {
-                            this.ask_pick_answer(index, n as i64, window, cx)
-                        });
-                    }
-                }));
-            }
-            let own = picked == Some(OWN_ANSWER);
-            let this2 = this.clone();
-            let own_button = match picking.filter(|_| own) {
-                Some(since) => picking_button(
-                    ("answer-own", index),
-                    "✓ Something else",
-                    "Answer in your own words",
-                    since,
-                    cx,
-                ),
-                None => card_button(
-                    ("answer-own", index),
-                    if own {
-                        "✓ Something else"
-                    } else {
-                        "Something else…"
-                    },
-                    if own {
-                        ButtonLook::Picked
-                    } else {
-                        ButtonLook::Plain
-                    },
-                    "Answer in your own words",
-                    cx,
-                ),
-            };
-            buttons = buttons.child(own_button.on_click(move |_, window, cx| {
-                if let Some(this) = this2.upgrade() {
-                    this.update(cx, |this, cx| {
-                        this.ask_pick_answer(index, OWN_ANSWER, window, cx)
-                    });
-                }
-            }));
-            block = block.child(buttons);
-        } else {
-            block = block.child(self.render_answer_rows(index, ask, picked, picking, indent, cx));
-        }
+        block = block.child(self.render_answer_rows(index, ask, picked, picking, indent, cx));
         if picked == Some(OWN_ANSWER) {
             let input = self.ask_answer_box(index, window, cx);
             let this3 = this.clone();
@@ -2062,7 +2855,7 @@ pub(crate) trait AskHost: Sized + 'static {
                     .absolute()
                     .size_full()
             });
-            // AskAnswerBox: 8 under the buttons, 10 and 6 in from its edge.
+            // AskAnswerBox: 8 under the rows, 10 and 6 in from its edge.
             block = block.child(
                 div()
                     .pl(indent)
@@ -2158,6 +2951,7 @@ pub(crate) trait AskHost: Sized + 'static {
         // note just under its label, the code pad under the last, and a line
         // of 8 under the box.
         let last = choices.len();
+        let keys = self.ask_has_keys(index);
         let mut rows = v_flex()
             .mt(px(4.))
             .mb(px(8.))
@@ -2271,6 +3065,11 @@ pub(crate) trait AskHost: Sized + 'static {
                                         .child(note),
                                 )
                             }),
+                    )
+                    // Its place is kept while it's away, so nothing moves as he types.
+                    .children(
+                        card_keys::key(n, own)
+                            .map(|key| key_cap(key, cx).when(!keys, |s| s.invisible())),
                     ),
             );
         }
@@ -2310,6 +3109,10 @@ impl AskHost for Composer {
         cx: &mut Context<Self>,
     ) {
         self.pick_answer(ask, option, window, cx);
+    }
+
+    fn ask_has_keys(&self, ask: usize) -> bool {
+        self.card.keys_on == Some(ask)
     }
 
     fn ask_picked_at(&self, ask: usize, option: i64) -> Option<Instant> {
@@ -2431,6 +3234,7 @@ impl AskHost for Composer {
                     .border(gpui_kit::px(0.5))
                     .border_color(style::hairline(cx))
                     .bg(style::chip_fill(cx))
+                    .children(self.pictures.get(&id).map(|c| c.place.tracker()))
                     .when_some(path, |d, path| {
                         d.child(
                             img(crate::rows::markdown::file_picture(&path.to_string_lossy()))
@@ -2661,6 +3465,12 @@ impl Composer {
                 choices.join(" | "),
                 answer
             ));
+            // A rule card's blocks, as drawn under its question.
+            if let Some(rule) = &ask.rule {
+                lines.push(format!("     rule: {}", rule.title));
+                lines.extend(rule.remove.iter().map(|l| format!("     out: {l}")));
+                lines.extend(rule.add.iter().map(|l| format!("     in: {l}")));
+            }
         }
         Some(lines)
     }
@@ -2795,7 +3605,8 @@ impl Composer {
                     });
                 }
             }
-            ["page", n] => self.set_page(n.parse().map_err(|_| "bad page")?, cx),
+            // As ‹ and › do it, the cursor going along.
+            ["page", n] => self.turn_page(n.parse().map_err(|_| "bad page")?, window, cx),
             ["next", n] => self.toggle_follow_up(n.parse().map_err(|_| "bad index")?, window, cx),
             ["explain", n] => self.toggle_explain(n.parse().map_err(|_| "bad index")?, window, cx),
             ["link", a, n] => {
@@ -2870,33 +3681,59 @@ impl Composer {
                     .read(cx)
                     .ask_link_words(&link.title, &target)
             });
-        if self.done_card_empty(&card, cx) {
-            return None;
-        }
         if card.is_done() {
             if card.still_running() {
                 lines.push("Still running".to_owned());
-            } else if !self.done_heading_dropped(cx) {
+            } else {
                 lines.push(
                     self.waiting_on_work(cx)
                         .map(|(words, _)| words)
                         .unwrap_or_else(|| "Done".to_owned()),
                 );
             }
+            if let Some(line) = self.own_work_line(cx) {
+                lines.push(line);
+            }
+            // What closes with the thread, ticked unless he unticked it.
+            for (_, number, title, on) in self.task_close_rows(cx) {
+                let tick = if on { "[x]" } else { "[ ]" };
+                lines.push(format!("{tick} Close #{number} {title}"));
+            }
+            // An unmerged PR still open, as its chip and words.
+            for end in card.loose_ends.iter().flatten() {
+                if let Some(pr) = &end.pr {
+                    lines.push(format!("still open: [pr: {}] {}", pr.label, pr.after));
+                }
+            }
+            let tasks = self
+                .pane
+                .upgrade()
+                .map(|pane| pane.read(cx).task_pills(usize::MAX, cx))
+                .unwrap_or_default();
             for (i, next) in card.next.iter().enumerate() {
                 let tick = if self.card.next_picks.contains(&(i as i64)) {
                     "[x]"
                 } else {
                     "[ ]"
                 };
+                // Its words as drawn, then the chips among them.
                 lines.push(format!(
-                    "{tick} {next}{}",
+                    "{tick} {}{}{}",
+                    threadbear_core::chips::link_words(next),
                     if self.card.explain.contains(&(i as i64)) {
                         " (?)"
                     } else {
                         ""
-                    }
+                    },
+                    Self::chips_said(next, &tasks, cx)
                 ));
+                // Started in a new thread from its ⋯ menu, in the row's own
+                // words, which the parity run looks for.
+                if let Some(id) = self.follow_up_started(&card, i) {
+                    lines.push(format!("    Started in a new thread: {id}"));
+                } else if self.card.carried.contains_key(&(i as i64)) {
+                    lines.push("    new thread: starting".to_owned());
+                }
             }
         } else {
             lines.push("Needs you".to_owned());
@@ -2928,20 +3765,15 @@ impl Composer {
             return None;
         }
         let card = self.open_card(cx)?;
-        if self.done_card_empty(&card, cx) {
-            return None;
-        }
         if card.is_done() {
             let title = if card.still_running() {
                 Some("Still running".to_owned())
             } else if let Some((words, _)) = self.waiting_on_work(cx) {
                 Some(words)
-            } else if !self.done_heading_dropped(cx) {
-                Some("Done".to_owned())
             } else {
-                None
+                Some("Done".to_owned())
             };
-            let sub = sticky_done_subtitle(&card);
+            let sub = sticky_done_subtitle(&card, self.own_work_line(cx).is_some());
             return match (title, sub) {
                 (Some(title), Some(sub)) => Some(format!("{title}: {sub}")),
                 (Some(title), None) => Some(title),
@@ -2957,36 +3789,23 @@ impl Composer {
     }
 }
 
-/// Summary-based check matching `Composer::done_heading_dropped`, safe to call
-/// from `ThreadPane` without borrowing `Composer`.
-pub(crate) fn done_heading_dropped_for(summary: &threadbear_core::inbox::ThreadSummary) -> bool {
-    summary.is_coordinator()
-        && (!summary.waiting_on_work()
-            || threadbear_core::sidebar::work_wait_row(
-                summary,
-                &threadbear_core::chrono::Local::now(),
-            )
-            .is_none())
-}
-
-/// Summary-based check matching `Composer::done_card_empty`, safe to call from
-/// `ThreadPane` without borrowing `Composer`.
-pub(crate) fn done_card_empty_for(
-    summary: &threadbear_core::inbox::ThreadSummary,
-    card: &AsksCard,
-) -> bool {
-    card.is_done()
-        && !card.still_running()
-        && card.next.is_empty()
-        && card.loose_ends.as_ref().is_none_or(|ends| ends.is_empty())
-        && done_heading_dropped_for(summary)
+/// The loose ends the card lists: without the check on the work it's waiting
+/// on while its heading says that (`waiting`).
+fn card_ends(card: &AsksCard, waiting: bool) -> Option<Vec<threadbear_core::reducer::LooseEnd>> {
+    let ends = card.loose_ends.as_ref()?;
+    Some(
+        ends.iter()
+            .filter(|e| !(waiting && e.work))
+            .cloned()
+            .collect(),
+    )
 }
 
 /// Short count subtitle for the sticky Done bar when the card is scrolled out
 /// of view (e.g. "3 follow-ups", "2 still open · 3 follow-ups").
-fn sticky_done_subtitle(card: &AsksCard) -> Option<String> {
+fn sticky_done_subtitle(card: &AsksCard, waiting: bool) -> Option<String> {
     let mut parts = Vec::new();
-    if let Some(ends) = &card.loose_ends {
+    if let Some(ends) = &card_ends(card, waiting) {
         if !ends.is_empty() {
             let open = ends.iter().filter(|e| !e.is_booked()).count();
             if open > 0 {
@@ -3043,6 +3862,77 @@ fn apply_card_settle(
     }
 }
 
+/// A rule card's change under its question (Mike's pick, 18 Dec 2026): the
+/// rule line taken out, struck through in a block of its own, then the lines
+/// put in. Plain text, never Markdown, and never cut short: his click
+/// approves the rule as its characters are, so he sees every one.
+fn rule_change(rule: &AskRule, indent: Pixels, cx: &App) -> AnyElement {
+    let line = |text: &str, removed: bool| {
+        let (bar, wash) = if removed {
+            (style::diff_removed_gutter(cx), style::diff_removed_bg(cx))
+        } else {
+            (style::diff_added_gutter(cx), style::diff_added_bg(cx))
+        };
+        div()
+            .w_full()
+            .min_w_0()
+            .px(px(metrics::RULE_PAD_X))
+            .py(px(metrics::RULE_PAD_Y))
+            .rounded(px(6.))
+            .border_l(px(3.))
+            .border_color(bar)
+            .bg(wash)
+            .text_size(px(style::size::WORK))
+            .line_height(px(metrics::RULE_LINE))
+            .when(removed, |d| {
+                d.text_color(style::quiet_text(cx)).line_through()
+            })
+            .child(text.to_owned())
+    };
+    v_flex()
+        .w_full()
+        .pl(indent)
+        .mt(px(metrics::RULE_BEFORE))
+        .gap(px(metrics::RULE_GAP))
+        .children(rule.remove.iter().map(|text| line(text, true)))
+        .children(rule.add.iter().map(|text| line(text, false)))
+        .into_any_element()
+}
+
+/// How tall a rule card's blocks are, about: for is_paged, which can't measure.
+fn rule_change_height(rule: &AskRule) -> f32 {
+    // Characters on a line of a block at its text size.
+    let width_chars = 60_f32;
+    let blocks = rule.remove.iter().chain(&rule.add);
+    let count = blocks.clone().count() as f32;
+    let lines: f32 = blocks
+        .map(|text| (text.chars().count() as f32 / width_chars).ceil().max(1.))
+        .sum();
+    metrics::RULE_BEFORE
+        + lines * metrics::RULE_LINE
+        + count * 2. * metrics::RULE_PAD_Y
+        + (count - 1.).max(0.) * metrics::RULE_GAP
+}
+
+/// The number key that picks an answer, at the end of its row: a quiet
+/// outline, so the card still reads as answers.
+fn key_cap(key: String, cx: &App) -> Div {
+    let colour = style::secondary_label(cx);
+    div()
+        .flex_none()
+        .mt(px(1.))
+        .min_w(px(17.))
+        .px(px(4.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(colour.opacity(0.4))
+        .text_color(colour)
+        .text_size(px(10.5))
+        .line_height(px(14.))
+        .text_center()
+        .child(key)
+}
+
 /// Over this, a card of several asks shows one at a time (ComposerCardHost.
 /// pagedOver is 240 pt). The Swift app measures the laid-out text; this
 /// estimates it from the same line heights, and the first frame can't be
@@ -3057,21 +3947,36 @@ pub(crate) fn is_paged(card: &AsksCard) -> bool {
         .asks
         .iter()
         .map(|ask| {
-            let lines: f32 = ask_paragraph(ask)
+            // A rule card draws its short question, then the change in blocks.
+            let paragraph = match &ask.rule {
+                Some(rule) => rule.title.clone(),
+                None => ask_paragraph(ask),
+            };
+            let lines: f32 = paragraph
                 .split('\n')
                 .map(|line| (line.chars().count() as f32 / width_chars).ceil().max(1.))
                 .sum();
+            let change = ask.rule.as_ref().map_or(0., rule_change_height);
             let place = if ask.where_.as_deref().is_some_and(|w| !w.is_empty()) {
                 metrics::ASK_AFTER + metrics::WHERE_LINE
             } else {
                 0.
             };
-            let answers = if ask.option_notes.is_empty() {
-                metrics::ASK_AFTER + metrics::BUTTONS_BEFORE + metrics::BUTTON_LINE
+            // Include the free answer and count older answers without a note
+            // as single-line rows. Links still take their own line above.
+            let links = if ask.links.is_empty() {
+                0.
             } else {
-                38. * (ask.options.len() as f32 + 1.)
+                metrics::BUTTON_LINE
             };
-            metrics::ASK_BEFORE + lines * style::size::BODY_LINE + place + answers
+            let notes = ask
+                .option_notes
+                .iter()
+                .filter(|note| !note.is_empty())
+                .count();
+            let answers =
+                links + 12. + 32. * (composer::choices(ask).len() + 1) as f32 + 13. * notes as f32;
+            metrics::ASK_BEFORE + lines * style::size::BODY_LINE + change + place + answers
         })
         .sum();
     metrics::HEADING + metrics::HEADING_SPACING + height > 240.
@@ -3152,6 +4057,13 @@ pub(crate) mod metrics {
     pub const ASK_BEFORE: f32 = 12.;
     pub const ASK_AFTER: f32 = 2.;
     pub const WHERE_LINE: f32 = 19.;
+    /// A rule card's blocks: 8 under its question, 6 apart, their text at
+    /// the small size with room round it.
+    pub const RULE_BEFORE: f32 = 8.;
+    pub const RULE_GAP: f32 = 6.;
+    pub const RULE_LINE: f32 = 20.;
+    pub const RULE_PAD_X: f32 = 12.;
+    pub const RULE_PAD_Y: f32 = 8.;
     /// A line of buttons, 6 under what's over it: rows that wrap keep this apart.
     pub const BUTTON_LINE: f32 = 38.;
     pub const BUTTONS_BEFORE: f32 = 6.;
@@ -3221,7 +4133,6 @@ fn card_title(
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum ButtonLook {
     Plain,
-    Suggested,
     Picked,
 }
 
@@ -3230,9 +4141,6 @@ fn button_shadow() -> Vec<BoxShadow> {
     vec![BoxShadow::new(px(0.), px(1.), hsla(0., 0., 0., 0.25)).blur_radius(px(1.5))]
 }
 
-/// The card's button (AskButtonStyle): a rounded box with a soft shadow, the
-/// picked one in the accent with white words, the agent's pick with an
-/// accent edge, the rest a raised grey.
 /// Which card the box last showed, for one that arrives while the thread's
 /// on screen to settle in: not one that was there when the thread opened.
 #[derive(Default)]
@@ -3357,11 +4265,6 @@ pub(crate) fn card_button(
             style::on_accent_text(cx),
             gpui_kit::transparent_black(),
         ),
-        ButtonLook::Suggested => (
-            style::button_fill(cx),
-            style::label_text(cx),
-            style::control_accent(cx).opacity(0.8),
-        ),
         ButtonLook::Plain => (
             style::button_fill(cx),
             style::label_text(cx),
@@ -3398,75 +4301,6 @@ pub(crate) fn first_frame(started: &std::cell::Cell<Option<Instant>>) -> Instant
         started.set(Some(now));
         now
     })
-}
-
-/// A button just picked (`juice::pick_fill`): the plain button with the
-/// accent filling it from the left, under its words, and a hop as the fill
-/// gets there; then it's `card_button`'s Picked. GPUI can't scale a button,
-/// so it answers with a fill and a hop rather than a press.
-fn picking_button(
-    id: impl Into<ElementId>,
-    title: &str,
-    tip: &'static str,
-    since: Duration,
-    cx: &App,
-) -> Stateful<Div> {
-    use threadbear_core::juice;
-    let (filled, hop) = (juice::pick_fill(since), juice::pick_hop(since));
-    let accent = style::control_accent(cx);
-    let radius = px(7.5);
-    let fill_layer = canvas(
-        |_, _, _| {},
-        move |bounds, _, window, _| {
-            let across = Bounds {
-                origin: bounds.origin,
-                size: size(bounds.size.width * filled, bounds.size.height),
-            };
-            // Square on its leading edge until it reaches the far side.
-            let lead = if filled >= 1. {
-                radius
-            } else {
-                gpui_kit::px(0.)
-            };
-            window.paint_quad(fill(across, accent).corner_radii(Corners {
-                top_left: radius,
-                bottom_left: radius,
-                top_right: lead,
-                bottom_right: lead,
-            }));
-        },
-    )
-    .absolute()
-    .top(gpui_kit::px(-1.))
-    .left(gpui_kit::px(-1.))
-    .right(gpui_kit::px(-1.))
-    .bottom(gpui_kit::px(-1.));
-    div()
-        .id(id.into())
-        .flex_none()
-        .relative()
-        .top(px(hop))
-        .h(px(metrics::BUTTON_HEIGHT))
-        .px(px(metrics::BUTTON_PAD - 1.))
-        .flex()
-        .items_center()
-        .rounded(radius)
-        .border_1()
-        .border_color(gpui_kit::transparent_black())
-        .bg(style::button_fill(cx))
-        .shadow(button_shadow())
-        // The words turn as the fill passes their middle.
-        .text_color(if filled > 0.5 {
-            style::on_accent_text(cx)
-        } else {
-            style::label_text(cx)
-        })
-        .text_size(px(style::size::LABEL))
-        .line_height(px(16.))
-        .cursor_pointer()
-        .when(!tip.is_empty(), |b| b.tip(tip))
-        .child(fill_layer)
-        .child(div().relative().child(title.to_owned()))
 }
 
 /// "2 of 3" between the pager's arrows. While the asks slide the number
@@ -3523,6 +4357,7 @@ fn pager_arrow(
     tip: &'static str,
     id: impl Into<ElementId>,
     cx: &App,
+    on_press: impl Fn(&mut Window, &mut App) + 'static,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
@@ -3545,6 +4380,8 @@ fn pager_arrow(
                     .text_color(style::label_text(cx))
                     .cursor_pointer()
                     .hover(|s| s.opacity(0.85))
+                    // Before the window's own press takes the cursor.
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| on_press(window, cx))
                     .on_click(on_click)
             } else {
                 s.px(px(metrics::PAGER_PAD))
@@ -3628,7 +4465,7 @@ fn tick_circle(ticked: bool, popping: Option<Duration>, cx: &App) -> impl IntoEl
     }
 }
 
-fn radio_circle(picked: bool, cx: &App) -> impl IntoElement {
+pub(crate) fn radio_circle(picked: bool, cx: &App) -> impl IntoElement {
     let side = px(16.);
     if picked {
         div()
@@ -3655,14 +4492,14 @@ fn radio_circle(picked: bool, cx: &App) -> impl IntoElement {
 
 /// "Or carry on" and the like: small, secondary, on a 19 pt line 10 under
 /// what's above, in by the rows' inset.
-fn small_label(text: &'static str, cx: &App) -> impl IntoElement {
+fn small_label(text: impl Into<SharedString>, cx: &App) -> impl IntoElement {
     div()
         .mt(px(10.))
         .pl(px(metrics::ROW_INSET))
         .text_size(px(style::size::SMALL))
         .line_height(px(metrics::WHERE_LINE))
         .text_color(style::secondary_label(cx))
-        .child(text)
+        .child(text.into())
 }
 
 /// The done card's button: Archive, or Back to Inbox on a thread that's
@@ -3678,8 +4515,29 @@ pub(crate) fn done_archive_words(archived: bool) -> (&'static str, &'static str)
 #[cfg(test)]
 mod tests {
     // By name: the kit's prelude has a `test` of its own.
-    use super::{ask_paragraph, starts_a_block};
-    use threadbear_core::reducer::Ask;
+    use super::{ask_paragraph, metrics, rule_change_height, starts_a_block};
+    use threadbear_core::reducer::{Ask, AskRule};
+
+    #[test]
+    fn a_rule_cards_blocks_count_toward_its_height() {
+        let short = AskRule {
+            title: "Add this rule to your global rules?".into(),
+            remove: vec![],
+            add: vec!["- Always run the linter before landing.".into()],
+        };
+        let one = metrics::RULE_BEFORE + metrics::RULE_LINE + 2. * metrics::RULE_PAD_Y;
+        assert_eq!(rule_change_height(&short), one);
+        // A long rule in place of an old one: two blocks, the long one on three lines.
+        let swap = AskRule {
+            remove: vec!["- Run slack-read for Slack.".into()],
+            add: vec!["x".repeat(150)],
+            ..short
+        };
+        assert_eq!(
+            rule_change_height(&swap),
+            one + 3. * metrics::RULE_LINE + 2. * metrics::RULE_PAD_Y + metrics::RULE_GAP
+        );
+    }
 
     #[test]
     fn an_ask_that_reads_as_markdown_structure_stays_words() {

@@ -1,6 +1,7 @@
 package com.mikerosoft.threadbear.android.ui
 
 import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -22,6 +23,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -37,10 +41,13 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -48,6 +55,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.mikerosoft.threadbear.kit.ApprovalOption
+import com.mikerosoft.threadbear.kit.AskAnswer
+import com.mikerosoft.threadbear.kit.CarryOnOffer
 import com.mikerosoft.threadbear.kit.LooseEnds
 import com.mikerosoft.threadbear.kit.PendingApproval
 import com.mikerosoft.threadbear.kit.PhoneAsk
@@ -120,7 +129,7 @@ fun Pill(
 
 /** A link in a card: accent text with an arrow, no outline. */
 @Composable
-private fun TextLink(title: String, onClick: () -> Unit) {
+internal fun TextLink(title: String, onClick: () -> Unit) {
     val accent = LocalSignals.current.accent
     Row(Modifier.clip(RoundedCornerShape(6.dp)).clickable(onClick = onClick).padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically) {
@@ -287,7 +296,7 @@ fun SecretCard(card: PendingApproval.Secret, verdict: RunnerKeyPins.Verdict, tap
 /**
  * The card of asks from the agent's end_turn: each ask, its answers and links,
  * then an Add details box whose words go with the picks, after them, as the
- * Mac's message box does (Decisions.message).
+ * Mac's message box does (Decisions.message), or on their own as the answer.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -322,11 +331,10 @@ fun AsksCard(
                     val choose = { choice: Int ->
                         if (asks.size == 1) { pick(index, choice); send() } else pick(index, if (picks[index] == choice) null else choice)
                     }
-                    if (ask.hasNotes) {
-                        // Plain accent links, so they don't read as one of the answers.
-                        if (links.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                            links.forEach { l -> TextLink(l.title) { open(l.url, null) } }
-                        }
+                    if (links.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                        links.forEach { l -> TextLink(l.title) { open(l.url, null) } }
+                    }
+                    if (ask.choices.isNotEmpty()) {
                         // One grouped block with hairlines between, as the iPhone
                         // draws it: outlined pills on two-line answers looked
                         // heavy (Mike picked this from three mockups, 16 Nov).
@@ -339,24 +347,16 @@ fun AsksCard(
                                     faded = busy && !picked, enabled = !busy)
                             }
                         }
-                    } else if (links.isNotEmpty() || ask.choices.isNotEmpty()) {
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            links.forEach { l -> Pill(l.title, { open(l.url, null) }, icon = Line.External) }
-                            ask.choices.forEachIndexed { choice, label ->
-                                val picked = picks[index] == choice
-                                Pill(label, { choose(choice) }, filled = picked, star = ask.suggestedIndex == choice,
-                                    spinning = picked && busy && asks.size == 1, enabled = !busy || picked)
-                            }
-                        }
                     }
                 }
             }
         }
         // Under the answers, so a tap on one (a single ask's tap sends) takes it along.
         if (asks.any { it.ticked != true && it.choices.isNotEmpty() }) {
-            Field(note, onNote, if (asks.size == 1) "Add details, then pick an answer" else "Add details", enabled = !busy)
+            Field(note, onNote, if (asks.size == 1) "Add details or your own answer" else "Add details", enabled = !busy)
         }
-        if (asks.size > 1 && picks.isNotEmpty()) {
+        // Return adds a line in the box, so words with no answer picked need a Send too.
+        if (note.isNotBlank() || (asks.size > 1 && picks.isNotEmpty())) {
             Pill("Send", send, Modifier.fillMaxWidth(), filled = true, spinning = busy)
         }
     }
@@ -373,6 +373,9 @@ fun DoneCard(
     next: List<String>, ticked: Set<Int>, busy: Boolean, tick: (Int) -> Unit, send: () -> Unit, archive: () -> Unit,
     nextPick: String? = null, nextSuggested: Int? = null,
     looseEnds: List<PhoneLooseEnd> = emptyList(), openThread: (String) -> Unit = {},
+    explained: Set<Int> = emptySet(), explain: (Int) -> Unit = {},
+    carryOn: ((Int) -> Unit)? = null, carryOnOffer: (Int) -> CarryOnOffer = { CarryOnOffer.Start },
+    openCarried: (String) -> Unit = {},
 ) {
     val colors = MaterialTheme.colorScheme
     val accent = LocalSignals.current.accent
@@ -410,10 +413,14 @@ fun DoneCard(
             next.forEachIndexed { i, step ->
                 val on = i in ticked
                 val suggested = pickOne && nextSuggested == i
+                // One already started links to its thread even where this phone can't start one.
+                val offer = carryOnOffer(i).takeIf { carryOn != null || it is CarryOnOffer.Open }
+                // Not while it's being started in a new thread: it would go with the next message too.
+                val ticks = offer?.ticks != false
                 Row(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
                         .semantics { selected = on }
-                        .clickable(enabled = !busy, role = if (pickOne) Role.RadioButton else Role.Checkbox) { tick(i) }
+                        .clickable(enabled = !busy && ticks, role = if (pickOne) Role.RadioButton else Role.Checkbox) { tick(i) }
                         .padding(vertical = 6.dp),
                     verticalAlignment = Alignment.Top,
                 ) {
@@ -434,7 +441,7 @@ fun DoneCard(
                     }
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(step, style = MaterialTheme.typography.bodyLarge)
+                        Text(AskAnswer.linkWords(step), style = MaterialTheme.typography.bodyLarge)
                         if (suggested) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(Line.StarFilled, null, Modifier.size(11.dp), tint = Color(0xFFDBB354))
@@ -442,12 +449,103 @@ fun DoneCard(
                                 Text("Recommended", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
                             }
                         }
+                        // Ask what this means is on: said on the row, not only in its menu.
+                        if (i in explained) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Line.HelpCircle, null, Modifier.size(12.dp), tint = accent)
+                                Spacer(Modifier.width(4.dp))
+                                Text("Asking what this means", style = MaterialTheme.typography.labelSmall, color = accent)
+                            }
+                        }
+                        if (offer is CarryOnOffer.Open) {
+                            Row(
+                                Modifier.clip(RoundedCornerShape(6.dp)).clickable(onClickLabel = "Open the new thread") { openCarried(offer.threadId) }.padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("Started in a new thread", style = MaterialTheme.typography.labelMedium, color = accent)
+                                Spacer(Modifier.width(3.dp))
+                                Icon(Line.ArrowUpRight, null, Modifier.size(12.dp), tint = accent)
+                            }
+                        }
                     }
+                    Spacer(Modifier.width(4.dp))
+                    FollowUpMenu(
+                        on = on, asked = i in explained, offer = offer, enabled = !busy,
+                        tick = { if (ticks) tick(i) }, explain = { explain(i) }, carryOn = carryOn?.let { { it(i) } },
+                        openCarried = openCarried,
+                    )
                 }
             }
-            if (ticked.isNotEmpty()) Pill("Send", send, Modifier.fillMaxWidth(), filled = true, spinning = busy)
+            if (ticked.isNotEmpty() || explained.isNotEmpty()) Pill("Send", send, Modifier.fillMaxWidth(), filled = true, spinning = busy)
         }
     }
+}
+
+/**
+ * A done card row's quiet ⋯ (design A, 21 Dec 2026): the row's other
+ * actions in a small menu, so a tap on the row still only ticks it. A
+ * spinner in its place while the row is being started in a new thread,
+ * tinted when Ask what this means is on.
+ */
+@Composable
+private fun FollowUpMenu(
+    on: Boolean, asked: Boolean, offer: CarryOnOffer?, enabled: Boolean,
+    tick: () -> Unit, explain: () -> Unit, carryOn: (() -> Unit)?,
+    openCarried: (String) -> Unit = {},
+) {
+    val starting = offer == CarryOnOffer.Starting
+    val colors = MaterialTheme.colorScheme
+    val accent = LocalSignals.current.accent
+    var open by remember { mutableStateOf(false) }
+    // Centred on the row's first line (bodyLarge, 24dp high) and laid out as
+    // that line's height, so a short row isn't made taller by its touch area.
+    Box(
+        Modifier.layout { m, c ->
+            val p = m.measure(c)
+            val line = 24.dp.roundToPx()
+            layout(p.width, line) { p.place(0, (line - p.height) / 2) }
+        },
+    ) {
+        Box(
+            Modifier.size(width = 40.dp, height = 36.dp).clip(RoundedCornerShape(8.dp))
+                .clickable(enabled = enabled && !starting, role = Role.Button) { open = true }
+                .semantics { contentDescription = "More for this follow-up" },
+            contentAlignment = Alignment.Center,
+        ) {
+            if (starting) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.5.dp, color = colors.onSurfaceVariant)
+            else Icon(Line.MoreHoriz, null, Modifier.size(18.dp), tint = if (asked) accent else colors.onSurfaceVariant.copy(alpha = 0.6f))
+        }
+        // Lifted off the card it opens over, which is a menu's own colour.
+        DropdownMenu(
+            expanded = open, onDismissRequest = { open = false },
+            shape = RoundedCornerShape(12.dp),
+            containerColor = if (colors.surface.luminance() < 0.5f) colors.surfaceContainerHighest else colors.surface,
+            border = BorderStroke(1.dp, colors.onSurface.copy(alpha = 0.1f)),
+        ) {
+            FollowUpItem("Add to my next message", Line.CornerDownRight, checked = on) { open = false; tick() }
+            // Started from here already: open that thread rather than start another.
+            when (offer) {
+                null -> Unit
+                is CarryOnOffer.Open -> FollowUpItem("Open the new thread", Line.ArrowUpRight) { open = false; openCarried(offer.threadId) }
+                CarryOnOffer.Start -> FollowUpItem("Start it in a new thread", Line.MessagePlus) { open = false; carryOn?.invoke() }
+                // Started, its thread not named (or the Mac hasn't said yet): not offered again.
+                CarryOnOffer.Started, CarryOnOffer.Starting -> FollowUpItem("Start it in a new thread", Line.MessagePlus, enabled = false) {}
+            }
+            HorizontalDivider(Modifier.padding(vertical = 4.dp), color = colors.outlineVariant)
+            FollowUpItem("Ask what this means", Line.HelpCircle, checked = asked) { open = false; explain() }
+        }
+    }
+}
+
+@Composable
+private fun FollowUpItem(text: String, icon: ImageVector, checked: Boolean = false, enabled: Boolean = true, onClick: () -> Unit) {
+    DropdownMenuItem(
+        enabled = enabled,
+        text = { Text(text) },
+        leadingIcon = { Icon(icon, null, Modifier.size(18.dp)) },
+        trailingIcon = if (checked) ({ Icon(Line.Check, "On", Modifier.size(18.dp), tint = LocalSignals.current.accent) }) else null,
+        onClick = onClick,
+    )
 }
 
 @Composable

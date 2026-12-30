@@ -15,11 +15,12 @@ import { internalMutation, mutation, query, type MutationCtx, type QueryCtx } fr
 import type { DataModel, Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
 import { checkRunnerId, forbidden, isSeq, MAX_SEQ, ownerFenced, pageLimit, runnerAuth, sha256, withoutCredentials } from './lib';
-import { docBytes, isThreadId, mayTouch, ownThreadOnly } from './runnerAccess';
+import { docBytes, isThreadId, mayTouch } from './runnerAccess';
+import { stateFor, tidied } from './cloudTidy';
 import { queued, request as requestMachine } from './machines';
 import { requestStateFrom } from './requestStates';
 import { steppingFor } from './stepping';
-import { messageButton, usagePool } from './schema';
+import { mailReply, messageButton, noteCard, usagePool } from './schema';
 import { deleteIfUnused, MAX_COMMAND_FILES, MAX_RUNNER_UPLOAD_BYTES, storageInUse } from './sync';
 import { UPLOAD_CLAIM_MS, newClaim } from './uploads';
 
@@ -54,11 +55,19 @@ const relayRow = v.object({
   // Why the runner sent its own message (API 98), so another Mac heads its
   // note as that runner's own Mac does.
   wakeReason: v.optional(v.string()),
+  // What a note's pill shows (API 149). The desktop reads it from the
+  // words itself; passed on whole for any other reader.
+  noteCard: v.optional(noteCard),
+  // The thread a note's follow-up was started in (API 167), so its pill
+  // opens it on another Mac too.
+  startedThreadId: v.optional(v.string()),
+  // The email or message that woke the thread (API 173), drawn there too.
+  reply: v.optional(mailReply),
   at: v.string(),
 });
 
 type Button = { id: string; title: string; kind: 'start' | 'send'; target?: string; pressedThreadId?: string; failed?: string };
-type Row = { seq: number; role: 'user' | 'assistant' | 'tool' | 'note'; text: string; origin?: string; toolKind?: string; summary?: boolean; plan?: boolean; planDecision?: 'go' | 'revise'; turn?: string; wokeBy?: { kind: string; description: string }[]; buttons?: Button[]; pictures?: number; answers?: { action: string; answer: string }[]; wakeReason?: string; at: string };
+type Row = { seq: number; role: 'user' | 'assistant' | 'tool' | 'note'; text: string; origin?: string; toolKind?: string; summary?: boolean; plan?: boolean; planDecision?: 'go' | 'revise'; turn?: string; wokeBy?: { kind: string; description: string }[]; buttons?: Button[]; pictures?: number; answers?: { action: string; answer: string }[]; wakeReason?: string; noteCard?: Doc<'messages'>['noteCard']; startedThreadId?: string; reply?: Doc<'messages'>['reply']; at: string };
 function toRow(m: Row): Row {
   return {
     seq: m.seq,
@@ -78,6 +87,9 @@ function toRow(m: Row): Row {
     ...(m.role === 'user' && Number.isSafeInteger(m.pictures) && m.pictures! >= 1 && m.pictures! <= 999 ? { pictures: m.pictures } : {}),
     ...(m.role === 'user' && m.answers?.length ? { answers: m.answers } : {}),
     ...(m.role === 'user' && m.origin === 'runner' && m.wakeReason ? { wakeReason: m.wakeReason } : {}),
+    ...(m.role === 'note' && m.noteCard ? { noteCard: m.noteCard } : {}),
+    ...(m.role === 'note' && m.startedThreadId ? { startedThreadId: m.startedThreadId } : {}),
+    ...((m.role === 'note' || (m.role === 'user' && m.origin === 'runner')) && m.reply ? { reply: m.reply } : {}),
     at: m.at,
   };
 }
@@ -202,6 +214,34 @@ export const picturesAtSeqs = query({
   },
 });
 
+// How many of one reply's pictures replyPicture looks through.
+const REPLY_PICTURES_MAX = 200;
+
+/**
+ * One picture an agent shows in its reply on another runner
+ * (`![chart](/a/chart.png)`): what that runner put up for the phone, found
+ * by the reply's seq and the address as it wrote it. Null when it isn't up.
+ * Owner only: the main Mac's runner answers the app's files.read with it
+ * (runner/src/relay.ts readReplyPicture).
+ */
+export const replyPicture = query({
+  args: { key: v.string(), threadId: v.string(), seq: v.number(), src: v.string() },
+  returns: v.union(v.null(), v.object({ url: v.string(), mediaType: v.string() })),
+  handler: async (ctx, { key, threadId, seq, src }) => {
+    await runnerAuth(ctx, key, 'replyPicture');
+    if (!isSeq(seq)) return null;
+    let read = 0;
+    for await (const img of ctx.db.query('replyImages').withIndex('by_thread_seq', (q) => q.eq('threadId', threadId).eq('seq', seq))) {
+      if (++read > REPLY_PICTURES_MAX) break;
+      // A clip can be shown the same way, and isn't a picture.
+      if (img.src !== src || !img.mediaType.startsWith('image/')) continue;
+      const url = await ctx.storage.getUrl(img.storageId);
+      if (url) return { url, mediaType: img.mediaType };
+    }
+    return null;
+  },
+});
+
 // A review id and its opaque still/media source (runner/src/phone-reviews.ts).
 const REVIEW_ID = /^[a-zA-Z0-9-]{1,200}$/;
 const REVIEW_SRC = /^review:[a-zA-Z0-9-]{1,200}:[a-f0-9]{64}$/;
@@ -257,8 +297,10 @@ export const remoteThread = query({
 // so a message it sends isn't marked as the phone's (phone.ts never sets it).
 // The modes a new thread can start on (runner/src/protocol.ts, PERMISSION_MODES).
 const PERMISSION_MODES = ['full', 'ask', 'auto', 'plan'] as const;
+// The ones an `update` can switch a thread to (runner/src/protocol.ts, REMOTE_ACCESS_MODES).
+const REMOTE_ACCESS_MODES = ['full', 'auto', 'ask'] as const;
 // The effort levels a thread update may set (runner/src/protocol.ts, EFFORT_LEVELS).
-const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
+const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] as const;
 // press and slashCommands (API 68): a reply button and the slash command
 // list, as the phone sends them (phone.ts press, slashCommands).
 // designReviews and respondReview (API 131): design reviews on another runner
@@ -280,18 +322,55 @@ type Kind = (typeof KINDS)[number];
 // this Mac's Claude logins (docs/protocol/settings.md, "This Mac's logins
 // on another runner"): that runner's public sealing key, then each login
 // sealed to it. Only ciphertext is held, and only until it's finished.
-// screen.set and screen.token (API 132) are the Runners panel's Screen
-// switch and its open button for another runner (experiment runnerScreens,
-// docs/protocol/runners.md "A runner's screen"): a switch, and the caller's
-// public sealing key, which the screen's password comes back sealed to.
-export const CALLS = new Set(['files.list', 'moves.describe', 'moves.preview', 'requests.confirmStart', 'accounts.yearToken', 'accounts.useReset', 'logins.sealKey', 'logins.share', 'screen.set', 'screen.token']);
-// A raw X25519 public key in base64: 32 bytes.
-const SEAL_KEY = /^[A-Za-z0-9+/]{43}=$/;
+// cloud.prepare, cloud.thread and github.signIn (API 176) are for starting a
+// thread on the owner's cloud runner (docs/protocol/cloud-start.md): its repo
+// and login found there, whether it has started one, or its word that it won't, and GitHub's own sign-in run there. The code GitHub gives is for the
+// person; the token it makes never leaves that machine. codex.signIn (API 198) is
+// ChatGPT's in the same way, for the Codex models there.
+export const CALLS = new Set(['files.list', 'moves.describe', 'moves.preview', 'requests.confirmStart', 'accounts.yearToken', 'accounts.useReset', 'logins.sealKey', 'logins.share', 'cloud.prepare', 'cloud.thread', 'github.signIn', 'codex.signIn']);
 // A logins.share's shape: an email and a sealed box (base64) each.
 const SHARED_LOGINS_MAX = 20;
 const SHARED_BOX_MAX = 2800;
 const SHARED_EMAIL = /^[^\s@]{1,100}@[^\s@]{1,100}$/;
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
+const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+// A `create` for the cloud runner from the main Mac's queue (API 176): the id
+// chosen for the thread and the message's own, so asked again nothing happens
+// twice, with whatever held that message back there.
+function cloudArg(raw: unknown): Record<string, unknown> {
+  const bad = (why: string) => new ConvexError({ kind: 'badArgs', message: why });
+  const c = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  if (typeof c.id !== 'string' || !UUID.test(c.id)) throw bad("a new thread's id is a UUID");
+  if (typeof c.messageId !== 'string' || !/^[\w:.-]{1,100}$/.test(c.messageId)) throw bad('its message needs an id');
+  if (c.ceiling !== undefined && !PERMISSION_MODES.includes(c.ceiling as never)) throw bad(`ceiling must be one of ${PERMISSION_MODES.join(', ')}`);
+  return {
+    id: c.id, messageId: c.messageId,
+    ...(c.notOwner === true ? { notOwner: true } : {}),
+    ...(typeof c.outside === 'string' && c.outside ? { outside: c.outside.slice(0, 40) } : {}),
+    ...(c.ceiling !== undefined ? { ceiling: c.ceiling } : {}),
+    ...(c.origin === 'runner' || c.origin === 'schedule' ? { origin: c.origin } : {}),
+    ...(typeof c.note === 'string' && c.note ? { note: c.note.slice(0, 500) } : {}),
+  };
+}
+// A cloud.prepare's thread, repo and logins: each field a short string, the address
+// without credentials.
+function prepareArg(raw: unknown): Record<string, unknown> {
+  const bad = (why: string) => new ConvexError({ kind: 'badArgs', message: why });
+  const p = (raw && typeof raw === 'object' ? raw : {}) as { id?: unknown; repo?: unknown; logins?: unknown };
+  if (p.id !== undefined && (typeof p.id !== 'string' || !UUID.test(p.id))) throw bad("cloud.prepare's id is the new thread's");
+  const id = p.id === undefined ? {} : { id: p.id };
+  if (!Array.isArray(p.logins) || p.logins.length > SHARED_LOGINS_MAX) throw bad(`cloud.prepare takes a list of at most ${SHARED_LOGINS_MAX} logins`);
+  const logins = p.logins.map((l: unknown) => {
+    const o = (l && typeof l === 'object' ? l : {}) as Record<string, unknown>;
+    if (typeof o.provider !== 'string' || !/^[a-z-]{1,40}$/.test(o.provider) || typeof o.email !== 'string' || !SHARED_EMAIL.test(o.email)) throw bad('each login needs its provider and email');
+    return { provider: o.provider, email: o.email };
+  });
+  if (p.repo === undefined) return { ...id, logins };
+  const o = (p.repo && typeof p.repo === 'object' ? p.repo : {}) as Record<string, unknown>;
+  const line = (x: unknown, max: number): x is string => typeof x === 'string' && x.length <= max;
+  if (!line(o.origin, 2000) || !line(o.subfolder, 1000) || !line(o.baseBranch, 300) || !/^https:\/\//.test(o.origin) || withoutCredentials(o.origin) !== o.origin) throw bad('cloud.prepare needs an https repo with no credentials');
+  return { ...id, repo: { origin: o.origin, subfolder: o.subfolder, baseBranch: o.baseBranch }, logins };
+}
 // A moves.preview's thread description: only these fields, each a short
 // string (or worktree and schedules), so nothing else sits in the row.
 const MOVE_INFO_STRINGS = ['title', 'cwd', 'home', 'provider', 'accountId', 'email', 'model', 'effort', 'permissionMode', 'origin', 'repoTop', 'subdir', 'sessionId'];
@@ -310,6 +389,19 @@ function moveInfoArg(raw: unknown): Record<string, unknown> {
   if (typeof o.worktree === 'boolean') out.worktree = o.worktree;
   if (typeof o.schedules === 'number' && Number.isFinite(o.schedules)) out.schedules = o.schedules;
   return out;
+}
+
+// A follow-up started in a new thread (API 166; phone.ts carryOn too):
+// `{ threadId, index, text }`, the source thread, the row's place on its
+// card and the row's words, and nothing else.
+const CARRY_ON_TEXT_MAX = 2000;
+export function carryOnArg(raw: unknown): { threadId: string; index: number; text: string } {
+  const o = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const bad = (why: string) => new ConvexError({ kind: 'badArgs', message: why });
+  if (!isThreadId(o.threadId)) throw bad('carryOn names the thread the follow-up is on');
+  if (typeof o.index !== 'number' || !Number.isSafeInteger(o.index) || o.index < 0) throw bad("carryOn's index is a non-negative integer");
+  if (typeof o.text !== 'string' || !o.text.trim() || o.text.length > CARRY_ON_TEXT_MAX) throw bad(`carryOn's text is the follow-up's words, 1 to ${CARRY_ON_TEXT_MAX} characters`);
+  return { threadId: o.threadId, index: o.index, text: o.text };
 }
 
 function str(x: unknown): string | undefined {
@@ -342,6 +434,18 @@ export function commandArgs(kind: Kind, raw: unknown): Record<string, unknown> {
         }
         if (typeof a.outside === 'string' && a.outside) out.outside = a.outside.slice(0, 40);
       }
+      // A note from the main Mac's own tools (origin "runner", API 138): that
+      // runner takes it as its own note, with why it woke the thread, not as
+      // Mike's words. Never with answers to a card.
+      if (a.by === 'runner') {
+        out = { text: a.text, by: 'runner' };
+        if (typeof a.wakeReason === 'string' && a.wakeReason) out.wakeReason = a.wakeReason.slice(0, 200);
+        if (a.ceiling !== undefined) {
+          if (!PERMISSION_MODES.includes(a.ceiling as never)) throw bad(`ceiling must be one of ${PERMISSION_MODES.join(', ')}`);
+          out.ceiling = a.ceiling;
+        }
+        if (typeof a.outside === 'string' && a.outside) out.outside = a.outside.slice(0, 40);
+      }
       break;
     case 'respond':
       if (!str(a.approvalId) || !['allow', 'allowAlways', 'deny', 'answered'].includes(String(a.decision))) throw bad('a respond needs approvalId and decision');
@@ -350,6 +454,15 @@ export function commandArgs(kind: Kind, raw: unknown): Record<string, unknown> {
       out = pick(a, ['approvalId', 'decision', 'message', 'answers', 'secret', 'sealed']);
       break;
     case 'update':
+      // Its access (API 187), the user's own pick in the app: alone, so
+      // nothing rides on it, and never an agent's.
+      if (a.permissionMode !== undefined) {
+        if (a.by !== undefined) throw bad("only the user changes the access of another machine's thread");
+        if (!REMOTE_ACCESS_MODES.includes(a.permissionMode as never)) throw bad(`permissionMode must be one of ${REMOTE_ACCESS_MODES.join(', ')}`);
+        if (Object.keys(a).some((k) => k !== 'permissionMode' && a[k] !== undefined)) throw bad('an update changes one thing');
+        out = { permissionMode: a.permissionMode };
+        break;
+      }
       // A login, model or effort change (API 77; effort from API 112): the
       // composer's pickers and the limit box's Continue now on, for a thread
       // on another runner. They go together, as one threads.update there,
@@ -374,19 +487,37 @@ export function commandArgs(kind: Kind, raw: unknown): Record<string, unknown> {
         // An agent on the main Mac made it (its threadbear tools): that
         // runner keeps a sandboxed thread in its sandbox and starts no turn.
         if (a.by === 'agent') out.by = 'agent';
-        const others = pick(a, ['snooze', 'wake', 'archive', 'unarchive', 'markSeen', 'title', 'star']);
+        const others = pick(a, ['snooze', 'wake', 'archive', 'unarchive', 'markSeen', 'title', 'star', 'keepWaiting']);
         if (Object.keys(others).length) throw bad('an update changes one thing');
         break;
       }
-      out = pick(a, ['snooze', 'wake', 'archive', 'unarchive', 'markSeen', 'title', 'star']);
+      // keepWaiting (API 173): "Not it, keep waiting", threads.keepWaiting
+      // there, with the id of the message that isn't it.
+      out = pick(a, ['snooze', 'wake', 'archive', 'unarchive', 'markSeen', 'title', 'star', 'keepWaiting']);
       if (Object.keys(out).length !== 1) throw bad('an update changes one thing');
+      if (out.keepWaiting !== undefined && !(typeof out.keepWaiting === 'string' && /^[\w-]{1,64}$/.test(out.keepWaiting))) throw bad("keepWaiting is a message's id");
       // How it went, with an archive (API 42), as phone:update takes it.
       if (out.archive === true && ['worked', 'didntWork', 'notNeeded'].includes(String(a.verdict))) out.verdict = a.verdict;
+      // And Quiet inbox's "Should've shown me" with an unarchive (API 156).
+      if (out.unarchive === true && a.verdict === 'shouldHaveShown') out.verdict = a.verdict;
       // An agent on the main Mac archived it (its threadbear tools), so that
       // runner says "archived by an agent", not by Mike.
       if (a.by === 'agent') out.by = 'agent';
+      // Why, for the note an archive or unarchive leaves there: which thread
+      // did it and its reason (update_thread, 19 Dec 2026).
+      if ((out.archive === true || out.unarchive === true) && typeof a.why === 'string' && a.why.trim()) out.why = a.why.trim().slice(0, 300);
       break;
     case 'create':
+      // A done-card follow-up started in a new thread (API 166): only the
+      // source thread, the row's place and its words, as the runner there
+      // picks the rest from that thread (runner threads.carryOn). Its text
+      // is empty, so a runner from before refuses it ("nothing to send").
+      // An agent's mark stays, so that runner refuses it (only Mike's apps
+      // start one) rather than taking it as his.
+      if (a.carryOn !== undefined) {
+        out = { text: '', ...(a.by === 'agent' ? { by: 'agent' } : {}), carryOn: carryOnArg(a.carryOn) };
+        break;
+      }
       // Pictures alone will do (API 63), as a new thread from this Mac's own composer.
       if (str(a.text) === undefined || (!str(a.text)!.trim() && !(Array.isArray(a.images) && a.images.length))) throw bad('a new thread needs text');
       out = pick(a, ['text', 'cwd', 'accountId', 'model', 'effort']);
@@ -411,10 +542,14 @@ export function commandArgs(kind: Kind, raw: unknown): Record<string, unknown> {
         if (typeof a.starter !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(a.starter)) throw bad("an agent's new thread names the thread that asked for it");
         out.by = 'agent';
         out.starter = a.starter;
+        // Its replies come back to that thread (API 138, the main Mac's
+        // far-reports): that runner puts it away once it's finished.
+        if (a.passedBack === true) out.passedBack = true;
       }
       // The thread on the main Mac that asked for it is held back by outside
       // content (API 135): that runner starts this one held back too.
       if (typeof a.outside === 'string' && a.outside) out.outside = a.outside.slice(0, 40);
+      if (a.cloud !== undefined) out.cloud = cloudArg(a.cloud);
       break;
     case 'interrupt':
       out = a.by === 'agent' ? { by: 'agent' } : {};
@@ -438,16 +573,21 @@ export function commandArgs(kind: Kind, raw: unknown): Record<string, unknown> {
         const p = (a.params && typeof a.params === 'object' ? a.params : {}) as Record<string, unknown>;
         if (typeof p.accountId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(p.accountId)) throw bad('accounts.useReset needs a login');
         out = { method: a.method, params: { accountId: p.accountId } };
+      } else if (a.method === 'cloud.prepare') {
+        out = { method: a.method, params: prepareArg(a.params) };
+      } else if (a.method === 'cloud.thread') {
+        const { id, refuse } = (a.params ?? {}) as { id?: unknown; refuse?: unknown };
+        if (typeof id !== 'string' || !UUID.test(id)) throw bad('cloud.thread needs an id');
+        out = { method: a.method, params: { id, ...(refuse === true ? { refuse: true } : {}) } };
+      } else if (a.method === 'github.signIn' || a.method === 'codex.signIn') {
+        const action = (a.params as { action?: unknown } | null | undefined)?.action;
+        if (action !== 'start' && action !== 'check' && action !== 'cancel') throw bad(`${a.method} is start, check or cancel`);
+        // Codex's says which go it's about (codex-sign-in.ts).
+        const { attempt, replaces } = a.params as { attempt?: unknown; replaces?: unknown };
+        const go = (name: string, id: unknown) => (a.method === 'codex.signIn' && typeof id === 'string' && UUID.test(id) ? { [name]: id } : {});
+        out = { method: a.method, params: { action, ...go('attempt', attempt), ...go('replaces', replaces) } };
       } else if (a.method === 'logins.sealKey') {
         out = { method: a.method, params: {} };
-      } else if (a.method === 'screen.set') {
-        const p = (a.params && typeof a.params === 'object' ? a.params : {}) as Record<string, unknown>;
-        if (typeof p.on !== 'boolean') throw bad('screen.set needs on: true or false');
-        out = { method: a.method, params: { on: p.on } };
-      } else if (a.method === 'screen.token') {
-        const p = (a.params && typeof a.params === 'object' ? a.params : {}) as Record<string, unknown>;
-        if (typeof p.key !== 'string' || !SEAL_KEY.test(p.key)) throw bad('screen.token needs a raw X25519 key in base64');
-        out = { method: a.method, params: { key: p.key } };
       } else if (a.method === 'logins.share') {
         const p = (a.params && typeof a.params === 'object' ? a.params : {}) as Record<string, unknown>;
         if (!Array.isArray(p.logins) || p.logins.length > SHARED_LOGINS_MAX) throw bad(`logins.share takes a list of at most ${SHARED_LOGINS_MAX} logins`);
@@ -468,8 +608,10 @@ export function commandArgs(kind: Kind, raw: unknown): Record<string, unknown> {
       }
       break;
     case 'share':
-      if (a.access !== 'off' && a.access !== 'link') throw bad('access is "off" or "link"');
-      out = pick(a, ['access', 'newLink']);
+      if (a.pictures !== undefined && typeof a.pictures !== 'boolean') throw bad('pictures is true or false');
+      // Left out with `pictures`: only that changes (API 191).
+      if (a.access !== 'off' && a.access !== 'link' && (a.access !== undefined || a.pictures === undefined)) throw bad('access is "off" or "link"');
+      out = pick(a, ['access', 'newLink', 'pictures']);
       break;
     case 'press':
       if (typeof a.buttonId !== 'string' || !/^[a-z0-9]{8}$/.test(a.buttonId)) throw bad('no such button');
@@ -514,6 +656,13 @@ export function commandArgs(kind: Kind, raw: unknown): Record<string, unknown> {
         if (typeof d.none !== 'boolean') throw bad('invalid review none');
         if (d.none) draft.none = true;
       }
+      // By question, API 189.
+      for (const by of ['noneFor', 'later'] as const) {
+        const names = d[by];
+        if (names === undefined) continue;
+        if (!Array.isArray(names) || names.length > 12 || names.some((q) => typeof q !== 'string' || q.length > 200)) throw bad('invalid review questions');
+        if (names.length) draft[by] = names;
+      }
       if (d.replyImages !== undefined) {
         if (!Array.isArray(d.replyImages) || d.replyImages.length > MAX_COMMAND_FILES || d.replyImages.some((i) => typeof i !== 'number' || !Number.isSafeInteger(i) || i < 0 || i >= MAX_COMMAND_FILES)) {
           throw bad('invalid review reply images');
@@ -534,6 +683,9 @@ export function commandArgs(kind: Kind, raw: unknown): Record<string, unknown> {
  * has the thread, never one the caller names, so it can't be aimed at a
  * runner that would take it for one of its own.
  */
+// A sign-in's call is only any use while the Mac waits for its answer (relay.ts REPLY_BUDGET_MS).
+const SIGN_IN_MS = 2 * 60_000;
+
 export const queueCommand = mutation({
   args: { key: v.string(), runnerId: v.string(), threadId: v.optional(v.string()), kind: v.union(...KINDS.map((k) => v.literal(k))), args: v.any() },
   returns: v.id('commands'),
@@ -544,29 +696,29 @@ export const queueCommand = mutation({
     if (!runner) throw new ConvexError({ kind: 'notFound', message: 'no such runner' });
     if (threadId !== undefined) {
       const t = await ctx.db.query('threads').withIndex('by_threadId', (q) => q.eq('threadId', threadId)).unique();
-      // A thread on a virtual runner has no row until its box writes one
-      // (it may be booting, or waiting for a cloud token): its box row says whose it is.
-      const owner = t?.runnerId ?? (await ctx.db.query('boxes').withIndex('by_threadId', (q) => q.eq('threadId', threadId)).unique())?.runnerId;
-      if (owner === undefined) throw new ConvexError({ kind: 'notFound', message: 'no such thread' });
-      if (owner !== runnerId) throw forbidden("queue that: the thread isn't that runner's");
+      if (!t) throw new ConvexError({ kind: 'notFound', message: 'no such thread' });
+      if (t.runnerId !== runnerId) throw forbidden("queue that: the thread isn't that runner's");
     } else if (kind !== 'create' && kind !== 'call') {
       throw new ConvexError({ kind: 'badArgs', message: `a ${kind} needs a thread` });
-    } else if (kind === 'create' && runner.box) {
-      // A box runs its one thread: a new one on a virtual runner is boxes:startThread's.
-      throw new ConvexError({ kind: 'badArgs', message: "That runner is one thread's box on a virtual runner: it takes no new threads." });
     }
     const images = kind === 'send' || kind === 'create' || kind === 'respondReview' ? await commandPictures(ctx, (args as { images?: unknown } | null)?.images) : [];
     const checkedArgs = commandArgs(kind, args);
+    // A follow-up's new thread goes to the runner with its source thread, named on the command.
+    if (kind === 'create' && checkedArgs.carryOn && (checkedArgs.carryOn as { threadId: string }).threadId !== threadId) {
+      throw new ConvexError({ kind: 'badArgs', message: 'carryOn goes to the runner of the thread it names, with that thread' });
+    }
     if (kind === 'respondReview') {
       const replyImages = (checkedArgs.draft as { replyImages?: number[] } | undefined)?.replyImages;
       if (replyImages?.some((idx) => idx >= images.length)) {
         throw new ConvexError({ kind: 'badArgs', message: 'invalid review reply images' });
       }
     }
-    const commandId = await queued(ctx, { runnerId, ...(threadId !== undefined ? { threadId } : {}), kind, args: { ...checkedArgs, ...(images.length ? { images } : {}), from: 'mac' }, createdAt: Date.now() });
+    const commandId = await queued(ctx, { issuerOwnerHash: await sha256(key), runnerId, ...(threadId !== undefined ? { threadId } : {}), kind, args: { ...checkedArgs, ...(images.length ? { images } : {}), from: 'mac' }, createdAt: Date.now() });
     // On their way, so nothing deletes them before that runner has fetched
     // them; sync:finishCommand deletes them once it has (as a phone's photos).
     for (const image of images) await ctx.db.insert('commandFiles', { storageId: image.storageId, commandId });
+    if (checkedArgs.method === 'github.signIn' || checkedArgs.method === 'codex.signIn') await ctx.scheduler.runAfter(SIGN_IN_MS, internal.cloudRunner.tidySignIn, { commandId });
+    if (kind === 'update') await tidied(ctx, commandId);
     return commandId;
   },
 });
@@ -705,7 +857,7 @@ export const commandState = query({
     } catch {
       result = undefined;
     }
-    return { state: c.state, ...(c.note ? { note: c.note } : {}), ...(c.resultThreadId ? { threadId: c.resultThreadId } : {}), ...(result !== undefined ? { result } : {}) };
+    return { state: stateFor(c), ...(c.note ? { note: c.note } : {}), ...(c.resultThreadId ? { threadId: c.resultThreadId } : {}), ...(result !== undefined ? { result } : {}) };
   },
 });
 
@@ -822,7 +974,7 @@ export const fileRequest = mutation({
     if (!isThreadId(threadId)) throw bad("that isn't a thread id");
     // Asked from one of its own threads, so the card and its answer are its own.
     const t = await ctx.db.query('threads').withIndex('by_threadId', (q) => q.eq('threadId', threadId)).unique();
-    if (!t || !mayTouch(caller, t.runnerId, threadId)) throw forbidden("ask for that: the thread isn't this runner's");
+    if (!t || !mayTouch(caller, t.runnerId)) throw forbidden("ask for that: the thread isn't this runner's");
     if (await ctx.db.query('runnerRequests').withIndex('by_requestId', (q) => q.eq('requestId', requestId)).first()) throw bad('that request id is taken');
     const now = Date.now();
     // Oldest first: what's past a week goes, and then the oldest until
@@ -833,8 +985,6 @@ export const fileRequest = mutation({
       const old = now - r.createdAt > REQUEST_KEEP_MS;
       if (!old && kept < REQUESTS_KEPT_MAX) break;
       if (!old && r.state === 'claimed') continue;
-      // A box makes room among its own thread's requests only.
-      if (!ownThreadOnly(caller, r.threadId)) continue;
       await ctx.db.delete(r._id);
       kept--;
     }
@@ -855,7 +1005,7 @@ export const runnerRequest = query({
   handler: async (ctx, { key, requestId }) => {
     const caller = await runnerAuth(ctx, key, 'runnerRequest');
     const r = await ctx.db.query('runnerRequests').withIndex('by_requestId', (q) => q.eq('requestId', requestId)).first();
-    if (!r || (!caller.owner && r.runnerId !== caller.runnerId) || !ownThreadOnly(caller, r.threadId)) return null;
+    if (!r || (!caller.owner && r.runnerId !== caller.runnerId)) return null;
     const { _id, _creationTime, requestState: _s, closeWhenHandedBack: _c, ...rest } = r;
     return { ...rest, docId: String(_id), runnerName: await runnerNameOf(ctx, r.runnerId) };
   },
@@ -928,7 +1078,7 @@ export const closeRequest = mutation({
     // The asking runner's alone: the owner key files none, and doesn't close
     // one of a runner with a live key of its own (lib.ts ownerFenced; Mike's
     // no is decideRequest's).
-    if (!r || (!caller.owner && r.runnerId !== caller.runnerId) || !ownThreadOnly(caller, r.threadId) || (await ownerFenced(ctx, caller, r.runnerId))) throw new ConvexError({ kind: 'notFound', message: 'no such request' });
+    if (!r || (!caller.owner && r.runnerId !== caller.runnerId) || (await ownerFenced(ctx, caller, r.runnerId))) throw new ConvexError({ kind: 'notFound', message: 'no such request' });
     // If Start it won locally, give its confirmation time to reach the
     // claim mutation. Once the proof is too old, we can close an unused row.
     if (!afterConfirmation) await closePendingRequest(ctx, r);

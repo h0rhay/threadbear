@@ -1,4 +1,4 @@
-// `tb runner add|list|logins|revoke|check|rotate-owner` (docs/protocol/keys.md, "Runner keys"): on the main
+// `tb runner add|list|logins|memory|revoke|check|rotate-owner` (docs/protocol/keys.md, "Runner keys"): on the main
 // Mac, whose secrets/convex-key is the owner key, makes a key for one other
 // runner. That key acts as its runner alone on the backend, so a second Mac
 // no longer holds a copy of the key that can do everything. Straight to the
@@ -16,6 +16,7 @@ import type { Config } from './config.ts';
 import { CONVEX_BIN } from './convex-keys.ts';
 import { convexEnv, localOnly, readConvexAdmin, SELF_HOSTED_ENV_FILE, type ConvexAdmin } from './convex-admin.ts';
 import { convexPoster, forbiddenText, readSyncKey, type Post } from './sync.ts';
+import { runnerPictures } from './storage-full.ts';
 
 type Run = { ok: boolean; out: string; err: string };
 type Ssh = (host: string, command: string, input?: string) => Run;
@@ -275,7 +276,7 @@ export async function runnerKeysCommand(cfg: Pick<Config, 'home' | 'sync'>, args
     } catch (e) {
       const refused = forbiddenText(e);
       if (refused) throw new Error(`${refused} Run tb runner on the main Mac.`);
-      if (/could not find (public )?function/i.test(String((e as Error)?.message))) throw new Error("The Convex backend is older than this runner (it has no runner keys yet). It deploys with the runner's next update; try again in a few minutes.");
+      if (/could not find (public )?function/i.test(String((e as Error)?.message))) throw new Error("The Convex backend is older than this runner (it has no such command yet). It deploys with the runner's next update; try again in a few minutes.");
       throw e;
     }
   };
@@ -315,8 +316,10 @@ export async function runnerKeysCommand(cfg: Pick<Config, 'home' | 'sync'>, args
     if (sub === 'add' && localOnly(url)) return fail(`This Mac's backend is on this Mac only (${url}, from setup --self-hosted --local), so another Mac can't reach it. To add one, move it somewhere the other Mac can reach first: ./threadbear setup --self-hosted --tailnet, or --self-hosted --url and --site-url (docs/self-hosting.md).`);
     if (sub === 'add') return await add(rest[0], f, call, deps.ssh ?? realSsh, print, fail, url, cfg.sync.runnerId, cfg.sync.site);
     if (sub === 'logins') return await logins(rest, f, call, print, fail);
+    if (sub === 'memory') return await memory(rest, f, call, print, fail, cfg.sync.runnerId);
+    if (sub === 'pictures') return await runnerPictures(rest, f, call, print, fail);
     // After a rotation, what the old key could have left (auditCommand).
-    return fail('tb runner add <name> --ssh <host> | --out <file> [--id <runnerId>], tb runner list, tb runner logins [<runnerId> <provider:email>... | none], tb runner revoke <runnerId>, tb runner check [--ssh <host>], or tb runner rotate-owner [--finish].');
+    return fail('tb runner add <name> --ssh <host> | --out <file> [--id <runnerId>], tb runner list, tb runner logins [<runnerId> <provider:email>... | none], tb runner memory [<runnerId> on|off], tb runner pictures [<size>|default], tb runner revoke <runnerId>, tb runner check [--ssh <host>], or tb runner rotate-owner [--finish].');
   } catch (e) {
     return fail((e as Error).message);
   }
@@ -447,6 +450,32 @@ async function logins(rest: string[], f: Flags, call: (kind: 'query' | 'mutation
   }
   const n = (await call('mutation', 'sync:setRunnerLogins', { runnerId: id, logins: parsed })) as number;
   print(n ? `Runner ${id} gets this Mac's usage readings of ${n} login${n === 1 ? '' : 's'} now.` : `Runner ${id} gets no logins' usage readings from this Mac now.`);
+  return 0;
+}
+
+// `tb runner memory`: which runners with a key of their own get this Mac's
+// memory (its rules and memory notes: CLAUDE.md and the memory vault's files), as the switch on each card in Settings > Runners sets it
+// (memory-access.ts; convex/sync.ts setRunnerMemoryAccess). The backend takes
+// only this Mac's word, and gives a runner the files only once it's `on`.
+// `off` also has that runner remove the copy it has, so it's how one never
+// chosen is cleared: the app's switch shows both as off.
+type MemoryRow = { runnerId: string; name: string; access: string };
+async function memory(rest: string[], f: Flags, call: (kind: 'query' | 'mutation', fn: string, a: Record<string, unknown>) => Promise<unknown>, print: (s: string) => void, fail: (s: string) => number, ownId: string | undefined): Promise<number> {
+  const [id, word, ...more] = rest;
+  if (id === undefined) {
+    const rows = ((await call('query', 'sync:listRunnerMemoryAccess', {})) ?? []) as MemoryRow[];
+    if (f.json) return print(JSON.stringify(rows, null, 2)), 0;
+    if (!rows.length) return print('No other runner with a key of its own has connected, so there is nobody to give memory to.'), 0;
+    const said = (a: string) => (a === 'on' ? 'on' : a === 'off' ? 'off' : 'not chosen (gets nothing, and keeps any copy it already has)');
+    for (const r of rows) print(`${clean(r.runnerId, 64)}  ${clean(r.name, 60)}  ${said(r.access)}`);
+    print("tb runner memory <runnerId> on gives that runner this Mac's rules and memory notes; off stops that and has it remove its copy.");
+    return 0;
+  }
+  if (!validRunnerId(id)) return fail(`${JSON.stringify(clean(id, 80))} isn't a runner id: tb runner memory lists them.`);
+  if (id === ownId) return fail(`${id} is this Mac's own runner id: the memory is its own already.`);
+  if ((word !== 'on' && word !== 'off') || more.length) return fail(`Say on or off: tb runner memory ${id} on.`);
+  await call('mutation', 'sync:setRunnerMemoryAccess', { runnerId: id, access: word });
+  print(word === 'on' ? `Runner ${id} gets this Mac's memory now, within a minute or so (this Mac puts it up at its next pass, and that runner takes it at its next check).` : `Runner ${id} gets none of this Mac's memory now, and removes the copy it has at its next check (files changed there since stay).`);
   return 0;
 }
 

@@ -1,5 +1,5 @@
 // The vault's global/RULES.md as the one place the user's global rules live
-// (experiments/memoryVault.md). Claude Code loads ~/.claude/CLAUDE.md by
+// (docs/protocol/settings.md, "Memory vault"). Claude Code loads ~/.claude/CLAUDE.md by
 // itself, every extra Claude login's CLAUDE.md links to it, Codex's
 // ~/.codex/AGENTS.md often does too, OpenCode reads it, and so does every CLI
 // run outside Threadbear. So on the main Mac that file is written from
@@ -39,12 +39,13 @@
 //   rules that point at them.
 //
 // Only the main Mac's own runner writes (writesGlobalRules): another runner
-// gets CLAUDE.md from it through the sharedMemory experiment, which puts up
-// what this would write (globalForSync), never the file as it is.
+// gets CLAUDE.md from it through shared memory (memory-sync.ts), which puts
+// up what this would write (globalForSync), never the file as it is.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
+import { mailPins } from './mail-pins.ts';
 import type { Logger } from './log.ts';
 import { MAX_MEMORY_FILE } from './memory-sync.ts';
 import { MAX_RULES_BODY, ruleTopicBlocks, type MemoryVault, type VaultBriefOpts } from './memory-vault.ts';
@@ -75,15 +76,21 @@ function isTopic(rel: string): boolean {
   return rel.startsWith(`${RULE_TOPICS}/`);
 }
 
-// It tells agents how to add a rule, as they read it first. Still starting
-// "Written by Threadbear", so GENERATED reads a file with any earlier line as
-// written, and it's written again with this one rather than proposed.
+// It tells agents how to add or change a rule, as they read it first: an
+// agent that edits the file instead leaves a proposal with no card, for
+// Librarian alone. Still starting "Written by Threadbear", so GENERATED reads
+// a file with any earlier line as written, and it's written again with this
+// one rather than proposed.
 export function generatedLine(rel: string): string {
-  return `<!-- Written by Threadbear from its memory vault's ${rel}. To add a rule, use the propose_rule tool. An edit here becomes a proposal to approve in Threadbear, and this file goes back to the approved rules. -->`;
+  return `<!-- Written by Threadbear from its memory vault's ${rel}. To add, change or remove a rule, use the propose_rule tool. An edit here becomes a proposal to approve in Threadbear, and this file goes back to the approved rules. -->`;
 }
-// The line before 1 Dec 2026: a file it wrote with it is still its own.
-function earlierLine(rel: string): string {
-  return `<!-- Written by Threadbear from its memory vault's ${rel}. An edit here becomes a proposal to approve in Threadbear, and this file goes back to the approved rules. -->`;
+// The lines before: 1 Dec 2026's, and 18 Dec 2026's (when propose_rule could
+// only add). A file written with either is still its own.
+function earlierLines(rel: string): string[] {
+  return [
+    `<!-- Written by Threadbear from its memory vault's ${rel}. An edit here becomes a proposal to approve in Threadbear, and this file goes back to the approved rules. -->`,
+    `<!-- Written by Threadbear from its memory vault's ${rel}. To add a rule, use the propose_rule tool. An edit here becomes a proposal to approve in Threadbear, and this file goes back to the approved rules. -->`,
+  ];
 }
 
 export function renderRules(rel: string, body: string, line = generatedLine(rel)): string {
@@ -93,7 +100,7 @@ export function renderRules(rel: string, body: string, line = generatedLine(rel)
 
 // Whether `text` is `body` as this wrote it, with today's first line or an earlier one.
 function renderedFrom(rel: string, body: string, text: string): boolean {
-  return text === renderRules(rel, body) || text === renderRules(rel, body, earlierLine(rel));
+  return text === renderRules(rel, body) || earlierLines(rel).some((line) => text === renderRules(rel, body, line));
 }
 
 export function stripGenerated(rel: string, text: string): string {
@@ -117,13 +124,13 @@ function sameDir(a: string, b: string): boolean {
 }
 
 /**
- * Whether this runner writes ~/.claude from the vault: the experiment on, on
- * the main Mac's own runner. Never a second runner (a runner key), a box, a
+ * Whether this runner writes ~/.claude from the vault: the main Mac's own
+ * runner, on the real data dir. Never a second runner (a runner key), a
  * dev runner on a data dir of its own or a copy of the real one: they all
  * share the real ~/.claude.
  */
-export function writesGlobalRules(o: { vaultOn: boolean; dataDir: string; realDataDir: string; box: boolean; copyOfReal: boolean; secondRunner: boolean }): boolean {
-  return o.vaultOn && !o.box && !o.copyOfReal && !o.secondRunner && sameDir(o.dataDir, o.realDataDir);
+export function writesGlobalRules(o: { dataDir: string; realDataDir: string; copyOfReal: boolean; secondRunner: boolean }): boolean {
+  return !o.copyOfReal && !o.secondRunner && sameDir(o.dataDir, o.realDataDir);
 }
 
 export type NativeRulesOpts = {
@@ -166,9 +173,10 @@ export function nativeRulesFile(provider: string, o: NativeRulesOpts): string | 
  * Whether a thread's CLI loads RULES.md by itself: the file it reads holds
  * exactly what this module writes from the vault's rules (given healed, as
  * MemoryVault.heal returns them). Covers a second runner too, whose
- * CLAUDE.md the sharedMemory experiment writes from the main Mac's. Anything
- * else (an edit not yet put back, a login's own file, sharedMemory off, the
- * vault not taken over yet) leaves the rules to the brief.
+ * CLAUDE.md shared memory (memory-sync.ts) writes from the main Mac's.
+ * Anything else (an edit not yet put back, a login's own file, a runner not
+ * switched on for memory, the vault not taken over yet) leaves the rules to
+ * the brief.
  */
 export function rulesLoadedNatively(provider: string, o: NativeRulesOpts, rules: string | undefined): boolean {
   return nativeRules(provider, o, rules).core;
@@ -178,7 +186,7 @@ export function rulesLoadedNatively(provider: string, o: NativeRulesOpts, rules:
  * What a thread's CLI loads of the global rules by itself: the core (the file
  * it reads is what this writes from RULES.md), and the topics too when that
  * file is the full rules another runner gets from the main Mac through
- * sharedMemory (renderFullRules: the core, then every approved topic).
+ * shared memory (renderFullRules: the core, then every approved topic).
  */
 export function nativeRules(provider: string, o: NativeRulesOpts, rules: string | undefined, full?: string): { core: boolean; topics: boolean } {
   const none = { core: false, topics: false };
@@ -212,7 +220,7 @@ function parseFullRules(text: string, rules: string): RuleTopic[] | undefined {
 }
 
 /**
- * The full rules as the main Mac puts them up for other runners (sharedMemory):
+ * The full rules as the main Mac puts them up for other runners (memory-sync.ts):
  * the core as written here, then every approved topic whole, as Codex's brief
  * has them, so a runner with no topic files loads them all natively.
  */
@@ -254,7 +262,7 @@ function vaultRuleTopics(vault: Pick<MemoryVault, 'dir' | 'heal'>): RuleTopic[] 
  * them by path (Claude Code and OpenCode loading the core here, where
  * VaultRules writes ~/.claude/rule-topics/). Asked for a fresh brief and a
  * whole one re-sent mid-session alike, so either way each comes by exactly
- * one route. A runner not writing ~/.claude (another runner, a box, a dev
+ * one route. A runner not writing ~/.claude (another runner, a dev
  * runner) takes the topics from the main Mac's full rules synced to it
  * (`syncedFull`, MemorySync.syncedGlobal) when they hold its RULES.md, else
  * from its own vault; a main runner handing over still gives them.
@@ -546,7 +554,7 @@ export class VaultRules {
   /**
    * RULES.md as last approved: the vault's, healed, else the signed copy of
    * what was last written from it. Undefined before a takeover. What the
-   * main Mac's sharedMemory puts up and briefs fall back on (main.ts).
+   * main Mac's shared memory puts up and briefs fall back on (main.ts).
    */
   approvedRules(): string | undefined {
     // Still read while handing over (stopped): only writing stops.
@@ -586,7 +594,7 @@ export class VaultRules {
   }
 
   /**
-   * The global CLAUDE.md the main Mac's sharedMemory puts up: the full rules
+   * The global CLAUDE.md the main Mac's shared memory puts up: the full rules
    * (renderFullRules), so another runner loads every topic natively with no
    * topic files; the core alone if they'd pass what a memory file holds.
    * Undefined before a takeover: the file as it is.
@@ -1009,6 +1017,8 @@ export class VaultRules {
     if (!same(seen, look(entry))) return;
     if (keep && !keep()) return;
     atomicWriteFileSync(dest, want, mode);
+    // The email watcher may read it as standing decisions: its own write.
+    mailPins()?.vouch(dest, want);
     this.record(rel, body, sha256(want), realOr(dest));
     pass.wrote.push(entry);
   }
@@ -1018,17 +1028,23 @@ export class VaultRules {
     if (!this.parentsReal(entry)) return;
     const prev = this.state.written[rel]!;
     const seen = look(entry);
+    // Where it really is, for the email watcher, which may read it as
+    // standing decisions: the removal is the vault's own (mail-pins.ts).
+    const real = realOr(entry);
     if (seen.state !== 'missing' && seen.link) {
       fs.unlinkSync(entry);
+      mailPins()?.vouch(real, null);
       pass.removed.push(entry);
     } else if (seen.state === 'text' || seen.state === 'big') {
       if (seen.state === 'text' && seen.hash !== prev.hash && !this.propose(rel, entry, seen.text, '', pass)) return;
       if (!same(seen, look(entry))) return;
       if (seen.state === 'big' && !this.keep(rel, entry, { file: seen.real }, pass, `was over ${MAX_MEMORY_FILE} bytes`)) return;
       fs.rmSync(entry, { force: true });
+      mailPins()?.vouch(real, null);
       pass.removed.push(entry);
     } else if (seen.state === 'odd') {
       if (!this.keep(rel, entry, { file: entry }, pass, 'was not a text file it could read')) return;
+      mailPins()?.vouch(real, null);
       pass.removed.push(entry);
     }
     this.forget(() => {

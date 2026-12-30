@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { Given, Then, When } from '@cucumber/cucumber';
+import { okValue } from '../support/driver.ts';
 import type { Dump } from '../support/driver.ts';
 import type { ThreadbearWorld } from '../support/world.ts';
 
@@ -17,10 +18,62 @@ Then('the {string} heading says nothing', async function (this: ThreadbearWorld,
   await this.until(`${name} heading with no count`, (d) => section(d, name) && (section(d, name)?.count ?? null) === null);
 });
 
+Then('the Inbox heading matches the Threads badge', async function (this: ThreadbearWorld) {
+  await this.until('the Inbox total beside its title and on Threads', (d) => {
+    const inbox = section(d, 'Inbox');
+    const badge = d.rails?.activity.find((button) => button.title === 'Threads')?.badge;
+    return inbox && inbox.count === inbox.threads.length && inbox.count === badge;
+  });
+});
+
 // As a person would: the heading's button, whose tooltip says what it'll do.
 When('I click the {string} heading', async function (this: ThreadbearWorld, name: string) {
   const d = await this.app.dump();
   await this.app.do({ cmd: 'click', tip: `${section(d, name)?.collapsed ? 'Show' : 'Hide'} ${name}` });
+});
+
+// A real right-click on the heading, found by its tooltip.
+When('I right-click the {string} heading', async function (this: ThreadbearWorld, name: string) {
+  await this.listAtRest();
+  const d = await this.app.dump();
+  const label = `${section(d, name)?.collapsed ? 'Show' : 'Hide'} ${name}`;
+  const [x, y] = okValue(await this.app.do({ cmd: 'label-point', label, prefix: true })).split(/\s+/).map(Number);
+  await this.app.do({ cmd: 'click-at', x, y, right: true });
+});
+
+When('I right-click the sidebar\'s background', async function (this: ThreadbearWorld) {
+  const [x, y] = okValue(await this.app.do({ cmd: 'sidebar-background-point' })).split(/\s+/).map(Number);
+  await this.app.do({ cmd: 'click-at', x, y, right: true });
+});
+
+Then(/^the sidebar has (no|an?) "([^"]+)" section$/, async function (this: ThreadbearWorld, has: string, name: string) {
+  await this.until(`${has} ${name} section`, (d) => !section(d, name) === (has === 'no'));
+});
+
+Then('the Threads badge still counts the Inbox', async function (this: ThreadbearWorld) {
+  await this.until('a count on Threads', (d) => Number(d.rails?.activity.find((b) => b.title === 'Threads')?.badge) > 0);
+});
+
+// The rows over the Inbox's threads, top to bottom: "One | Two".
+Then('the Inbox lists the tasks {string}', async function (this: ThreadbearWorld, titles: string) {
+  await this.until(`the Inbox's tasks ${titles}`, (d) => section(d, 'Inbox')?.tasks?.map((t) => t.title).join(' | ') === titles);
+});
+
+Then('the Inbox lists no tasks', async function (this: ThreadbearWorld) {
+  await this.until('no tasks in the Inbox', (d) => section(d, 'Inbox')?.tasks?.length === 0);
+});
+
+Then('the Inbox heading and the Threads badge count its threads and tasks', async function (this: ThreadbearWorld) {
+  await this.until('threads and tasks counted together', (d) => {
+    const inbox = section(d, 'Inbox');
+    const badge = d.rails?.activity.find((button) => button.title === 'Threads')?.badge;
+    const total = (inbox?.threads.length ?? 0) + (inbox?.tasks?.length ?? 0);
+    return !!inbox?.tasks?.length && inbox.count === total && badge === total;
+  });
+});
+
+When('I show Archived from the Go menu', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'mode', mode: 'archive' });
 });
 
 Given('there are {int} more archived threads', async function (this: ThreadbearWorld, count: number) {
@@ -46,6 +99,14 @@ When('I sort the Inbox oldest first', async function (this: ThreadbearWorld) {
 
 Then('the Inbox is sorted oldest first', async function (this: ThreadbearWorld) {
   await this.until('the oldest-first sort', (d) => d.sidebar.sort === 'oldest');
+});
+
+When('I sort the Inbox by priority', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'sort', order: 'priority' });
+});
+
+Then('the Inbox is sorted by priority', async function (this: ThreadbearWorld) {
+  await this.until('the priority sort', (d) => d.sidebar.sort === 'priority');
 });
 
 // The sort button's menu through a real click on it ("Sort: Needs you
@@ -115,6 +176,7 @@ Then('the {string} section comes before the {string} section', async function (t
 });
 
 When('I start dragging the {string} heading to {string}', async function (this: ThreadbearWorld, from: string, to: string) {
+  await this.listAtRest();
   await this.app.do({ cmd: 'section-drag', from, to, drop: false });
 });
 

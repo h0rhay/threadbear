@@ -4,6 +4,8 @@
 // mock runner, and raw calls. cli.ts hands these commands over; the
 // formatting and export functions are pure enough to test on their own.
 import { formatArchive } from './agent-archive.ts';
+import { formatArchiveSearch } from './archive-search.ts';
+import { accessInTime, archiveAccessLines } from './archive-access.ts';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -14,6 +16,7 @@ import { RunnerClient, RpcClientError } from './client.ts';
 import { ErrorCode, type Account, type ImageRef, type PersistedEvent, type RunnerDefaults, type ThreadSummary } from './protocol.ts';
 import { providerName } from './providers.ts';
 import { pushFailingText } from './push-failing.ts';
+import { otherFullText, storageFullText } from './storage-full.ts';
 import type { RestartResult, RunnerStatus } from './restart.ts';
 import type { UpstreamStatus } from './upstream.ts';
 import { forTerminal } from './terminal-text.ts';
@@ -110,7 +113,10 @@ export async function runDev(client: RunnerClient, cmd: string, args: string[], 
         return 0;
       }
       if (f.json) return printJson(s);
-      process.stdout.write(formatStatus(s, await listAll(client), Date.now(), env.THREADBEAR_THREAD_ID));
+      // The main Mac's line for each other computer that shares its threads.
+      const access = s.archiveSearch ? await accessInTime(client) : undefined;
+      const now = Date.now();
+      process.stdout.write(formatStatus(s, await listAll(client), now, env.THREADBEAR_THREAD_ID, archiveAccessLines(access, now)));
       return 0;
     }
     case 'updates': {
@@ -475,7 +481,7 @@ function threadLine(id: string, threads: ThreadSummary[], self?: string): string
   return t ? `${id.slice(0, 8)}  ${t.title}  [${t.status}]${mine}` : `${id.slice(0, 8)}${mine}`;
 }
 
-export function formatStatus(s: RunnerStatus, threads: ThreadSummary[], now: number, self?: string): string {
+export function formatStatus(s: RunnerStatus, threads: ThreadSummary[], now: number, self?: string, others: string[] = []): string {
   const lines = [`Runner ${s.version}${s.branch ? ` (branch ${s.branch})` : ''}, pid ${s.pid}, up ${duration(now - Date.parse(s.startedAt))}`];
   // A deploy can report success just before its release dies; this is how
   // anyone checking afterwards finds out the change isn't live.
@@ -518,8 +524,9 @@ export function formatStatus(s: RunnerStatus, threads: ThreadSummary[], now: num
   // A held release is the one thing here that wants doing something about.
   if (s.upstream?.held) lines.push(heldLine(s.upstream.held));
   if (s.sync) lines.push(formatSync(s.sync, now));
-  if (s.sync?.scrub) lines.push(...formatSecrets(s.sync.scrub, s.secretCheck, now, s.sync.full));
+  if (s.sync?.scrub) lines.push(...formatSecrets(s.sync.scrub, s.secretCheck, now, s.sync.full, s.archiveSearch?.upload !== undefined && s.archiveSearch.upload.state !== 'notAllowed'));
   if (s.archive) lines.push(formatArchive(s.archive, now, duration));
+  if (s.archiveSearch) lines.push(formatArchiveSearch(s.archiveSearch), ...others);
   // Releases never touch the LaunchAgent (launch.mjs, the plist, Threadbear
   // Runner.app); only Mike's install-runner.sh does.
   if (u?.launcherChanged) lines.push(`${u.launcherReason ?? 'launch.mjs on main differs from the installed one.'} The runner stages it by itself for the next login; Update it in the app's Updates panel tries again after a failure.`);
@@ -547,6 +554,7 @@ function formatSync(y: NonNullable<RunnerStatus['sync']>, now: number): string {
   // A backend on 127.0.0.1 (setup --self-hosted --local): what that leaves out.
   const local = localOnly(y.url) ? "\nOn this Mac only: the backend listens on 127.0.0.1, so no phone or other Mac can reach it, and the website and share links only open on this Mac (docs/self-hosting.md)." : '';
   const push = y.pushOff ? "\nPhone notifications: off, as this backend can't send them (a self-hosted backend can't use the push relay)." : y.pushFailing ? `\n${pushFailingText(y.pushFailing)}` : '';
+  const room = [...(y.storageFull ? [storageFullText(y.storageFull)] : []), ...(y.othersFull ?? []).map(otherFullText)].map((s) => `\n${s}`).join('');
   const f = y.full;
   const full = f
     ? f.backendTooOld
@@ -565,7 +573,7 @@ function formatSync(y: NonNullable<RunnerStatus['sync']>, now: number): string {
         ? `\nConvex use, from this runner: ${mbText(u.sent)} sent since ${new Date(u.since).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}; a monthly estimate comes after its first day.`
         : `\nConvex use, estimated from this runner: about ${mbText(u.io)} of I/O a month and ${mbText(u.storage)} of stored tool output (Free has 1 GB and 0.5 GB).`
     : '';
-  return `Convex mirror: on${where} as ${y.name ?? y.runnerId ?? 'this runner'}${last}${pending}${behind}${held}${rotating}${local}${push}${full}${use}`;
+  return `Convex mirror: on${where} as ${y.name ?? y.runnerId ?? 'this runner'}${last}${pending}${behind}${held}${rotating}${local}${push}${room}${full}${use}`;
 }
 
 function mbText(bytes: number): string {
@@ -574,9 +582,9 @@ function mbText(bytes: number): string {
 
 // What stands between this runner's threads and the Convex deployment
 // (src/scrub.ts), said plainly: docs/on-your-mac.md has the longer version.
-export function formatSecrets(y: NonNullable<NonNullable<RunnerStatus['sync']>['scrub']>, c: RunnerStatus['secretCheck'], now: number, full?: NonNullable<RunnerStatus['sync']>['full']): string[] {
+export function formatSecrets(y: NonNullable<NonNullable<RunnerStatus['sync']>['scrub']>, c: RunnerStatus['secretCheck'], now: number, full?: NonNullable<RunnerStatus['sync']>['full'], shared = false): string[] {
   const backend = y.backendChecks === false ? "; its backend is too old to check again" : y.backendChecks ? '; the backend checks again' : '';
-  const lines = [`Secrets: rules v${y.rulesVersion} and ${plural(y.knownValues, 'known value', 'known values')} on everything sent to Convex${backend}. ${full ? 'Tool output goes up too, after those and a withhold list' : 'Tool output stays here, with a withhold list ready for when it does not'}. Not a guarantee: rotate any key that leaks.`];
+  const lines = [`Secrets: rules v${y.rulesVersion} and ${plural(y.knownValues, 'known value', 'known values')} on everything sent to Convex${backend}. ${full ? 'Tool output goes up too, after those and a withhold list' : shared ? 'Tool output goes up only for search from your other computers, after those and a withhold list, never from a private folder' : 'Tool output stays here, with a withhold list ready for when it does not'}. Not a guarantee: rotate any key that leaks.`];
   if (y.foldersUnread) lines.push(`Secrets: ${plural(y.foldersUnread, 'thread folder', 'thread folders')} didn't answer, so values in their .env files aren't known; only the rules cover those.`);
   if (y.failed) lines.push(`Secrets: the check failed on ${plural(y.failed, 'string', 'strings')}, held back rather than sent${y.lastFailure ? ` (${y.lastFailure})` : ''}.`);
   if (!c || c.state === 'off' || c.state === 'unsupported') {
@@ -611,8 +619,19 @@ function formatUpdate(u: NonNullable<RunnerStatus['update']>, now: number): stri
     case 'failed':
       return `${label}: the build of main${at} failed${checked}: ${u.reason ?? 'unknown error'}${u.logFile ? ` (output in ${u.logFile})` : ''}`;
     default:
-      return `${label}: up to date${at}${checked}`;
+      return u.hostWait ? `${label}: ${hostWaitWords(u.hostWait, u.commit)}` : `${label}: up to date${at}${checked}`;
   }
+}
+
+// Main's build waiting for a check host (update.ts hostWait), which read as
+// up to date for up to 6 hours before 21 Dec 2026.
+export function hostWaitWords(w: { since: string; until: string; hosts: string[] }, commit?: string): string {
+  const time = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  const h = w.hosts;
+  const who = h.length === 0 ? 'a check host' : h.length === 1 ? h[0] : `${h.slice(0, -1).join(', ')} or ${h[h.length - 1]}`;
+  const none = h.length === 1 ? "it hasn't" : h.length === 2 ? 'neither has' : 'none has';
+  const at = commit ? ` at ${commit.slice(0, 7)}` : '';
+  return `waiting for ${who} to check main${at} (${none} been free since ${time(w.since)}; it keeps trying until ${time(w.until)}, then says the update failed)`;
 }
 
 // Mike's runner, when GitHub's checks keep main's tip from being today's

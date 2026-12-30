@@ -1,4 +1,4 @@
-// A patch's web panel and the Convex panel (features/web-panels.feature): the
+// A thread's web panel and the Convex panel (features/web-panels.feature): the
 // page beside the thread, kept between visits, its links to other sites
 // opening outside it, the bar's Back, Reload and Open in browser, and the
 // Convex dashboard given its deploy key.
@@ -12,7 +12,7 @@ import { okValue, sleep, type Dump } from '../support/driver.ts';
 import { pane } from '../support/pane.ts';
 import { sites } from '../support/web-runtime.ts';
 
-type PageInfo = { key: string; url?: string; title?: string; address?: string; loading?: boolean; loads?: number; canGoBack?: boolean; hidden?: boolean; muted?: boolean; slot?: [number, number, number, number]; frame?: [number, number, number, number]; picture?: [number, number] | null };
+type PageInfo = { key: string; url?: string; title?: string; address?: string; loading?: boolean; loads?: number; reachesThisMac?: boolean; canGoBack?: boolean; hidden?: boolean; muted?: boolean; slot?: [number, number, number, number]; frame?: [number, number, number, number]; picture?: [number, number] | null };
 type ConvexInfo = { project?: string | null; label?: string; deployment?: string; choices?: string[]; note?: string | null; failure?: string | null; code?: string | null; signInFailure?: string | null };
 type WebPane = { url?: string; shows: string; note?: string; buttons: string[]; page?: PageInfo; convex?: ConvexInfo };
 
@@ -44,6 +44,19 @@ Given('the thread has the Convex panel', async function (this: ThreadbearWorld) 
 
 Given('the thread has the Convex panel, with a deploy key', async function (this: ThreadbearWorld) {
   await this.app.do({ cmd: 'mock', method: 'convexPanel', params: { threadId: await threadId(this), key: 'ok' } });
+});
+
+Given('the thread has the Convex panel for a local deployment, with a deploy key', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'mock', method: 'convexPanel', params: { threadId: await threadId(this), key: 'ok', local: true } });
+});
+
+// Chromium asks before a public page talks to 127.0.0.1, where a local
+// deployment runs, and only that deployment's dashboard is told yes. The
+// stand-in dashboard is itself on this Mac, so what's checked is which page
+// would be told yes (panel_rules::grants has the rule's own tests).
+Then("the panel's page {word} reach this Mac", async function (this: ThreadbearWorld, may: string) {
+  assert.ok(may === 'may' || may === "can't", may);
+  await this.until(`a page that ${may} reach this Mac`, (d) => web(d)?.shows === 'page' && web(d)?.page?.reachesThisMac === (may === 'may'));
 });
 
 Given('the thread has the Convex panel, signed out of Convex', async function (this: ThreadbearWorld) {
@@ -100,8 +113,8 @@ When("I right-click the panel's tab bar", async function (this: ThreadbearWorld)
   await this.app.do({ cmd: 'click-at', x: x + 30, y: y - 14, right: true });
 });
 
-Then("the panel's page is out of sight under the menu", async function (this: ThreadbearWorld) {
-  await this.until('the page hidden under the menu', (d) => (d as { webPanels?: { covered?: boolean } }).webPanels?.covered === true && pages(d).some((p) => p.key === sites().home && p.hidden === true));
+Then("the panel's page is out of sight under the menu/card", async function (this: ThreadbearWorld) {
+  await this.until('the page hidden under what covers it', (d) => (d as { webPanels?: { covered?: boolean } }).webPanels?.covered === true && pages(d).some((p) => p.key === sites().home && p.hidden === true));
 });
 
 Then('the panel shows the page {string} without loading it again', async function (this: ThreadbearWorld, title: string) {
@@ -150,8 +163,39 @@ When("I pin the note {string} on the panel page's {string}", async function (thi
   }
 });
 
+// One wider than the room beside its pin, on a button as wide as the page,
+// taken off again by emptying it.
+Then("a note pinned at the right edge of the panel's page is all on it", async function (this: ThreadbearWorld) {
+  const js = `(async () => {
+    const wide = Object.assign(document.createElement('button'), { textContent: 'Place my order' });
+    wide.style.cssText = 'position:fixed;left:0;right:0;top:50%;height:40px';
+    document.body.append(wide);
+    if (!window.__tbPins.pin(innerWidth - 12, innerHeight / 2 + 20, 'Keep this where it can always be reached, however long the list above it gets')) return 'missed';
+    // Placed as each frame is drawn.
+    for (let i = 0; i < 3; i++) await new Promise((done) => requestAnimationFrame(done));
+    const root = [...document.documentElement.children].map((el) => el.shadowRoot).find((shadow) => shadow?.querySelector('.note'));
+    const note = [...root.querySelectorAll('.note')].at(-1);
+    const { left, right, top, bottom } = note.getBoundingClientRect();
+    const seen = [left >= 0, top >= 0, right <= innerWidth, bottom <= innerHeight];
+    note.click();
+    note.querySelector('textarea').value = '';
+    root.querySelector('.pinmode').click();
+    wide.remove();
+    return JSON.stringify([seen, root.querySelectorAll('.note').length]);
+  })()`;
+  const out = okValue(await this.app.do({ cmd: 'webPanel', do: 'eval', js }));
+  assert.deepEqual(JSON.parse((JSON.parse(out) as { value: string }).value), [[true, true, true, true], 1]);
+});
+
 Then('the message box has a picture and {string} and {string}', async function (this: ThreadbearWorld, first: string, second: string) {
   await this.until('the notes in the box', (d) => (d.composer.images ?? 0) >= 1 && d.composer.text.includes(first) && d.composer.text.includes(second), 15_000);
+});
+
+Then("the page isn't offered passkeys, Bluetooth, USB, HID or serial devices", async function (this: ThreadbearWorld) {
+  // isSecureContext first: without it every page lacks these, and this would prove nothing.
+  const js = "JSON.stringify({ secure: isSecureContext, offered: ['PublicKeyCredential' in window && 'passkeys', ...['bluetooth', 'usb', 'hid', 'serial'].map((k) => k in navigator && k)].filter(Boolean) })";
+  const out = okValue(await this.app.do({ cmd: 'webPanel', do: 'eval', js }));
+  assert.deepEqual(JSON.parse((JSON.parse(out) as { value: string }).value), { secure: true, offered: [] });
 });
 
 // Storybook moves between stories in the page, by history, and names the
@@ -437,4 +481,20 @@ Then('the runner was asked for a new deploy key for {string}', async function (t
     if (Date.now() > deadline) assert.fail(`never asked to renew ${deployment}'s key: ${JSON.stringify(asked)}`);
     await new Promise((done) => setTimeout(done, 200));
   }
+});
+
+When('the agent pins the page server as {string}', async function (this: ThreadbearWorld, title: string) {
+  await this.app.do({ cmd: 'mock', method: 'pin', params: { threadId: await threadId(this), url: sites().home, title } });
+});
+
+Then('the pane previews the web link {string}', async function (this: ThreadbearWorld, url: string) {
+  await this.until(`a web preview of ${url}`, (d) => pane(d)?.previewKind === 'page' && pane(d)?.previewText === url);
+});
+
+Then('the linked page is showing {string}', async function (this: ThreadbearWorld, title: string) {
+  await this.until(`a visible page titled "${title}"`, (d) => pages(d).some((p) => p.title === title && !p.loading && !p.hidden), LOADED_MS);
+});
+
+Then('the linked page {string} is closed', async function (this: ThreadbearWorld, title: string) {
+  await this.until('the linked page released', (d) => !pages(d).some((p) => p.title === title));
 });

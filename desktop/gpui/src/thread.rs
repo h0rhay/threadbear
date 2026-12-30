@@ -2,6 +2,7 @@
 // its cards and the composer. Reads the newest page of events, then subscribes
 // from the last of them, as the Mac app's ThreadSession does.
 mod find;
+pub(crate) mod found;
 
 use crate::composer::Composer;
 use crate::rows::list::{transcript_list, TranscriptList};
@@ -26,6 +27,7 @@ use threadbear_core::reducer::{
     BackgroundTask, Event, EventsPage, FeedAction, ImageRef, PendingMessage, Row, RowContent,
     ThreadFeed, TranscriptChange, TranscriptModel,
 };
+use threadbear_core::seek::Stopped;
 use threadbear_core::thread_load::{Event as LoadEvent, Then as LoadThen, ThreadLoad, View};
 
 /// Streamed text arrives faster than it's worth drawing: flushed at most this
@@ -299,6 +301,29 @@ pub(crate) fn review_answer_queued(thread_id: &str, queued: QueuedAnswer, cx: &m
     }
 }
 
+/// The first message of a thread held for Cloud (cloud_card.rs): it waits in
+/// the runner's queue, which no event says, so it's shown as a queued one
+/// until it lands here or the thread goes on there.
+pub(crate) fn held_for_cloud(thread_id: &str, text: &str, images: Vec<ImageRef>, cx: &mut App) {
+    let event = OutboxEvent::Queued {
+        thread: thread_id.to_owned(),
+        turn_id: String::new(),
+        text: text.to_owned(),
+        images,
+        after_seq: 0,
+    };
+    // Its pane isn't made yet, and shows what's queued as it is.
+    move_outbox(event, None, cx);
+}
+
+/// A thread that goes on as another: the new one's transcript has its messages.
+pub(crate) fn let_go_queued(thread_id: &str, cx: &mut App) {
+    let event = OutboxEvent::QueuedLost {
+        thread: thread_id.to_owned(),
+    };
+    move_outbox(event, None, cx);
+}
+
 /// What's on its way to a thread, for its transcript.
 pub(crate) fn outbox(thread_id: &str, cx: &App) -> Vec<PendingMessage> {
     read_outbox(cx, |o| o.pending(thread_id))
@@ -356,7 +381,7 @@ enum SendStep {
 }
 
 pub struct ThreadPane {
-    client: Arc<Client>,
+    pub(crate) client: Arc<Client>,
     /// Its transcript and box on their way in as it opens (open_motion.rs).
     pub(crate) entering: crate::open_motion::Entering,
     /// The app, from the composer as the pane's made: never read from the
@@ -366,7 +391,9 @@ pub struct ThreadPane {
     pub(crate) feed: ThreadFeed,
     /// How far its read has got (thread_load.rs): moved only by `move_load`.
     load: ThreadLoad,
-    error: Option<String>,
+    pub(crate) error: Option<String>,
+    /// A path a click is asking the other machines about (elsewhere.rs).
+    pub(crate) looking: Option<crate::elsewhere::Looking>,
     /// The wait before a message still queued on an idle thread is let go
     /// (`check_queued`).
     queued_check: Option<Task<()>>,
@@ -432,6 +459,7 @@ impl ThreadPane {
             feed: ThreadFeed::new(TranscriptModel::new(None)),
             load: ThreadLoad::opening(),
             error: None,
+            looking: None,
             queued_check: None,
             subagent_id: None,
             refreshing: false,
@@ -482,6 +510,7 @@ impl ThreadPane {
             feed: ThreadFeed::new(TranscriptModel::new(None)),
             load: ThreadLoad::opening(),
             error: None,
+            looking: None,
             queued_check: None,
             subagent_id: Some(subagent_id),
             refreshing: false,
@@ -677,8 +706,7 @@ impl ThreadPane {
                         let live = this.subagent_live();
                         let _ = this.feed.set_live_turn(live.map(|_| ""), live);
                         this.move_load(LoadEvent::Landed, cx);
-                        this.scroller
-                            .update(cx, |s, cx| s.reset(this.feed.model().rows().len(), cx));
+                        this.reset_rows(cx);
                         this.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
                         this.find_rows_changed(cx);
                     }
@@ -821,6 +849,7 @@ impl ThreadPane {
                         // says so on the error line, and is tried again
                         // when it's next shown from the kept ones.
                         this.move_load(LoadEvent::ReadFailed { message: e.message }, cx);
+                        this.load_ended(cx);
                         threadbear_client::log::write(
                             "switch",
                             &format!(
@@ -865,9 +894,9 @@ impl ThreadPane {
                 // A place still being paged back to wins: the page on its way
                 // to it is let go with the old rows (older_pages.rs), so
                 // paging back starts again from the new ones.
-                let memory = this
+                let place = this
                     .rows
-                    .pending_restore
+                    .pending_place
                     .take()
                     .or_else(|| this.load.is_shown().then(|| this.capture_memory(cx)));
                 crate::reply_buttons::fold(&buttons, &this.summary.id);
@@ -877,6 +906,10 @@ impl ThreadPane {
                 // done card.
                 let _ = model.set_background(this.background_tasks());
                 let _ = model.set_loose_ends(this.summary.loose_ends_check());
+                // What was open stays open.
+                for key in this.feed.model().expanded() {
+                    let _ = model.set_expanded(key, true);
+                }
                 this.feed = ThreadFeed::new(model);
                 // What's still on its way stays at the end, less what this
                 // page shows arrived (a reload after a restart brings them).
@@ -891,9 +924,12 @@ impl ThreadPane {
                 this.move_load(LoadEvent::Landed, cx);
                 // Paging starts over from the new newest page.
                 this.older.newest_read();
-                this.scroller
-                    .update(cx, |s, cx| s.reset(this.feed.model().rows().len(), cx));
-                this.restore_memory(memory, cx);
+                this.reset_rows(cx);
+                // Unless it's on its way to a message.
+                if !this.arriving() {
+                    this.restore_memory(place, cx);
+                }
+                this.load_ended(cx);
                 this.find_rows_changed(cx);
                 this.mark_seen();
                 this.prs_to_preload = !this.preload_recent_prs(cx);
@@ -959,16 +995,31 @@ impl ThreadPane {
         then
     }
 
+    /// Read, with something in it to show.
+    pub(crate) fn has_words(&self) -> bool {
+        self.load.is_shown() && !self.feed.model().rows().is_empty()
+    }
+
     /// Kept loaded while another thread's shown (pane_cache.rs): not in
     /// front of Mike, so news to it doesn't mark it read, and the zoom it was
     /// measured at, so its rows are measured again if that's changed.
     pub(crate) fn set_kept(&mut self, cx: &mut Context<Self>) {
-        self.behind = true;
+        self.set_behind(true, cx);
         self.kept_zoom = Some(crate::style::layout_key());
         // Older pages paged in while it was read go, as Swift's sessions
         // do once hidden: it's kept for coming back to the end of it, and
         // they're read again if it's scrolled up to them.
         let _ = self.trim_kept(cx);
+    }
+
+    /// Whether it's out of sight behind another. An event it was still on its
+    /// way to is let go as it goes: got to out of sight, or as it's shown
+    /// again, it would move a thread opened again to read its end.
+    pub(crate) fn set_behind(&mut self, behind: bool, cx: &mut Context<Self>) {
+        self.behind = behind;
+        if behind {
+            self.leave_found(cx);
+        }
     }
 
     /// A kept pane with more than `KEPT_EVENTS` back to its newest page, at
@@ -984,13 +1035,35 @@ impl ThreadPane {
             // Back to the end of it: a place it was paging back to is given
             // up with the page on its way there.
             self.older.trimmed();
-            self.rows.pending_restore = None;
-            self.scroller.update(cx, |s, cx| {
-                s.reset(self.feed.model().rows().len(), cx);
-                s.scroll_to_end(cx);
-            });
+            self.rows.pending_place = None;
+            self.reset_rows(cx);
+            self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
         }
         trim
+    }
+
+    /// A relay's seqs aren't comparable with its summary's. Its own
+    /// subscription tells us when the initial catch-up has finished.
+    pub(crate) fn card_is_behind(&self) -> bool {
+        let model = self.feed.model();
+        self.load.shows_old()
+            || self.feed.is_catching_up()
+            || self.feed.has_sequence_gap()
+            || self.feed.has_pending_persisted_events()
+            || (self.summary.runner_id.is_none()
+                && i64::try_from(self.summary.last_seq).unwrap_or(i64::MAX) > model.last_seq())
+    }
+
+    /// A failed subscription ordinarily retries on reopening the pane.
+    /// A card waiting to send needs the same retry while it stays open.
+    pub(crate) fn retry_card_subscription(&mut self, cx: &mut Context<Self>) {
+        if (self.load.shows_old() || self.feed.has_sequence_gap())
+            && !self.feed.is_catching_up()
+            && !self.load.rereading()
+            && self.client.connected_session().is_some()
+        {
+            self.resubscribe(cx);
+        }
     }
 
     /// Its transcript is from before the connection last went, and the
@@ -1037,6 +1110,23 @@ impl ThreadPane {
         if self.load.is_shown() {
             self.prs_to_preload = !self.preload_recent_prs(cx);
         }
+    }
+
+    /// The PRs its loaded messages link to, newest first, for the # menu
+    /// (thread_palette.rs).
+    pub(crate) fn linked_prs(&self) -> Vec<String> {
+        let texts = self
+            .feed
+            .model()
+            .rows()
+            .iter()
+            .rev()
+            .filter_map(|row| match &row.content {
+                RowContent::Assistant(item) => Some(item.text.as_str()),
+                RowContent::User(message) => Some(message.text.as_str()),
+                _ => None,
+            });
+        threadbear_core::pull_requests::recent_pr_links(texts, 50)
     }
 
     /// Reads ahead the PRs its last few
@@ -1256,7 +1346,10 @@ impl ThreadPane {
             let card_summary_changed = self.summary.is_archived() != t.is_archived()
                 || self.summary.waiting_on_work() != t.waiting_on_work()
                 || self.summary.waiting_on != t.waiting_on
-                || self.summary.is_coordinator() != t.is_coordinator();
+                || self.summary.hides_done_archive() != t.hides_done_archive();
+            // The card in place of the hibernating note comes or goes, and
+            // the last turn's card with it (rows/person_wait.rs).
+            let waited = self.person_wait().is_some();
             self.summary = t.clone();
             if self.load.is_shown() {
                 self.mark_seen();
@@ -1266,7 +1359,8 @@ impl ThreadPane {
                 // finishing) or none (a turn starting): AppModel+Connection.
                 let change = self.feed.set_loose_ends(self.summary.loose_ends_check());
                 self.apply(change, cx);
-                if card_summary_changed {
+                self.sync_wait_rows(cx);
+                if card_summary_changed || waited != self.person_wait().is_some() {
                     self.remeasure_open_asks_row(cx);
                     self.sync_asks_card_offscreen(cx);
                 }
@@ -1426,6 +1520,11 @@ impl ThreadPane {
                 s.remeasure_items(i..i + 1, cx);
             }
         });
+        // Only a row that came or went decides another's: words streaming
+        // into one don't.
+        if !change.inserted.is_empty() || !change.removed.is_empty() {
+            self.sync_wait_rows(cx);
+        }
         self.find_rows_changed(cx);
         self.sync_asks_card_offscreen(cx);
         cx.notify();
@@ -1433,9 +1532,12 @@ impl ThreadPane {
 
     pub(crate) fn send(&mut self, text: String, answers: Option<Value>, cx: &mut Context<Self>) {
         self.send_message(
-            text,
-            Vec::new(),
-            answers.unwrap_or(Value::Null),
+            crate::composer::OutgoingMessage {
+                text,
+                images: Vec::new(),
+                answers: answers.unwrap_or(Value::Null),
+                send_once: None,
+            },
             None,
             WeakEntity::new_invalid(),
             cx,
@@ -1490,13 +1592,17 @@ impl ThreadPane {
     /// restarting. Sends when it's back."). `draft` is what to give back.
     pub(crate) fn send_message(
         &mut self,
-        text: String,
-        images: Vec<ImageRef>,
-        answers: Value,
+        message: crate::composer::OutgoingMessage,
         draft: Option<crate::composer::RestoreDraft>,
         composer: WeakEntity<Composer>,
         cx: &mut Context<Self>,
     ) {
+        let crate::composer::OutgoingMessage {
+            text,
+            images,
+            answers,
+            send_once,
+        } = message;
         // Sending moves on from whatever went wrong before; a send that
         // fails says so again.
         self.error = None;
@@ -1565,6 +1671,9 @@ impl ThreadPane {
         // runner refuses it rather than passing it to any other (Daybreak 113).
         let mut params =
             json!({ "threadId": thread_id, "text": text, "runnerId": self.summary.runner_id });
+        if let Some(choice) = send_once {
+            choice.apply_to(&mut params);
+        }
         if !images.is_empty() {
             params["images"] = json!(images
                 .iter()
@@ -1634,17 +1743,11 @@ impl ThreadPane {
                 }
             }
             // A connection that closed with it on its way, or no answer in
-            // time: it may have arrived, which its echo says.
+            // time (from the runner, or from Convex for another's): it may
+            // have arrived, which its echo says.
             let answer = match &res {
                 Ok(_) => Answer::Took,
-                Err(e)
-                    if matches!(
-                        e.code,
-                        threadbear_client::runner::TIMED_OUT | threadbear_client::runner::CLOSED
-                    ) =>
-                {
-                    Answer::MayHaveArrived
-                }
+                Err(e) if e.may_have_arrived() => Answer::MayHaveArrived,
                 Err(_) => Answer::Refused,
             };
             let event = OutboxEvent::Answered {
@@ -1676,7 +1779,9 @@ impl ThreadPane {
     /// still queued after the thread has sat idle a while was lost on the
     /// way: it goes rather than wait there for good (`checkQueued`).
     pub(crate) fn check_queued(&mut self, cx: &mut Context<Self>) {
+        // One held for Cloud waits as long as Cloud takes.
         if self.summary.busy()
+            || self.summary.cloud_start.is_some()
             || !self.feed.model().pending().iter().any(|m| m.queued)
             || self.queued_check.is_some()
         {
@@ -1686,7 +1791,10 @@ impl ThreadPane {
             cx.background_executor().timer(QUEUED_GRACE).await;
             this.update(cx, |this, cx| {
                 this.queued_check = None;
-                if !this.summary.busy() && this.feed.model().pending().iter().any(|m| m.queued) {
+                if !this.summary.busy()
+                    && this.summary.cloud_start.is_none()
+                    && this.feed.model().pending().iter().any(|m| m.queued)
+                {
                     let event = OutboxEvent::QueuedLost {
                         thread: this.summary.id.clone(),
                     };
@@ -1879,6 +1987,7 @@ impl ThreadPane {
     /// page when the top is near, keeps the sticky decision bar in sync with
     /// whether the open asks row is in view, and remembers where the view is.
     fn after_list_change(&mut self, cx: &mut Context<Self>) {
+        self.end_if_moved(cx);
         self.load_older_if_near_top(cx);
         self.sync_asks_card_offscreen(cx);
         if self.load.is_shown() {
@@ -1896,10 +2005,7 @@ impl ThreadPane {
         let Some(row) = self.feed.model().open_card() else {
             return false;
         };
-        let RowContent::Asks(card) = &row.content else {
-            return false;
-        };
-        if card.is_done() && crate::composer_card::done_card_empty_for(&self.summary, card) {
+        if !matches!(&row.content, RowContent::Asks(_)) {
             return false;
         }
         let Some(ix) = self.feed.model().index_of(&row.id) else {
@@ -1977,9 +2083,11 @@ impl ThreadPane {
     /// Zero-size post-list watch so a window resize or first paint updates the
     /// composer's sticky bar if the open card row crossed in or out of view.
     fn asks_card_visibility_watch(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let open_card = self.feed.model().open_card().is_some_and(|r| {
-            matches!(&r.content, RowContent::Asks(a) if a.is_open && !crate::composer_card::done_card_empty_for(&self.summary, a))
-        });
+        let open_card = self
+            .feed
+            .model()
+            .open_card()
+            .is_some_and(|r| matches!(&r.content, RowContent::Asks(a) if a.is_open));
         if !open_card {
             return None;
         }
@@ -2017,6 +2125,7 @@ impl ThreadPane {
                 cx,
             ))
             .children(self.asks_card_visibility_watch(cx))
+            .children(self.found_overlay(cx))
             // A small spinner in the middle of where the transcript
             // will be, and no words, from the moment it's opened
             // (DetailView's `ProgressView().controlSize(.small)`
@@ -2049,9 +2158,9 @@ impl ThreadPane {
         self.load.is_shown()
     }
 
-    /// Still bringing older pages in to get back to a remembered place.
+    /// Still bringing older pages in to get to a place.
     pub(crate) fn restoring_place(&self) -> bool {
-        self.rows.pending_restore.is_some()
+        self.rows.pending_place.is_some() || self.rows.arrival.is_some()
     }
 
     /// Where the outgoing app had this thread scrolled to as it handed over.
@@ -2065,7 +2174,8 @@ impl ThreadPane {
         }
         // The place it was still paging back to is the old one now
         // (Codex's second look).
-        self.rows.pending_restore = None;
+        self.rows.pending_place = None;
+        self.end_arrival(cx);
         if memory.pinned {
             self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
         } else {
@@ -2102,8 +2212,8 @@ impl ThreadPane {
         }
     }
 
-    /// Back to a remembered place: a row still in the loaded rows, or the
-    /// bottom if it's gone with an older page.
+    /// Back to a remembered place: a row still in the loaded rows, its group
+    /// opened if it's in one, or the bottom if it's gone with an older page.
     pub(crate) fn restore_memory(
         &mut self,
         memory: Option<crate::rows::ScrollMemory>,
@@ -2114,17 +2224,18 @@ impl ThreadPane {
         if memory.pinned {
             return;
         }
-        if let Some(index) = memory
-            .anchor_id
-            .as_deref()
-            .and_then(|id| self.feed.model().index_of(id))
-        {
+        let anchor = memory.anchor_id.as_deref();
+        if anchor.is_some_and(|id| self.feed.model().index_of(id).is_none()) {
+            let group = anchor.and_then(|id| self.feed.model().group_over(id));
+            self.open_group(group, cx);
+        }
+        if let Some(index) = anchor.and_then(|id| self.feed.model().index_of(id)) {
             self.scroller
                 .update(cx, |s, cx| s.scroll_to_row(index, px(memory.offset), cx));
         } else if memory.anchor_id.is_some() && self.has_more_above() {
             // In an older page than the first one the pane has: bring pages
             // in until it's there, or they run out (`finish_older` retries).
-            self.rows.pending_restore = Some(memory);
+            self.rows.pending_place = Some(memory);
             self.load_older(cx);
         }
     }
@@ -2141,6 +2252,11 @@ impl ThreadPane {
     /// row by count: the rows above it haven't been measured.
     fn load_older_if_near_top(&mut self, cx: &mut Context<Self>) {
         if !self.load.is_shown() || self.older.fetching() || !self.has_more_above() {
+            return;
+        }
+        // Not under a message being put in place: letting go of the list
+        // once it is comes back here (`after_list_change`).
+        if self.arriving() {
             return;
         }
         // While it follows the tail the list reports no top row: it's at the
@@ -2199,20 +2315,44 @@ impl ThreadPane {
             }
             Some(_) => OlderAnswer::Arrived,
         };
-        match (self.older.answered(ask, answer), page) {
+        let then = self.older.answered(ask, answer);
+        self.end_if_moved(cx);
+        if let (OlderThen::Skip | OlderThen::Prepend, Some(arrival)) =
+            (then, &mut self.rows.arrival)
+        {
+            arrival.seek.page_read();
+        }
+        match (then, page) {
             // Try again a few times, further apart each time.
             (OlderThen::RetryIn(delay), _) => {
-                cx.spawn(async move |this, cx| {
+                self.rows.older_retry = Some(cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(delay).await;
-                    this.update(cx, |this, cx| this.load_older_if_near_top(cx))
+                    this.update(cx, |this, cx| this.load_older_if_wanted(cx))
                         .ok();
-                })
-                .detach();
+                }));
             }
             // Stepped back past the range the page covered: go on.
-            (OlderThen::Skip, _) => self.load_older_if_near_top(cx),
+            (OlderThen::Skip, _) => self.load_older_if_wanted(cx),
             (OlderThen::Prepend, Some(page)) => self.prepend_older(page, cx),
+            // A page scrolled up for later mustn't go off to the place it
+            // was for.
+            (OlderThen::GaveUp, _) => {
+                self.rows.pending_place = None;
+                self.stop_seeking(Stopped::Failed, cx);
+            }
             (OlderThen::Prepend | OlderThen::Nothing | OlderThen::Fetch, _) => {}
+        }
+    }
+
+    /// The next older page, for a place still to be reached or a view near
+    /// the top.
+    fn load_older_if_wanted(&mut self, cx: &mut Context<Self>) {
+        if self.seeking() {
+            self.seek_on(cx);
+        } else if let Some(place) = self.rows.pending_place.take() {
+            self.restore_memory(Some(place), cx);
+        } else {
+            self.load_older_if_near_top(cx);
         }
     }
 
@@ -2225,7 +2365,6 @@ impl ThreadPane {
             model.known_start = true;
         }
         self.feed.replace_model(model);
-        let count = self.feed.model().rows().len();
         if result.keeps_order && result.added > 0 {
             let added = result.added;
             self.scroller.update(cx, |s, cx| {
@@ -2238,13 +2377,14 @@ impl ThreadPane {
                     });
                 }
             }
+            self.sync_wait_rows(cx);
         } else if !result.keeps_order {
             // A row moved across the old first row (a result whose call was
             // on the older page), or the first row was a group that grew back
             // over the page and took a new id: the list can't just gain rows
             // at the top. Reload it around the anchor, or if that row's gone,
             // the first row that's still there.
-            self.scroller.update(cx, |s, cx| s.reset(count, cx));
+            self.reset_rows(cx);
             let anchor = memory
                 .anchor_id
                 .as_deref()
@@ -2261,12 +2401,8 @@ impl ThreadPane {
         self.keep_outbox(cx);
         self.find_rows_changed(cx);
         cx.notify();
-        if let Some(memory) = self.rows.pending_restore.take() {
-            // Keeps paging if its row isn't here yet (`restore_memory`).
-            self.restore_memory(Some(memory), cx);
-        } else {
-            self.load_older_if_near_top(cx);
-        }
+        // Keeps paging if the place's row isn't here yet (`go_to_place`).
+        self.load_older_if_wanted(cx);
     }
 
     fn set_open(&mut self, row: &Row, open: bool, cx: &mut Context<Self>) {
@@ -2318,13 +2454,7 @@ impl ThreadPane {
 
     /// A work link in a reply: opens the step's group, scrolls to the step and
     /// lights it up for a moment (`openThreadLink`).
-    pub(crate) fn open_work_link(
-        &mut self,
-        quote: &str,
-        row_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn open_work_link(&mut self, quote: &str, row_id: &str, cx: &mut Context<Self>) {
         let model = self.feed.model();
         // A link with no step behind it beeps, as the Swift app's does, so
         // the click doesn't look as if it was missed.
@@ -2335,28 +2465,36 @@ impl ThreadPane {
         else {
             return crate::composer_answers::beep();
         };
-        if let Some(group) = group {
-            let closed = model
-                .row(&group)
-                .is_some_and(|r| matches!(&r.content, RowContent::Group(g) if !g.is_expanded));
-            if closed {
-                let change = self.feed.set_expanded(&group, true);
-                self.apply(change, cx);
-            }
-        }
+        self.show_step(step, group, cx);
+    }
+
+    /// Opens the group a row is folded into, scrolls to the row and lights it
+    /// up for a moment.
+    fn show_step(&mut self, step: String, group: Option<String>, cx: &mut Context<Self>) {
+        self.open_group(group, cx);
         // A third of the way down the view, not at its very top, so what led
         // up to the step is in sight too (`openThreadLink`).
         if let Some(index) = self.feed.model().index_of(&step) {
             self.scroller
                 .update(cx, |s, cx| s.scroll_to_row(index, px(0.), cx));
-            let scroller = self.scroller.clone();
-            window.on_next_frame(move |_, cx| {
-                scroller.update(cx, |s, cx| {
-                    let down = s.viewport().size.height / 3.;
-                    s.back_up(down, cx);
-                });
-            });
+            self.rows.lower_top_row = true;
             self.light_row(step, cx);
+        }
+    }
+
+    /// Opens the group a row is folded into, if it is: it's no row till then.
+    fn open_group(&mut self, group: Option<String>, cx: &mut Context<Self>) {
+        let Some(group) = group else {
+            return;
+        };
+        let closed = self
+            .feed
+            .model()
+            .row(&group)
+            .is_some_and(|r| matches!(&r.content, RowContent::Group(g) if !g.is_expanded));
+        if closed {
+            let change = self.feed.set_expanded(&group, true);
+            self.apply(change, cx);
         }
     }
 
@@ -2379,29 +2517,6 @@ impl ThreadPane {
             });
         });
         self.light_row(row_id.to_owned(), cx);
-    }
-
-    /// Scrolls to and highlights the transcript row at or just before `target_seq`
-    /// (used by coordinator open-loop Jump links). Falls back to focusing the composer.
-    pub(crate) fn reveal_seq(
-        &mut self,
-        target_seq: i64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let row_id = self
-            .feed
-            .model()
-            .rows()
-            .iter()
-            .rev()
-            .find(|r| r.seq <= target_seq)
-            .map(|r| r.id.clone());
-        if let Some(id) = row_id {
-            self.reveal_row(&id, window, cx);
-        } else {
-            self.focus_composer(window, cx);
-        }
     }
 
     /// Lights a row up for a moment so the eye lands on the step (`light`).
@@ -2445,6 +2560,26 @@ impl ThreadPane {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             this.update(cx, |this, cx| {
                 this.rows.tick_scheduled = false;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Redraws once a minute while a reply's footer is on screen, so its
+    /// "5 min ago" keeps up without the row changing.
+    pub(crate) fn ensure_age_ticking(&mut self, active: bool, cx: &mut Context<Self>) {
+        if !active || self.rows.age_tick_scheduled {
+            return;
+        }
+        self.rows.age_tick_scheduled = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(60))
+                .await;
+            this.update(cx, |this, cx| {
+                this.rows.age_tick_scheduled = false;
                 cx.notify();
             })
             .ok();
@@ -2520,6 +2655,20 @@ impl ThreadPane {
                 if matches!(row.content, RowContent::Group(_) | RowContent::Tool(_) | RowContent::Reasoning(_)) || row.kind() == threadbear_core::reducer::RowKind::Diff {
                     out["expanded"] = json!(self.row_open(row));
                 }
+                // A system note's pill and, opened, its box (rows/note.rs).
+                if let RowContent::Note(note) = &row.content {
+                    // The card it's drawn as while it waits for a person
+                    // (rows/person_wait.rs).
+                    if let Some(wait) = self.person_wait().filter(|_| self.person_wait_note_at(index)) {
+                        out["waiting"] = json!({ "title": wait.title(), "wakes": wait.wakes(&threadbear_core::sidebar::local_now()) });
+                    } else if !row.in_group {
+                        let view = threadbear_core::reducer::note_view(note);
+                        out["note"] = json!({ "kind": format!("{:?}", view.kind), "warning": view.tone == threadbear_core::reducer::NoteTone::Warning, "pill": view.pill_text(), "facts": view.facts.iter().map(|f| json!([f.label, f.value])).collect::<Vec<_>>() });
+                        if view.opens() {
+                            out["expanded"] = json!(self.row_open(row));
+                        }
+                    }
+                }
                 // A review folds only with findings to tuck away.
                 if let RowContent::LabReview(review) = &row.content {
                     if review.folds() {
@@ -2528,10 +2677,22 @@ impl ThreadPane {
                 }
                 // A schedule's or another thread's message folds to its gist
                 // (rows/folded_message.rs).
+                let woken_by = match &row.content {
+                    RowContent::User(message) => message.woken_by(),
+                    _ => None,
+                };
+                if let Some(by) = woken_by {
+                    out["reply"] = json!({ "from": by.from, "app": by.app, "text": by.text, "keepWaiting": self.reply_state(row, by).0, "open": by.url.as_ref().map(|_| by.open_label()) });
+                }
                 if let RowContent::User(message) = &row.content {
                     if message.folds() && self.feed.model().opening_message() != Some(row.id.as_str()) {
                         out["expanded"] = json!(self.row_open(row));
                         out["gist"] = json!(message.gist());
+                        // A schedule's is a pill (rows/note.rs, schedule_message_row).
+                        if let Some(h) = message.scheduled_header() {
+                            let v = threadbear_core::reducer::schedule_view(&h.title, &h.when_text, message.check_found().as_deref());
+                            out["note"] = json!({ "kind": "Message", "warning": false, "pill": v.pill_text(), "facts": v.facts.iter().map(|f| json!([f.label, f.value])).collect::<Vec<_>>() });
+                        }
                     }
                 }
                 // My message's changed drafts, drawn as chips under its words
@@ -2591,7 +2752,7 @@ impl ThreadPane {
             c.map(|c| json!({ "seq": c.seq, "count": c.ends.len() }))
         };
         let loose_ends = json!({ "summary": ends(self.summary.loose_ends_check().as_ref()), "transcript": ends(self.feed.model().loose_ends()) });
-        json!({ "threadId": self.summary.id, "state": self.load_state(), "error": self.error, "atBottom": scroller.at_bottom(), "hasMoreAbove": self.has_more_above(), "spinner": self.load.view() == View::Spinner, "timing": self.timing_json(), "looseEnds": loose_ends, "threadFind": self.find_dump(), "rows": rows })
+        json!({ "threadId": self.summary.id, "state": self.load_state(), "error": self.error, "looking": self.looking_words(), "atBottom": scroller.at_bottom(), "hasMoreAbove": self.has_more_above(), "spinner": self.load.view() == View::Spinner, "timing": self.timing_json(), "looseEnds": loose_ends, "threadFind": self.find_dump(), "lit": self.rows.lit_row, "seek": self.seek_state(), "found": self.found_dump(cx), "rows": rows })
     }
 
     /// The Swift dump's names, a failure with its message.
@@ -2755,8 +2916,7 @@ impl ThreadPane {
                     this.feed = ThreadFeed::new(model);
                     // A page on its way belongs to the rows that went.
                     this.older.newest_read();
-                    this.scroller
-                        .update(cx, |s, cx| s.reset(this.feed.model().rows().len(), cx));
+                    this.reset_rows(cx);
                     this.find_rows_changed(cx);
                     cx.notify();
                 }
@@ -2769,6 +2929,7 @@ impl ThreadPane {
 
 impl Render for ThreadPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_task_receipts(window, cx);
         // The first frame drawn with its rows, for the read's timings: once
         // this frame is on screen.
         // Its read done, not only rows showing: a reload under rows already
@@ -2787,6 +2948,18 @@ impl Render for ThreadPane {
                 .ok();
             });
         }
+        // Drawn this frame with the step at the top, so the rows above it have
+        // their heights by the next.
+        if std::mem::take(&mut self.rows.lower_top_row) {
+            let scroller = self.scroller.clone();
+            window.on_next_frame(move |_, cx| {
+                scroller.update(cx, |s, cx| {
+                    let down = s.viewport().size.height / 3.;
+                    s.back_up(down, cx);
+                });
+            });
+        }
+        self.arrival_drawn(window, cx);
         // What goes where the transcript goes, from the load state alone.
         let view = self.load.view();
         let loading = view == View::Spinner;
@@ -2802,6 +2975,7 @@ impl Render for ThreadPane {
         // file's being dragged, because selectable text under the pointer takes
         // the hover for itself, and a drop on a reply then went nowhere.
         let dragging_file = cx.has_active_drag();
+        let pill_drop = composer.clone();
         let thread_drop = composer.clone();
         let file_drop = composer.clone();
         let drop_layer = dragging_file.then(|| {
@@ -2819,6 +2993,7 @@ impl Render for ThreadPane {
                         .border_2()
                         .border_color(crate::style::accent(cx))
                 })
+                .map(|layer| crate::composer_inline::take_pills(layer, &pill_drop))
                 // A thread from the sidebar goes into the message as its chip.
                 .on_drop(
                     move |drag: &crate::composer_inline::DraggedThread, window, cx| {
@@ -2936,6 +3111,7 @@ impl Render for ThreadPane {
             .when_some(self.error.clone(), |s, e| {
                 s.child(self.render_error_line(e, danger, muted, cx))
             })
+            .children(self.looking_line(muted))
             // Which thread started it (nested threads), then the find bar
             // while it's up (find.rs), above the transcript.
             .children(self.above_transcript(cx))
@@ -2973,6 +3149,12 @@ impl Render for ThreadPane {
                     entering,
                 )),
             })
+            .children(
+                self.load
+                    .is_shown()
+                    .then(|| self.person_wait_fallback(cx))
+                    .flatten(),
+            )
             // A sub-agent can't be written to: it takes its brief from the
             // agent that started it.
             // Dropping from the new-thread page, when it was started there.

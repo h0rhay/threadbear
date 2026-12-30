@@ -1,4 +1,4 @@
-// A web panel's page (panel.web, panel.convex): a site a patch or the Convex
+// A web panel's page (panel.web, panel.convex): a site a plugin or the Convex
 // panel names, in a native view placed from the pane's layout slot each
 // frame, as page.rs places a sealed one. Unlike a sealed page it runs its
 // scripts and keeps its sign-ins (the panels' own request context in the
@@ -10,7 +10,7 @@
 //   where it is and goes to the app (Event::Leave), which opens it the way a
 //   link from a highlight goes (Mike, 11 Nov: a click on a video loaded
 //   YouTube in the panel with no way back). A redirect or a script's own
-//   navigation stays in a patch's panel, so a sign-in that goes through
+//   navigation stays in a thread's panel, so a sign-in that goes through
 //   another site and back still works; in the Convex dashboard it's
 //   cancelled. Nothing goes out without a person's click, one page for each
 //   click and at most one a second (panel_rules: Codex review, 11 Nov, a
@@ -28,10 +28,13 @@
     reason = "cef's wrap_client! makes PreviewClient::new take every handler, nine of them"
 )]
 use super::host::{
-    tb_view_has_keyboard, tb_view_input_count, tb_view_note_input, tb_view_picture_size,
-    tb_view_remove, tb_view_set_frame, tb_view_set_hidden, tb_view_set_parent, tb_view_watch_input,
+    tb_view_has_keyboard, tb_view_input_count, tb_view_last_input_was_click, tb_view_note_input,
+    tb_view_picture_size, tb_view_remove, tb_view_set_frame, tb_view_set_hidden,
+    tb_view_set_parent, tb_view_watch_input,
 };
-use crate::panel_rules::{browse, popup, site, Browse, Event, Kind, LeaveGate, Popup};
+use crate::panel_rules::{
+    browse, grants, popup, site, Browse, Event, Kind, LeaveGate, Popup, LOOPBACK_NETWORK,
+};
 use cef::*;
 use futures::channel::{mpsc, oneshot};
 use serde_json::{json, Value as Json};
@@ -48,14 +51,18 @@ pub(crate) struct Shared {
     /// Scheme, host and port of the panel's own page.
     home: Mutex<String>,
     /// The address the app loaded in the panel: the only page that isn't a
-    /// web address (a patch's data: page) that may load in it.
+    /// web address (a plugin's data: page) that may load in it.
     own: Mutex<String>,
     /// How often a page may go from this panel to the browser.
     gate: Mutex<LeaveGate>,
     /// The page's own view (its address), whose clicks and keys AppKit
     /// counts for the gate.
     view: AtomicUsize,
+    link: bool,
     convex: bool,
+    /// The Convex dashboard of a local deployment: it may reach this Mac's
+    /// own address (panel_rules::grants).
+    local_convex: bool,
     can_go_back: AtomicBool,
     loading: AtomicBool,
     /// Canvas scale survives HostZoomMap resetting at a new origin's commit.
@@ -104,19 +111,37 @@ impl Shared {
     /// A page for the browser, one for each click and at most one a second
     /// from this panel; any more are dropped without a word (`LeaveGate`).
     fn leave(&self, url: String) {
+        if self.gate_allows(|gate, inputs| gate.allow(std::time::Instant::now(), inputs)) {
+            self.send(Event::Leave(url));
+        }
+    }
+
+    /// A local page's link, for the app to ask about: only while a click (or
+    /// Return) in the page is the last thing the person did. Typing gives a
+    /// script leave to open a window too, and one can hold a click back till
+    /// they're typing somewhere else, so the question would come up under
+    /// their fingers (Codex's and Gemini's reviews, 28 Dec).
+    fn ask(&self, url: String) {
+        // SAFETY: as in `gate_allows`; the shim returns false for null.
+        let clicked = unsafe {
+            tb_view_last_input_was_click(self.view.load(Ordering::Acquire) as *mut c_void)
+        };
+        if clicked && self.gate_allows(|gate, inputs| gate.allow_question(inputs)) {
+            self.send(Event::Ask(url));
+        }
+    }
+
+    /// What the gate says, given the clicks and keys in the page so far.
+    fn gate_allows(&self, allow: impl FnOnce(&mut LeaveGate, u64) -> bool) -> bool {
         // SAFETY: the address is 0 until open stores the page's NSView, and
         // the shim returns 0 for null. Handlers run on Chromium's UI thread,
         // the main thread here. It relies on no handler running after the
         // PanelPage's drop removes the view, as the address isn't cleared.
         let inputs =
             unsafe { tb_view_input_count(self.view.load(Ordering::Acquire) as *mut c_void) };
-        let allowed = self
-            .gate
+        self.gate
             .lock()
-            .is_ok_and(|mut gate| gate.allow(std::time::Instant::now(), inputs));
-        if allowed {
-            self.send(Event::Leave(url));
-        }
+            .is_ok_and(|mut gate| allow(&mut gate, inputs))
     }
 
     pub(crate) fn fail_calls(&self, why: &str) {
@@ -155,6 +180,28 @@ fn convex_context() -> Option<RequestContext> {
     })
 }
 
+thread_local! {
+    /// The local deployments' dashboards' context, kept apart from the cloud
+    /// ones': Chromium remembers a permission for a site in its context, and
+    /// only these pages may reach this Mac's own address.
+    static LOCAL_CONVEX_CONTEXT: RefCell<Option<RequestContext>> = const { RefCell::new(None) };
+}
+
+fn local_convex_context() -> Option<RequestContext> {
+    LOCAL_CONVEX_CONTEXT.with(|c| {
+        if c.borrow().is_none() {
+            *c.borrow_mut() =
+                request_context_create_context(Some(&RequestContextSettings::default()), None);
+        }
+        c.borrow().clone()
+    })
+}
+
+const _: () = assert!(
+    LOOPBACK_NETWORK
+        == sys::cef_permission_request_types_t::CEF_PERMISSION_TYPE_LOOPBACK_NETWORK as u32
+);
+
 pub struct PanelPage {
     browser: Browser,
     view: *mut c_void,
@@ -173,6 +220,91 @@ pub struct PanelPage {
     /// script could have put what it read in the selection or the copy
     /// (the Swift app's SealedPreviewWebView refuses copy: the same way).
     no_copy: bool,
+}
+
+/// What each kind of page may do, and the handlers that hold it to that.
+fn settings_and_client(kind: &Kind, shared: &Arc<Shared>) -> (BrowserSettings, Client) {
+    match kind {
+        // A local page: the sealed rules, with scripts on when enabled by
+        // the caller (mac/preview.rs, preview_rules.rs).
+        Kind::Preview(preview) => {
+            let scripts = if preview.scripts {
+                State::ENABLED
+            } else {
+                State::DISABLED
+            };
+            let settings = BrowserSettings {
+                javascript: scripts,
+                javascript_access_clipboard: State::DISABLED,
+                javascript_dom_paste: State::DISABLED,
+                javascript_close_windows: State::DISABLED,
+                local_storage: State::DISABLED,
+                databases_deprecated: State::DISABLED,
+                ..Default::default()
+            };
+            let on_link: super::preview::OnLink = {
+                let shared = shared.clone();
+                Arc::new(move |url| shared.ask(url))
+            };
+            let client = PreviewClient::new(
+                super::preview::PreviewRequests::new(preview.clone(), on_link.clone()),
+                super::preview::PreviewLife::new(
+                    {
+                        let shared = shared.clone();
+                        std::sync::Arc::new(move |why: &str| shared.fail_calls(why))
+                    },
+                    on_link,
+                ),
+                PanelLoads::new(shared.clone()),
+                PanelDisplay::new(shared.clone()),
+                super::sealed::NoMenu::new(),
+                super::sealed::NoDownloads::new(),
+                super::preview::NoDrops::new(),
+                super::sealed::NoDialogs::new(),
+                super::sealed::NoFilePicker::new(),
+            );
+            (settings, client)
+        }
+        Kind::Link => {
+            // A link can fetch its page, but has no file picker, downloads,
+            // dialogs, or access to the sign-ins kept for threads' panels.
+            let settings = BrowserSettings {
+                javascript_access_clipboard: State::DISABLED,
+                javascript_dom_paste: State::DISABLED,
+                javascript_close_windows: State::DISABLED,
+                ..Default::default()
+            };
+            let client = PreviewClient::new(
+                PanelRequests::new(shared.clone()),
+                PanelLife::new(shared.clone()),
+                PanelLoads::new(shared.clone()),
+                PanelDisplay::new(shared.clone()),
+                super::sealed::NoMenu::new(),
+                super::sealed::NoDownloads::new(),
+                super::preview::NoDrops::new(),
+                super::sealed::NoDialogs::new(),
+                super::sealed::NoFilePicker::new(),
+            );
+            (settings, client)
+        }
+        _ => {
+            // A page reads the clipboard only when Mike pastes, as in a browser.
+            let settings = BrowserSettings {
+                javascript_access_clipboard: State::DISABLED,
+                ..Default::default()
+            };
+            let client = PanelClient::new(
+                PanelRequests::new(shared.clone()),
+                PanelLife::new(shared.clone()),
+                PanelLoads::new(shared.clone()),
+                PanelDisplay::new(shared.clone()),
+                PanelMenu::new(),
+                super::sealed::NoDownloads::new(),
+                PanelPermissions::new(shared.clone()),
+            );
+            (settings, client)
+        }
+    }
 }
 
 impl PanelPage {
@@ -196,7 +328,9 @@ impl PanelPage {
             own: Mutex::new(url.to_owned()),
             gate: Mutex::new(LeaveGate::default()),
             view: AtomicUsize::new(0),
+            link: matches!(kind, Kind::Link),
             convex: matches!(kind, Kind::Convex { .. }),
+            local_convex: matches!(kind, Kind::Convex { local: true, .. }),
             can_go_back: AtomicBool::new(false),
             loading: AtomicBool::new(true),
             zoom_level: Mutex::new(None),
@@ -223,72 +357,38 @@ impl PanelPage {
                 height: 1,
             },
         );
-        let (settings, mut client) = match &kind {
-            // A local page: the sealed rules, with scripts on when enabled by
-            // the caller (mac/preview.rs, preview_rules.rs).
-            Kind::Preview(preview) => {
-                let scripts = if preview.scripts {
-                    State::ENABLED
-                } else {
-                    State::DISABLED
-                };
-                let settings = BrowserSettings {
-                    javascript: scripts,
-                    javascript_access_clipboard: State::DISABLED,
-                    javascript_dom_paste: State::DISABLED,
-                    javascript_close_windows: State::DISABLED,
-                    local_storage: State::DISABLED,
-                    databases_deprecated: State::DISABLED,
-                    ..Default::default()
-                };
-                let client = PreviewClient::new(
-                    super::preview::PreviewRequests::new(preview.clone()),
-                    super::preview::PreviewLife::new({
-                        let shared = shared.clone();
-                        std::sync::Arc::new(move |why: &str| shared.fail_calls(why))
-                    }),
-                    PanelLoads::new(shared.clone()),
-                    PanelDisplay::new(shared.clone()),
-                    super::sealed::NoMenu::new(),
-                    super::sealed::NoDownloads::new(),
-                    super::preview::NoDrops::new(),
-                    super::sealed::NoDialogs::new(),
-                    super::sealed::NoFilePicker::new(),
-                );
-                (settings, client)
-            }
-            _ => {
-                // A page reads the clipboard only when Mike pastes, as in a browser.
-                let settings = BrowserSettings {
-                    javascript_access_clipboard: State::DISABLED,
-                    ..Default::default()
-                };
-                let client = PanelClient::new(
-                    PanelRequests::new(shared.clone()),
-                    PanelLife::new(shared.clone()),
-                    PanelLoads::new(shared.clone()),
-                    PanelDisplay::new(shared.clone()),
-                    PanelMenu::new(),
-                    super::sealed::NoDownloads::new(),
-                );
-                (settings, client)
-            }
-        };
+        let (settings, mut client) = settings_and_client(&kind, &shared);
         // The Convex dashboard starts blank, so its credentials answer is in
         // place before its page's first script runs; so does a local page
         // whose scripts run, so its guards are in before them.
         let first = match &kind {
-            Kind::Patch => url.to_owned(),
+            Kind::Thread | Kind::Link => url.to_owned(),
             Kind::Preview(preview) if !preview.scripts => preview.page_url(),
             Kind::Convex { .. } | Kind::Preview(_) => "about:blank".to_owned(),
         };
         let mut context = match &kind {
-            Kind::Patch => request_context_get_global_context(),
+            Kind::Thread => request_context_get_global_context(),
+            Kind::Link => {
+                let mut handler = LinkContextHandler::new();
+                Some(
+                    request_context_create_context(
+                        Some(&RequestContextSettings::default()),
+                        Some(&mut handler),
+                    )
+                    .ok_or("Chromium couldn't isolate the link preview")?,
+                )
+            }
+            Kind::Convex { local: true, .. } => local_convex_context(),
             Kind::Convex { .. } => convex_context(),
             Kind::Preview(_) => super::sealed::context(),
         };
         if context.is_none() && matches!(kind, Kind::Preview(_)) {
             return Err("the sealed pages' context isn't there".into());
+        }
+        // Never Chromium's shared context, which is kept on disk: the page
+        // gets a deploy key, and a local one's leave to reach this Mac.
+        if context.is_none() && matches!(kind, Kind::Convex { .. }) {
+            return Err("the Convex dashboards' context isn't there".into());
         }
         if matches!(&kind, Kind::Preview(p) if p.scripts) && !super::sealed::all_rules() {
             return Err("the web runtime couldn't keep a page with scripts off the network here, so it isn't run".into());
@@ -361,7 +461,10 @@ impl PanelPage {
             }
             return Ok((page, rx));
         }
-        if let Kind::Convex { credentials_script } = kind {
+        if let Kind::Convex {
+            credentials_script, ..
+        } = kind
+        {
             // In every frame from the start, as a WKUserScript at document
             // start; the script itself only answers on the dashboard's origin
             // and only the page's own request.
@@ -457,6 +560,12 @@ impl PanelPage {
 
     pub fn loads(&self) -> u32 {
         self.shared.loads.load(Ordering::Acquire)
+    }
+
+    /// Whether the page may talk to this Mac's own address: only a local
+    /// deployment's Convex dashboard (panel_rules::grants).
+    pub fn reaches_this_mac(&self) -> bool {
+        self.shared.local_convex
     }
 
     pub fn title(&self) -> String {
@@ -645,6 +754,13 @@ impl PanelPage {
         unsafe { tb_view_input_count(self.view) }
     }
 
+    /// Whether a click (or Return) in the page is still the last thing the
+    /// person did, for the app to check again as it's about to ask.
+    pub fn last_input_was_click(&self) -> bool {
+        // SAFETY: as in `input_count`.
+        unsafe { tb_view_last_input_was_click(self.view) }
+    }
+
     /// A scripted app's stand-in for a person's click in the page: the
     /// specs click through DevTools, which AppKit never sees (`LeaveGate`).
     pub fn note_input(&self) {
@@ -686,6 +802,18 @@ impl Drop for PanelPage {
     }
 }
 
+wrap_request_context_handler! {
+    struct LinkContextHandler;
+
+    impl RequestContextHandler {
+        fn on_request_context_initialized(&self, context: Option<&mut RequestContext>) {
+            if let Some(context) = context {
+                super::sealed::disable_printing(context);
+            }
+        }
+    }
+}
+
 wrap_client! {
     struct PanelClient {
         requests: RequestHandler,
@@ -694,9 +822,13 @@ wrap_client! {
         display: DisplayHandler,
         menu: ContextMenuHandler,
         downloads: DownloadHandler,
+        permissions: PermissionHandler,
     }
 
     impl Client {
+        fn permission_handler(&self) -> Option<PermissionHandler> {
+            Some(self.permissions.clone())
+        }
         fn request_handler(&self) -> Option<RequestHandler> {
             Some(self.requests.clone())
         }
@@ -775,14 +907,59 @@ wrap_request_handler! {
                 return 0;
             }
             let url = request.map(|r| CefString::from(&r.url()).to_string()).unwrap_or_default();
-            match browse(&url, &self.shared.home(), &self.shared.own(), self.shared.convex, user_gesture == 1, is_redirect == 1) {
+            let mut home = self.shared.home();
+            if self.shared.link && crate::panel_rules::upgrades_to_https(&home, &url) {
+                home = site(&url).unwrap_or_default();
+                if let Ok(mut current) = self.shared.home.lock() {
+                    *current = home.clone();
+                }
+            }
+            match browse(&url, &home, &self.shared.own(), self.shared.convex || self.shared.link, user_gesture == 1, is_redirect == 1) {
                 Browse::Stay => 0,
                 Browse::Leave => {
                     self.shared.leave(url);
                     1
                 }
-                Browse::Drop => 1,
+                Browse::Drop => {
+                    // Only replace the empty first load. A later redirect
+                    // must leave the page and its in-memory session intact.
+                    if self.shared.link && is_redirect == 1 && self.shared.loads.load(Ordering::Acquire) == 0 {
+                        self.shared.send(Event::LinkRedirected);
+                    }
+                    1
+                }
             }
+        }
+    }
+}
+
+wrap_permission_handler! {
+    struct PanelPermissions {
+        shared: Arc<Shared>,
+    }
+
+    impl PermissionHandler {
+        // What a page asks Chromium's leave for. One thing is granted, a
+        // local deployment's Convex dashboard reaching this Mac's own
+        // address (panel_rules::grants); the rest is left unanswered, which
+        // in a view like this one (Alloy) Chromium takes as no.
+        fn on_show_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            _prompt_id: u64,
+            requesting_origin: Option<&CefString>,
+            requested_permissions: u32,
+            callback: Option<&mut PermissionPromptCallback>,
+        ) -> c_int {
+            let origin = requesting_origin.map(|o| o.to_string()).unwrap_or_default();
+            let (true, Some(callback)) = (
+                grants(self.shared.local_convex, &origin, &self.shared.home(), requested_permissions),
+                callback,
+            ) else {
+                return 0;
+            };
+            callback.cont(PermissionRequestResult::ACCEPT);
+            1
         }
     }
 }

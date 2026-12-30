@@ -19,20 +19,33 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
 import com.mikerosoft.threadbear.android.ui.InboxScreen
+import com.mikerosoft.threadbear.android.ui.LivePagesScreen
+import com.mikerosoft.threadbear.android.ui.NewTaskScreen
 import com.mikerosoft.threadbear.android.ui.NewThreadScreen
+import com.mikerosoft.threadbear.android.ui.NotesStartOpen
 import com.mikerosoft.threadbear.android.ui.RunnerOrderScreen
 import com.mikerosoft.threadbear.android.ui.SettingsScreen
+import com.mikerosoft.threadbear.android.ui.TasksScreen
 import com.mikerosoft.threadbear.android.ui.LocalPageForward
 import com.mikerosoft.threadbear.android.ui.rememberPageForward
 import com.mikerosoft.threadbear.android.ui.PairScreen
 import com.mikerosoft.threadbear.android.ui.ThreadScreen
 import com.mikerosoft.threadbear.android.ui.ThreadbearTheme
 import kotlinx.coroutines.flow.MutableStateFlow
+import com.mikerosoft.threadbear.kit.OpenAt
 import com.mikerosoft.threadbear.kit.PairingSource
+import com.mikerosoft.threadbear.kit.SearchWords
+
+/** A thread's page: at its newest message, or at message `m`, which a search found by the words `q`. */
+const val THREAD_ROUTE = "thread/{id}?m={m}&q={q}"
+/** The most of a search kept in a route, which is saved with the app's state. */
+private const val MOST_WORDS_CHARS = 500
 
 val LocalModel = staticCompositionLocalOf<AppModel> { error("No model") }
 val LocalSnackbar = staticCompositionLocalOf { SnackbarHostState() }
@@ -84,6 +97,7 @@ class MainActivity : ComponentActivity() {
             val url = intent?.getStringExtra("parityUrl")
             val token = intent?.getStringExtra("parityToken")
             if (url != null && token != null) model.pairForParity(url, token)
+            if (intent?.getBooleanExtra("notesOpen", false) == true) NotesStartOpen.on = true
         }
         Push.validThreadId(intent?.getStringExtra("threadId"))?.let { openThread.value = it }
     }
@@ -124,10 +138,23 @@ private fun Root(model: AppModel, openThread: MutableStateFlow<String?>) {
         NavHost(nav, startDestination = "inbox") {
             composable("inbox") { entry ->
                 InboxScreen(
-                    open = { id -> nav.fromTop(entry) { openThread(id) } },
+                    open = { id, at -> nav.fromTop(entry) { openThread(id, at) } },
                     newThread = { nav.fromTop(entry) { navigate("new") { launchSingleTop = true } } },
                     settings = { nav.fromTop(entry) { navigate("settings") { launchSingleTop = true } } },
+                    runnerOrder = { nav.fromTop(entry) { navigate("settings/runners") { launchSingleTop = true } } },
+                    openTasks = { nav.fromTop(entry) { navigate("tasks") { launchSingleTop = true } } },
+                    openLivePages = { nav.fromTop(entry) { navigate("pages") { launchSingleTop = true } } },
                 )
+            }
+            composable("pages") { entry -> LivePagesScreen(back = { nav.fromTop(entry) { popBackStack() } }) }
+            composable("tasks") { entry ->
+                TasksScreen(
+                    back = { nav.fromTop(entry) { popBackStack() } },
+                    newTask = { id -> nav.fromTop(entry) { navigate("tasks/new?runner=${android.net.Uri.encode(id)}") { launchSingleTop = true } } },
+                )
+            }
+            composable("tasks/new?runner={runner}") { entry ->
+                NewTaskScreen(entry.arguments?.getString("runner"), close = { nav.fromTop(entry) { popBackStack() } })
             }
             composable("new") { entry ->
                 // The thread opens by itself through shell.justStarted (above), once the runner's made it.
@@ -137,11 +164,12 @@ private fun Root(model: AppModel, openThread: MutableStateFlow<String?>) {
                 SettingsScreen(back = { nav.fromTop(entry) { popBackStack() } }, runnerOrder = { nav.fromTop(entry) { navigate("settings/runners") { launchSingleTop = true } } })
             }
             composable("settings/runners") { entry -> RunnerOrderScreen(back = { nav.fromTop(entry) { popBackStack() } }) }
-            composable("thread/{id}") { entry ->
+            composable(THREAD_ROUTE, listOf(navArgument("m") { type = NavType.IntType; defaultValue = -1 }, navArgument("q") { defaultValue = "" })) { entry ->
                 val context = androidx.compose.ui.platform.LocalContext.current
                 LaunchedEffect(entry.arguments?.getString("id")) { entry.arguments?.getString("id")?.let { Push.clear(context, it) } }
                 entry.arguments?.getString("id")?.let { ReportViewing(model, it) }
-                ThreadScreen(threadId = entry.arguments?.getString("id") ?: "", back = { nav.fromTop(entry) { popBackStack() } },
+                val at = entry.arguments?.getInt("m")?.takeIf { it >= 0 }?.let { OpenAt(it, SearchWords(entry.arguments?.getString("q") ?: "").words) }
+                ThreadScreen(threadId = entry.arguments?.getString("id") ?: "", at = at, back = { nav.fromTop(entry) { popBackStack() } },
                     open = { id -> nav.fromTop(entry) { openThread(id) } })
             }
         }
@@ -229,7 +257,8 @@ private fun androidx.navigation.NavController.fromTop(entry: androidx.navigation
  * (a "/" from odd backend data or a link) would make a route
  * that matches nothing, and navigate() throws on that.
  */
-private fun androidx.navigation.NavController.openThread(id: String, options: androidx.navigation.NavOptionsBuilder.() -> Unit = {}) {
+private fun androidx.navigation.NavController.openThread(id: String, at: OpenAt? = null) {
     val valid = Push.validThreadId(id) ?: return
-    navigate("thread/$valid", options)
+    // Only letters, numbers and spaces: the words as the search reads them.
+    navigate(if (at == null) "thread/$valid" else "thread/$valid?m=${at.seq}&q=${android.net.Uri.encode(at.words.joinToString(" ").take(MOST_WORDS_CHARS))}")
 }

@@ -67,8 +67,11 @@ object LabReviewText {
         val who = if (r.independent) "Reviewed by $name" else "Reviewed by a fresh $name session"
         val rounds = if (r.rounds > 1) ", ${r.rounds} rounds" else ""
         val open = r.findings.count { it.outcome == null || it.outcome == "left" }
+        if (r.unstructured == true) {
+            if (r.findings.isEmpty()) return "Not reviewed · No verdict received"
+            return "Review incomplete · Missing verdict" + if (open > 0) " · $open open" else ""
+        }
         val result = when {
-            r.unstructured == true -> "see its reply"
             r.unchecked == true -> "last fixes not re-reviewed"
             r.passed -> if (r.findings.isEmpty()) "nothing found" else "passed"
             open > 0 -> "$open open"
@@ -100,7 +103,7 @@ object LabReviewText {
         is ThreadItem.Message -> if (item.message.turn == cardTurn) item.message.seq else null
         is ThreadItem.Tools -> item.items.filter { it.turn == cardTurn }.maxOfOrNull { it.seq }
         is ThreadItem.Worked -> item.worked.items.mapNotNull { maxTurnSeq(it, cardTurn) }.maxOrNull()
-        is ThreadItem.Gap, is ThreadItem.Note -> null
+        is ThreadItem.Gap, is ThreadItem.Note, is ThreadItem.Reply -> null
     }
 
     /**

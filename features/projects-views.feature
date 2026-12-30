@@ -12,20 +12,6 @@ Feature: Projects: the list, the page of cards and a project's own page
     Then the project card "Photo sync" says "1 needs you · 1 working"
     And the project card "Threadbear" says "1 working · 1 new"
 
-  @projects.home @projects.list @coordinators
-  Scenario: Projects with a coordinator come first, under their own heading
-    When I show the Projects page
-    Then the first project card is "Threadbear"
-    And the sidebar's first project is "Threadbear"
-    And the Coordinated heading lists "Threadbear"
-    When I press the control "Hide Coordinated"
-    And I press the control "Show Coordinated"
-    And I press the control "Hide Other projects"
-    When I open the project "Threadbear"
-    And I pause the project coordinator
-    Then the project coordinator is "paused"
-    And the Coordinated heading lists ""
-
   @projects.home
   Scenario: The search finds a project by what it's about
     When I show the Projects page
@@ -66,6 +52,17 @@ Feature: Projects: the list, the page of cards and a project's own page
     Then the project page lists the folders "/Users/alex/dev/walkies, /Users/alex/dev/walkies-backend"
     And the project page lists 2 threads
 
+  @projects.page
+  Scenario: An unsaved project draft survives a visit to another project
+    When I open the project "Threadbear"
+    And I edit the project goals and add "Remember this draft."
+    And I open the project "Photo sync"
+    And I open the project "Threadbear"
+    Then the project editor still contains "Remember this draft."
+    When I save the project text
+    Then the project goals contain "Remember this draft."
+    And the project editor is closed
+
   @header.projectchip @projects.page
   Scenario: A thread's project tile opens the project's page, and the thread comes back
     When I open the thread "Make uploads resume after a crash"
@@ -105,5 +102,6 @@ Feature: Projects: the list, the page of cards and a project's own page
   @panel.projectpage
   Scenario: A project's page has the panels its folders give, and no Highlights
     When I open the project "Walkies"
-    Then the right rail has a "Patches" button
+    Then the right rail has a "Convex" button
+    And the right rail has a "Setup and hooks" button
     And the right rail has no "Highlights" button

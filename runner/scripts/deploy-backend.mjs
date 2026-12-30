@@ -21,23 +21,28 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
+import { dataDirFor } from '../src/platform.ts';
 import { ConvexAdminError, convexEnv, prodArgs, readConvexAdmin, websiteBuildAddress } from '../src/convex-admin.ts';
 import { Fail, stepRetryingNetwork } from './deploy-steps.mjs';
-import { backfillsAt, lastJson, rearmCursor, STEPPING_FILE, withStepping } from './backend-stones.mjs';
+import { BackfillStatusError, backfillsAt, isBackfillDone, lastJson, rearmAll, STEPPING_FILE, withStepping } from './backend-stones.mjs';
 import { FUNCTION_PATHS, SITE_PATHS, EXPORT_PATHS } from './backend-snapshot.mjs';
+import { npmCommand, toolCommand, withNodeFirst } from './node-tools.mjs';
+import { takeWindowsLock } from './windows-lock.mjs';
 
 const HELP = `deploy-backend.mjs: deploy convex/ and web/ at a commit to the runner's Convex deployment, if they changed.
 
 Options:
   --commit REV   what to deploy (default HEAD of the repo this script is in)
   --repo DIR     the repo (default the one this script is in)
-  --home DIR     data dir (default $THREADBEAR_HOME, else ~/Library/Application Support/Threadbear)
+  --home DIR     data dir (default $THREADBEAR_HOME, else ~/Library/Application Support/Threadbear,
+                 or %LOCALAPPDATA%\\Threadbear on Windows)
   --force        deploy even if nothing changed
   --dry-run      say what would be deployed and change nothing
   --status       print what was last deployed and stop
 `;
 
-const DEFAULT_HOME = path.join(os.homedir(), 'Library', 'Application Support', 'Threadbear');
+const WINDOWS = process.platform === 'win32';
+const DEFAULT_HOME = dataDirFor();
 const say = (msg) => console.log(msg);
 
 // The object hashes of the paths at the commit, joined: the same idea as a
@@ -49,7 +54,7 @@ function treeOf(repo, commit, paths) {
 
 function readJson(file) {
   try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(file)));
   } catch {
     return {};
   }
@@ -107,6 +112,8 @@ function syncDeployment(home) {
 // under it: it goes when its holder dies, so there's no stale lock or reused
 // pid to judge, and the copy reads backend.json afresh once it holds it, so
 // it deploys only what the other one left (usually nothing).
+// Windows has neither tool: this process holds a named pipe there instead
+// (windows-lock.mjs), which goes with it in the same way.
 const LOCK_WAIT_SECS = 30 * 60;
 const LOCKED_ENV = 'DEPLOY_BACKEND_LOCK_HELD';
 let unlocked = false;
@@ -182,7 +189,7 @@ function waitForOldLock(home) {
 // a failure across a sleep is tried again later; here it fails as it always has.
 const step = (name, cmd, args, opts) => stepRetryingNetwork(name, cmd, args, opts, { slept: () => undefined });
 
-function main(argv) {
+async function main(argv) {
   const { values: v } = parseArgs({
     args: argv,
     options: {
@@ -208,8 +215,13 @@ function main(argv) {
   // Before anything is read: whether it's up to date, and which commit HEAD
   // is, are only true once no other deploy is changing them.
   if (!v['dry-run']) {
-    const locked = underLock(home, argv);
-    if (locked !== undefined) return locked;
+    if (WINDOWS) {
+      const held = await takeWindowsLock(home, { waitMs: LOCK_WAIT_SECS * 1000, onWait: () => say('Waiting for another backend deploy to finish...') });
+      if (!held) throw new Fail(`Another backend deploy was still running after ${LOCK_WAIT_SECS / 60} minutes.`);
+    } else {
+      const locked = underLock(home, argv);
+      if (locked !== undefined) return locked;
+    }
     waitForOldLock(home);
   }
   const state = readJson(stateFile);
@@ -287,9 +299,8 @@ function main(argv) {
 
   // Only the key picks the deployment: anything left over from a checkout's
   // .env.local or a thread's environment could point somewhere else.
-  const env = convexEnv(admin, { ...process.env, PATH: [path.dirname(process.execPath), process.env.PATH ?? ''].join(path.delimiter) });
-  const npm = path.join(path.dirname(process.execPath), 'npm');
-  const npx = path.join(path.dirname(process.execPath), 'npx');
+  const env = convexEnv(admin, withNodeFirst(process.env));
+  const convex = (args) => toolCommand(tmp, 'convex', args);
   const opts = { cwd: tmp, env };
 
   const failed = (part, e) => {
@@ -297,7 +308,7 @@ function main(argv) {
     throw e;
   };
   try {
-    step('Installing packages', npm, ['ci', '--no-audit', '--no-fund', '--prefer-offline'], opts);
+    step('Installing packages', ...npmCommand(['ci', '--no-audit', '--no-fund', '--prefer-offline']), opts);
     if (snapshotDigest(tmp, EXPORT_PATHS) !== snapshotSha256) throw new Fail('The installed backend snapshot differs from the verified commit blobs.');
   } catch (e) {
     failed('packages', e);
@@ -305,15 +316,10 @@ function main(argv) {
   if (todo.functions) {
     // Stepping stones (backend-stones.mjs): backfills this commit needs to have
     // run on the deployment before its schema can go out.
-    const run = (fn, args) => spawnSync(npx, ['convex', 'run', fn, JSON.stringify(args), ...prodArgs(admin)], { cwd: tmp, env, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
-    // A deployment whose functions are older than migrations.ts can't say: not done.
-    const isDone = (name) => {
-      const r = run('migrations:done', { name });
-      return r.status === 0 && lastJson(r.stdout) === true;
-    };
+    const run = (fn, args, more) => spawnSync(...convex(['run', fn, JSON.stringify(args), ...prodArgs(admin)]), { cwd: tmp, env, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, ...more });
     let pending = [];
     try {
-      pending = backfillsAt(repo, commit).filter((name) => !isDone(name));
+      pending = backfillsAt(repo, commit).filter((name) => !isBackfillDone(name, prodArgs(admin), opts));
     } catch (e) {
       failed('backfills', e);
     }
@@ -322,7 +328,7 @@ function main(argv) {
         const file = path.join(tmp, STEPPING_FILE);
         const original = fs.readFileSync(file, 'utf8');
         fs.writeFileSync(file, withStepping(original, pending));
-        step(`Deploying the Convex functions at ${short} as a stepping stone for ${pending.join(', ')}`, npx, ['convex', 'deploy', '--typecheck', 'enable', '--skip-large-indexes-check'], opts);
+        step(`Deploying the Convex functions at ${short} as a stepping stone for ${pending.join(', ')}`, ...convex(['deploy', '--typecheck', 'enable', '--skip-large-indexes-check']), opts);
         fs.writeFileSync(file, original);
         // Until the final deploy, a machine is off: a deploy never counts as
         // up to date while this is here, and the runner's updater tries
@@ -355,7 +361,7 @@ function main(argv) {
       // without it a new index on a big table (messages.search_text, 140k
       // rows, 11 Nov 2026) stops every deploy. With it the push waits for the
       // backfill, and the old functions serve until then.
-      step(`Deploying the Convex functions at ${short}`, npx, ['convex', 'deploy', '--typecheck', 'enable', '--skip-large-indexes-check'], opts);
+      step(`Deploying the Convex functions at ${short}`, ...convex(['deploy', '--typecheck', 'enable', '--skip-large-indexes-check']), opts);
     } catch (e) {
       failed('functions', e);
     }
@@ -365,20 +371,11 @@ function main(argv) {
     // until it has gone through, so an interrupted or failed run does it
     // next time.
     if (readJson(stateFile).rearmDue) {
-      for (let i = 0, cursor = null; ; i++) {
-        const r = run('machines:rearmFailed', { cursor });
-        if (r.status !== 0) {
-          failed('timers', new Fail(`Couldn't deliver again the timers that failed while a machine was off: ${convexError(r)}`));
-        }
-        let next;
-        try {
-          next = rearmCursor(r.stdout);
-        } catch (e) {
-          failed('timers', new Fail(`Delivering again the timers that failed: ${e.message}`));
-        }
-        if (next === null) break;
-        if (i > 2000) failed('timers', new Fail('Delivering again the timers that failed was still going after 2,000 pages.'));
-        cursor = next;
+      try {
+        // With a time limit, so one that hangs is tried again too.
+        rearmAll((args) => run('machines:rearmFailed', args, { timeout: 2 * 60_000, killSignal: 'SIGKILL' }), { wait: () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15_000), describe: (r) => r.error?.message ?? convexError(r) });
+      } catch (e) {
+        failed('timers', new Fail(e.message));
       }
       writeJson(stateFile, { ...readJson(stateFile), rearmDue: undefined });
     }
@@ -388,7 +385,7 @@ function main(argv) {
       const siteEnv = { ...env };
       delete siteEnv.VITE_CONVEX_SITE_URL;
       if (siteAddress) siteEnv.VITE_CONVEX_SITE_URL = siteAddress;
-      step(`Uploading the website at ${short}`, npx, ['static-hosting', 'upload', '--build', '--build-command', 'npm run web:build', '--dist', 'web/dist', ...prodArgs(admin)], { ...opts, env: siteEnv });
+      step(`Uploading the website at ${short}`, ...toolCommand(tmp, 'static-hosting', ['upload', '--build', '--build-command', 'npm run web:build', '--dist', 'web/dist', ...prodArgs(admin)]), { ...opts, env: siteEnv });
     } catch (e) {
       failed('website', e);
     }
@@ -399,9 +396,10 @@ function main(argv) {
 }
 
 try {
-  process.exitCode = main(process.argv.slice(2));
+  process.exitCode = await main(process.argv.slice(2));
 } catch (e) {
   if (!(e instanceof Fail)) throw e;
   console.error(e.message);
-  process.exitCode = 1;
+  // EX_IOERR tells the updater to retry the read on its next check. 75 is reserved by lockf.
+  process.exitCode = e instanceof BackfillStatusError ? 74 : 1;
 }

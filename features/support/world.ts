@@ -16,6 +16,8 @@ const startingScriptedTurns = process.env.MOCK_SCRIPTED_TURNS;
 
 setDefaultTimeout(90_000);
 
+type CheckResult<T> = T | undefined | false | null | '' | 0;
+
 export class ThreadbearWorld extends World {
   app: Driver;
   /** Remove a scenario's files only after the app and its shells have ended. */
@@ -44,16 +46,27 @@ export class ThreadbearWorld extends World {
   }
 
   /** Waits until a dump passes `check` (it's slow to land, as everything is). */
-  async until<T>(what: string, check: (d: Dump) => T | undefined | false | null | '' | 0, ms = 15_000): Promise<T> {
+  async until<T>(what: string, check: (d: Dump) => CheckResult<T> | Promise<CheckResult<T>>, ms = 15_000): Promise<T> {
     const deadline = Date.now() + ms;
     let last: Dump | undefined;
     for (;;) {
       last = await this.app.dump();
-      const got = check(last);
+      // Some checks ask the mock runner or read the window’s controls.
+      // The promise itself is truthy even when the answer is false.
+      const got = await check(last);
       if (got) return got;
       if (Date.now() > deadline) throw new Error(`Never saw: ${what}\n\n${describe(last)}`);
       await sleep(120);
     }
+  }
+
+  /**
+   * Waits for the thread list to stop moving: a section folding, rows gliding
+   * to their places. What's pressed, dragged or scrolled to before then has
+   * gone from where it was looked for, which a fast Mac does every time.
+   */
+  async listAtRest(): Promise<void> {
+    await this.until('the thread list at rest', (d) => !d.sidebar.moving);
   }
 
   thread(d: Dump, title: string): Thread | undefined {
@@ -93,6 +106,14 @@ Before(() => {
     ['TB_STRESS_LIST_DELAY_MS', 'THREADBEAR_MOCK_LIST_DELAY_MS'],
     ['TB_STRESS_JITTER_MS', 'THREADBEAR_MOCK_JITTER_MS'],
   ]) if (process.env[from]) process.env[to] = process.env[from];
+});
+
+// Older pages slow enough to leave a thread while they come in.
+Before({ tags: '@slow-pages' }, () => {
+  process.env.THREADBEAR_MOCK_EVENTS_DELAY_MS = '700';
+});
+After({ tags: '@slow-pages' }, () => {
+  delete process.env.THREADBEAR_MOCK_EVENTS_DELAY_MS;
 });
 
 // A pin request must survive other pane updates while its highlights arrive.
@@ -156,11 +177,10 @@ Before(async function (this: ThreadbearWorld, { pickle }) {
   // the driver leaves out otherwise (TB_MOCK_NO_REMOTE in gpui.ts).
   if (pickle.tags.some((t) => t.name === '@remote-threads')) process.env.TB_MOCK_REMOTE = '1';
   else delete process.env.TB_MOCK_REMOTE;
-  // Virtual runners: the mock's "Cloud (Fly)" and a thread on a box of it in
-  // each state (MOCK_VIRTUAL_RUNNERS in its server.mjs).
-  if (pickle.tags.some((t) => t.name === '@virtual-runners')) process.env.MOCK_VIRTUAL_RUNNERS = '1';
-  else delete process.env.MOCK_VIRTUAL_RUNNERS;
-  // Nested threads: the mock's coordinator and the threads it started, with
+  // Cloud on offer in Runs on, not set up yet (MOCK_CLOUD in its server.mjs).
+  if (pickle.tags.some((t) => t.name === '@cloud-start')) process.env.MOCK_CLOUD = '1';
+  else delete process.env.MOCK_CLOUD;
+  // Nested threads: the mock's starter thread and the threads it started, with
   // the nestedThreads experiment on, or off with @nested-threads-off.
   const nestedOff = pickle.tags.some((t) => t.name === '@nested-threads-off');
   if (nestedOff || pickle.tags.some((t) => t.name === '@nested-threads')) process.env.TB_MOCK_NESTED = '1';
@@ -173,20 +193,50 @@ Before(async function (this: ThreadbearWorld, { pickle }) {
   // The mock's PR as a draft, until Ready for review opens it.
   if (pickle.tags.some((t) => t.name === '@draft-pr')) process.env.TB_MOCK_PR_DRAFT = '1';
   else delete process.env.TB_MOCK_PR_DRAFT;
+  // A gh from before it could send pictures.
+  if (pickle.tags.some((t) => t.name === '@old-gh')) process.env.TB_MOCK_PR_OLD_GH = '1';
+  else delete process.env.TB_MOCK_PR_OLD_GH;
+  // The mock's PR among the thread's Highlights, as one it linked to is.
+  if (pickle.tags.some((t) => t.name === '@pr-row')) process.env.TB_MOCK_PR_ROW = '1';
+  else delete process.env.TB_MOCK_PR_ROW;
+  // The new-thread page can read spend before the Usage panel opens. Seed the
+  // demo OpenCode login before the app starts so that first read includes it.
+  if (pickle.tags.some((t) => t.name === '@opencode-spend')) process.env.TB_MOCK_OPENCODE_SPEND = '1';
+  else delete process.env.TB_MOCK_OPENCODE_SPEND;
   // The Recipes view: seeds the mock's sample recipes and demo runs.
   if (pickle.tags.some((t) => t.name === '@recipes')) process.env.TB_MOCK_RECIPES = '1';
   else delete process.env.TB_MOCK_RECIPES;
-  // The projectTasks experiment, on in the mock unless @project-tasks-off (or
-  // @coordinators without @projects.tasks, since coordinator specs test the
-  // legacy coordinator task board that projectTasks replaces).
-  const hasTasks = pickle.tags.some((t) => t.name === '@projects.tasks');
-  if (pickle.tags.some((t) => t.name === '@project-tasks-off' || (t.name === '@coordinators' && !hasTasks))) {
-    process.env.TB_MOCK_TASKS_OFF = '1';
-  } else {
-    delete process.env.TB_MOCK_TASKS_OFF;
-  }
-  if (pickle.tags.some((t) => t.name === '@coordinators')) process.env.TB_MOCK_COORDINATORS = '1';
-  else delete process.env.TB_MOCK_COORDINATORS;
+  // The quilt of earned squares, off otherwise so its notes stay out of other specs.
+  if (pickle.tags.some((t) => t.name === '@quilt')) process.env.TB_MOCK_QUILT = '1';
+  else delete process.env.TB_MOCK_QUILT;
+  // The Live pages list: seeds the mock's made-up pages (@live-pages), or
+  // answers `{ on: false, pages: [] }` as a box runner does (@live-pages-off).
+  if (pickle.tags.some((t) => t.name === '@live-pages')) process.env.TB_MOCK_PAGES_LIST = '1';
+  else delete process.env.TB_MOCK_PAGES_LIST;
+  if (pickle.tags.some((t) => t.name === '@live-pages-off')) process.env.TB_MOCK_PAGES_LIST_OFF = '1';
+  else delete process.env.TB_MOCK_PAGES_LIST_OFF;
+  // The Plugins page: seeds the mock's made-up plugins (@plugins), or lists
+  // the added ones without `ui`, as an older runner does (@plugins-off).
+  if (pickle.tags.some((t) => t.name === '@plugins')) process.env.TB_MOCK_PLUGINS = '1';
+  else if (pickle.tags.some((t) => t.name === '@plugins-off')) process.env.TB_MOCK_PLUGINS = 'off';
+  else delete process.env.TB_MOCK_PLUGINS;
+  // With @plugins: one that's on with two sections in the thread list, and
+  // one of your own to turn on.
+  if (pickle.tags.some((t) => t.name === '@plugin-sections')) process.env.TB_MOCK_PLUGIN_SECTIONS = '1';
+  else delete process.env.TB_MOCK_PLUGIN_SECTIONS;
+  // With @plugins: two that are on with panels in no thread.
+  if (pickle.tags.some((t) => t.name === '@plugin-app-panels')) process.env.TB_MOCK_PLUGIN_APP_PANELS = '1';
+  else delete process.env.TB_MOCK_PLUGIN_APP_PANELS;
+  // With @plugins: two that are on, and use an account of yours.
+  if (pickle.tags.some((t) => t.name === '@plugin-sign-ins')) process.env.TB_MOCK_PLUGIN_SIGN_INS = '1';
+  else delete process.env.TB_MOCK_PLUGIN_SIGN_INS;
+  // The projectTasks experiment, on in the mock unless @project-tasks-off.
+  if (pickle.tags.some((t) => t.name === '@task-workspace')) process.env.TB_MOCK_TASK_WORKSPACE = '1';
+  else delete process.env.TB_MOCK_TASK_WORKSPACE;
+  if (pickle.tags.some((t) => t.name === '@project-tasks-off')) process.env.TB_MOCK_TASKS_OFF = '1';
+  else delete process.env.TB_MOCK_TASKS_OFF;
+  if (pickle.tags.some((t) => t.name === '@review.tabs')) process.env.TB_MOCK_REVIEW_TABS = '1';
+  else delete process.env.TB_MOCK_REVIEW_TABS;
   // Example annotations on the demo review.
   if (pickle.tags.some((t) => t.name === '@review.pane')) process.env.TB_MOCK_REVIEW_NOTES = '1';
   else delete process.env.TB_MOCK_REVIEW_NOTES;
@@ -196,13 +246,26 @@ Before(async function (this: ThreadbearWorld, { pickle }) {
   else delete process.env.TB_MOCK_ARCHIVE;
   if (pickle.tags.some((t) => t.name === '@slow-archive')) process.env.TB_MOCK_ARCHIVE_MS = '2500';
   else delete process.env.TB_MOCK_ARCHIVE_MS;
-  // Describing a thread to the librarian in Open Anything: the askBox
-  // experiment on, with the mock's canned answers, slow with @slow-ask so
+  // What was said in the threads, in the same search: the thread search
+  // experiment on (off, to switch on in Settings, with @said-off), its
+  // answers slow with @slow-said.
+  if (pickle.tags.some((t) => t.name === '@said')) process.env.TB_MOCK_SAID = '1';
+  else if (pickle.tags.some((t) => t.name === '@said-off')) process.env.TB_MOCK_SAID = 'off';
+  else delete process.env.TB_MOCK_SAID;
+  if (pickle.tags.some((t) => t.name === '@slow-said')) process.env.TB_MOCK_SAID_MS = '2500';
+  else delete process.env.TB_MOCK_SAID_MS;
+  // Describing a thread to the librarian in Open Anything: a model to ask,
+  // with the mock's canned answers (without it the mock has none), slow with @slow-ask so
   // the Looking row can be seen and Return pressed on it.
   if (pickle.tags.some((t) => t.name === '@ask-box')) process.env.TB_MOCK_ASK = '1';
   else delete process.env.TB_MOCK_ASK;
   if (pickle.tags.some((t) => t.name === '@slow-ask')) process.env.TB_MOCK_ASK_MS = '2500';
   else delete process.env.TB_MOCK_ASK_MS;
+  // Chrome taken as the browser in use and running, so a web link's menu
+  // asks the stand-in BrowserBear for its windows (reply-links.feature).
+  if (pickle.tags.some((t) => t.name === '@chrome-windows')) {
+    process.env.THREADBEAR_TEST_CHROME_RUNNING = '1';
+  } else delete process.env.THREADBEAR_TEST_CHROME_RUNNING;
   // A stand-in BrowserBear, its folder handed to the app. Without the tag the
   // app has none: a scripted app never reaches the real one.
   if (pickle.tags.some((t) => t.name === '@browserbear')) {

@@ -39,15 +39,21 @@
 import path from 'node:path';
 import type { Runner, ThreadState } from '../runner.ts';
 import type { RunnerPart } from './part.ts';
-import type { Account, Hunk, LabReviewLedger, PanelReviewer, PermissionMode, Provider, ReviewFinding, ReviewOutcome, ReviewSeverity } from '../protocol.ts';
+import type { Account, Hunk, LabReviewLedger, PanelReviewer, PermissionMode, Pool, Provider, ReviewFinding, ReviewOutcome, ReviewSeverity } from '../protocol.ts';
 import type { LabLedger, LedgerFinding, ReviewVerdict, ThreadRecord } from '../store.ts';
 import { loginOk, pickInPool, poolAccounts, poolForFolder } from '../pools.ts';
 import { providerName } from '../providers.ts';
 import { cutSafely, safeEnd } from '../safe-cut.ts';
 import { DEFAULT_LAB_REVIEWERS, type LabReviewer } from '../lab-reviewers.ts';
 import { heldMode } from './outside.ts';
+import { keptFrom } from './pools.ts';
+import { ceilingMode } from './ceiling.ts';
 
 export const LAB_REVIEW_ROUNDS = 3;
+const REVIEW_REMINDER_REASON = 'the reviewer finished without a verdict';
+export function isReviewReminder(q: { origin?: string; wakeReason?: string }): boolean {
+  return q.origin === 'runner' && q.wakeReason === REVIEW_REMINDER_REASON;
+}
 // Fewer changed lines of code than this (docs and plain text don't count)
 // isn't worth a review. A fix for a finding is, whatever its size: it's
 // what the next round checks.
@@ -96,8 +102,12 @@ export const labReviewPart = {
     const { rec } = st;
     const effectiveOutside = rec.outside ?? (turnOutside ? { source: turnOutside, since: rec.outsideAt ?? '' } : undefined);
     const effectiveRec = effectiveOutside && !rec.outside ? { ...rec, outside: effectiveOutside } : rec;
-    if (rec.reviewOf || rec.archivedAt || this.activeCoordinator(rec.id) || this.hasPendingReview(rec)) return undefined;
+    // Nor a council's seat or chair (runner/council.ts): a seat's edits are
+    // in a throwaway copy, and nobody's change.
+    if (rec.reviewOf || rec.councilOf || rec.archivedAt || this.hasPendingReview(rec)) return undefined;
     if (!this.cfg.labReview) return undefined;
+    // Its reviewer would work in the same folder, which only its own thread can in a Sprite.
+    if (this.sprites?.holds(rec.cwd)) return undefined;
     if ((rec.labReviews ?? 0) >= LAB_REVIEW_ROUNDS) return undefined;
     const change = this.turnChange(st, turnId, upTo);
     const fixing = Boolean(rec.labReview && fixedSinceLastRound(rec.labReview));
@@ -150,7 +160,7 @@ export const labReviewPart = {
       return undefined;
     }
     rec.labReviews = round;
-    rec.labReviewSource = { turnId, seq: upTo ?? rec.lastSeq ?? 0, cwd: rec.cwd, ...(reply ? { reply } : {}), ...(brief.ask ? { ask: brief.ask } : {}), reviewers: started.map((x) => ({ threadId: x.threadId, accountId: x.accountId, provider: x.provider })) };
+    rec.labReviewSource = { turnId, seq: upTo ?? rec.lastSeq ?? 0, cwd: rec.cwd, ...(effectiveOutside ? { outside: effectiveOutside.source } : {}), ...(reply ? { reply } : {}), ...(brief.ask ? { ask: brief.ask } : {}), reviewers: started.map((x) => ({ threadId: x.threadId, accountId: x.accountId, provider: x.provider })) };
     const who = started.map((x) => x.who).join(', ');
     // A panel with another lab in it is another lab's look, for whatever
     // shows one line (the web's heading says "a fresh session" otherwise).
@@ -184,6 +194,7 @@ export const labReviewPart = {
     const { thread } = this.create({
       text: reviewBrief({ rec, ...b, independent: login.independent, lean: paidPerToken(login) }),
       cwd: rec.cwd,
+      ...keptFrom(this, rec),
       accountId: login.account.id,
       // The reviewer's own, else the provider's default model at high.
       // create checks both against the login (checkSettings), and drops
@@ -214,6 +225,28 @@ export const labReviewPart = {
     return { threadId: thread.id, who: reviewerName(login, thread.model), independent: login.independent, accountId: login.account.id, provider: login.account.provider };
   },
 
+  // Only after the reviewer really finished (including any job wake grace).
+  // Failure and Stop have their own paths. A reminder survives a restart,
+  // and the round's one backup never gets a reminder or another backup.
+  retryMissingVerdict(this: Runner, st: ThreadState, reply?: string, outside?: string): boolean {
+    const { rec, rt } = st;
+    if (!rec.reviewOf || rec.reviewVerdict || !this.cfg.labReview || this.stopping || this.refusing || this.draining ||
+      rt.holds?.has('handover') || this.bucket(rec) === 'snoozed' || rec.needs?.needs === 'you' || !this.awaitedReview(rec)) return false;
+    const parent = this.threads.get(rec.reviewOf);
+    const source = parent?.rec.labReviewSource;
+    if (!parent || !source || source.backup?.to === rec.id || parent.rt.holds?.has('handover') ||
+      rec.cwd !== parent.rec.cwd || (source.cwd !== undefined && source.cwd !== parent.rec.cwd) ||
+      !this.reviewUntouched(st) || reviewEdits(this, st).size ||
+      !this.mayTellOf(this.authorityNow(parent.rec.id), rec.id) || !this.mayTellOf(this.authorityNow(rec.id), parent.rec.id)) return false;
+    if ((outside || rec.outside) && rec.provider !== 'claude') return false;
+    if (rec.reviewReminder !== undefined) return this.replaceReviewer(st, 'missing');
+    rec.reviewReminder = { reply: cutSafely(reply?.trim() ?? '', LAB_REVIEW_REPLY_CHARS), cwd: rec.cwd, ...(outside ? { outside } : {}) };
+    this.markDirty(st);
+    const text = 'Your review finished without a verdict. Call end_turn with findings for the change you reviewed. Use findings: [] only if you checked the change and found nothing. If you could not review it, say why. Do not edit files.';
+    this.sendTo(st, text, [], { origin: 'runner', queue: true, wakeReason: REVIEW_REMINDER_REASON, ceiling: ceilingMode(this.authorityNow(rec.id).mode), ...(outside ? { outside } : {}) });
+    return true;
+  },
+
   // A reviewer whose login turned out to be out of usage hands its round
   // on, the same turn, to the next reviewer in Mike's order with room: by
   // then onUsageLimit has marked the login out (ranDry), so the pickers
@@ -224,7 +257,7 @@ export const labReviewPart = {
   // goes to a lab none of the rest of the panel is. False when there's
   // none to take it, or the round can't be rebuilt: the failure goes back
   // as before (releaseFailedReview).
-  replaceReviewer(this: Runner, reviewer: ThreadState): boolean {
+  replaceReviewer(this: Runner, reviewer: ThreadState, reason: 'usage' | 'missing' = 'usage'): boolean {
     const { rec } = reviewer;
     const parent = rec.reviewOf ? this.threads.get(rec.reviewOf) : undefined;
     if (!parent || parent.rt.deleted || parent.rec.archivedAt || !this.cfg.labReview) return false;
@@ -232,6 +265,8 @@ export const labReviewPart = {
     const source = parent.rec.labReviewSource;
     const wait = parent.rec.pendingReview?.find((w) => w.threadId === rec.id && !w.done);
     if (!ledger || !source || !wait || !this.reviewUntouched(reviewer)) return false;
+    const backup = reason === 'missing' || rec.reviewReminder !== undefined;
+    if (source.backup?.to === rec.id || (backup && source.backup)) return false;
     // One that edited files though told not to goes back as it is, so the
     // agent hears what it changed (deliverReview).
     if (reviewEdits(this, reviewer).size) return false;
@@ -247,14 +282,16 @@ export const labReviewPart = {
     // The rest of a panel's labs, the ones done and gone too.
     // A member moved to another login since counts as where it is now.
     const rest = panel ? (source.reviewers ?? []).filter((r) => r.threadId !== rec.id).map((r) => this.threads.get(r.threadId)?.rec.provider ?? r.provider) : [];
+    const outside = parent.rec.outside ?? (source.outside ? { source: source.outside, since: parent.rec.outsideAt ?? '' } : undefined);
+    const effective = outside ? { ...parent.rec, outside } : parent.rec;
     let next: ReturnType<Runner['startReviewer']> | undefined;
     // A login that won't start (its model list still loading) leaves it to
     // the next.
     for (let i = 0; i < 8 && !next; i++) {
-      const login = this.reviewLogin(parent.rec, { accounts: [...tried], providers: rest });
+      const login = this.reviewLogin(effective, { accounts: [...tried], providers: rest });
       if (!login) break;
       try {
-        next = this.startReviewer(parent, login, { ask: source.ask ?? '', reply: source.reply, change, round: ledger.rounds, earlier: ledger.findings, panel });
+        next = this.startReviewer(parent, login, { ask: source.ask ?? '', reply: source.reply, change, round: ledger.rounds, earlier: ledger.findings, panel }, outside?.source);
       } catch (e) {
         tried.add(login.account.id);
         this.log.warn('replacement lab review failed to start', { threadId: parent.rec.id, account: login.account.id, error: e instanceof Error ? e.message : String(e) });
@@ -264,6 +301,7 @@ export const labReviewPart = {
     this.markDirty(parent);
     if (!next) return false;
     const was = ledger.panel?.find((p) => p.threadId === rec.id)?.reviewer ?? (ledger.threadId === rec.id ? ledger.reviewer : providerName(rec.provider));
+    if (backup) source.backup = { from: rec.id, to: next.threadId, seq: rec.lastTurnCompletedSeq };
     wait.threadId = next.threadId;
     const sleeping = parent.rec.waitingOn?.find((w) => w.threadId === rec.id && w.review && !w.done);
     if (sleeping) sleeping.threadId = next.threadId;
@@ -278,9 +316,10 @@ export const labReviewPart = {
     ledger.reviewer = ledger.panel?.length ? ledger.panel.map((p) => p.reviewer).join(', ') : next.who;
     ledger.independent = ledger.panel?.length ? ledger.panel.some((p) => p.independent) : next.independent;
     const kind = next.independent ? next.who : `a fresh ${next.who} session (not another lab)`;
-    this.emit(parent, { type: 'system.note', text: `${was} is out of usage, so ${kind} is reviewing this change instead, in thread ${next.threadId.slice(0, 8)}.` });
-    this.log.info('lab review handed on from a login out of usage', { threadId: parent.rec.id, from: rec.id, to: next.threadId, account: next.accountId });
-    this.update({ threadId: rec.id, archived: true, archivedBy: 'threadbear', why: `its login is out of usage, so ${next.who} reviews the change instead` });
+    const why = reason === 'missing' ? `gave no verdict after a reminder (thread ${rec.id.slice(0, 8)})` : 'is out of usage';
+    this.emit(parent, { type: 'system.note', text: `${was} ${why}, so ${kind} is reviewing this change instead, in thread ${next.threadId.slice(0, 8)}.` });
+    this.log.info('lab review handed on', { threadId: parent.rec.id, from: rec.id, to: next.threadId, account: next.accountId, reason });
+    this.update({ threadId: rec.id, archived: true, archivedBy: 'threadbear', why: `${was} ${why}, so ${next.who} reviews the change instead` });
     return true;
   },
 
@@ -313,6 +352,9 @@ export const labReviewPart = {
   awaitedReview(this: Runner, rec: ThreadRecord): boolean {
     if (!rec.reviewOf) return false;
     const parent = this.threads.get(rec.reviewOf);
+    // A busy reviewer can finish on the old runner after the waiting thread
+    // has gone across. Leave the result for the new runner to reconcile.
+    if (!parent && this.draining?.gone.has(rec.reviewOf)) return true;
     if (!parent || parent.rt.deleted || parent.rec.archivedAt) return false;
     return this.reviewWaits(parent.rec).some((w) => w.threadId === rec.id && !w.done);
   },
@@ -477,15 +519,16 @@ export const labReviewPart = {
 // The login with room a review of `rec` can run on, for a provider: in the
 // pool its folder is kept for, if it is, else in the open pools or outside
 // any.
-function reviewPicker(runner: Runner, rec: ThreadRecord, exclude: string[] = []): (provider: Provider) => Account | undefined {
+// `only`: that pool's logins and no others, wherever the thread is now (a
+// council that began on one, runner/council.ts). Null: the open pools' (one
+// that began on none).
+export function reviewPicker(runner: Runner, rec: ThreadRecord, exclude: string[] = [], only?: Pool | null): (provider: Provider) => Account | undefined {
   const accounts = runner.usableAccounts().filter((a) => !exclude.includes(a.id));
   const pools = runner.pools();
-  // Kept for its folder, or for the folder it came from: a thread's
-  // worktree sits beside the repo (<repo>-threads/slot-n), outside the
-  // kept folder, but it's still that pool's work (Grok's review, 15 Nov
-  // 2026: a Convex thread in a worktree was reviewed off the Convex pool).
-  const ownPool = rec.poolId ? pools.find((p) => p.id === rec.poolId && p.folders?.length) : undefined;
-  const kept = poolForFolder(pools, rec.cwd) ?? ownPool;
+  // A pool with no login on this machine has a say only when it keeps its
+  // folders' threads: with that off they run here, and are reviewed here.
+  const own = () => runner.keptPool(rec) ?? poolForFolder(pools, rec.cwd) ?? (rec.poolId ? pools.find((p) => p.id === rec.poolId && p.folders?.length) : undefined);
+  const kept = only === undefined ? own() : only;
   // Logins kept for certain folders never review anything else.
   const keptIds = new Set(pools.filter((p) => p.folders?.length).flatMap((p) => p.accountIds));
   const others = kept ? [kept] : pools.filter((p) => !p.folders?.length);
@@ -504,6 +547,34 @@ function reviewPicker(runner: Runner, rec: ThreadRecord, exclude: string[] = [])
   };
 }
 
+// Whether a thread's folder is kept for one pool's logins (as a Convex
+// folder is for the Convex logins): what is in it then stays on them
+// (council.ts's fresh-eyes call, which would go to another pool's login).
+export function keptForPool(runner: Runner, rec: ThreadRecord): boolean {
+  return Boolean(poolKeeping(runner, rec));
+}
+
+// Every pool that has folders of its own: the ones listed, some with no login
+// on this machine, and the ones in force (Runner.pools), which are others when
+// nothing listed has one. Two may share an id.
+export function poolsWithFolders(runner: Runner): Pool[] {
+  return [...runner.poolsWithLoginless(), ...runner.pools()].filter((p) => p.folders?.length);
+}
+
+// That pool: the one its folder is kept for, or the folder it came from. A
+// thread's worktree sits beside the repo (<repo>-threads/slot-n), outside
+// the kept folder, but it's still that pool's work (Grok's review, 15 Nov
+// 2026: a Convex thread in a worktree was reviewed off the Convex pool). For a
+// council, one with no login on this machine still keeps its folders, and then
+// nobody here can sit: a review of a thread that runs here is looser
+// (reviewPicker).
+export function poolKeeping(runner: Runner, rec: ThreadRecord): Pool | undefined {
+  const pools = poolsWithFolders(runner);
+  // The thread's own pool is one in force, before a listed one of that id.
+  const own = runner.poolById(rec.poolId) ?? pools.find((p) => p.id === rec.poolId);
+  return runner.keptPool(rec) ?? poolForFolder(pools, rec.cwd) ?? (own?.folders?.length ? own : undefined);
+}
+
 // A reviewer billed for every token it reads (OpenCode: Mike's Zen balance,
 // or the Gemini API key Convex pays for) rather than a subscription's week.
 // An agent sends all it has read again on every step, so a review that
@@ -511,7 +582,7 @@ function reviewPicker(runner: Runner, rec: ThreadRecord, exclude: string[] = [])
 // Nov 2026 Gemini reviews that roamed used half the key's US$90 monthly cap
 // in two hours, and the same review with this budget cost a third as much
 // and found the same main bugs (the delegate skill's gemini_seat).
-function paidPerToken(login: ReviewLogin): boolean {
+export function paidPerToken(login: { account: Pick<Account, 'provider'> }): boolean {
   return login.account.provider === 'opencode';
 }
 
@@ -558,7 +629,7 @@ function relativeTo(cwd: string, file: string): string {
   return rel && !rel.startsWith('..') ? rel : file;
 }
 
-function reviewMode(mode: PermissionMode | undefined): PermissionMode {
+export function reviewMode(mode: PermissionMode | undefined): PermissionMode {
   return mode === 'full' || mode === 'auto' ? mode : 'ask';
 }
 
@@ -816,7 +887,7 @@ export function answerEach(firstId: number): string {
 }
 
 // One reviewer of a panel's round as it came back, for panelWake.
-export type PanelPart = { by: string; threadId: string; reviewed: boolean; reply?: string; edited: string[] };
+export type PanelPart = { by: string; threadId: string; reviewed: boolean; noVerdict?: boolean; reply?: string; edited: string[] };
 
 // The message a thread wakes with when its review panel has all come back:
 // the findings numbered together (addVerdicts), then each reviewer's reply,
@@ -831,14 +902,16 @@ export function panelWake(parts: PanelPart[], added: ReviewFinding[], ledger: La
   const replies = done.map((x) => `${x.by}'s reply:\n\n${clip(x.reply?.trim() || '(It gave no reply. read_thread has what it did.)', each)}`).join('\n\n');
   const edits = done.filter((x) => x.edited.length).map((x) => `\n\n${x.by} was asked not to edit files but changed ${x.edited.join(', ')}. Look at those changes before going on, and keep or undo them.`).join('');
   const missing = gone.length ? `\n\n${gone.map((x) => x.by).join(', ')} didn't finish: ${gone.length === 1 ? 'its thread was' : 'their threads were'} put away first.` : '';
+  const silent = done.filter(x => x.noVerdict).map(x => x.by);
   const head = `A review panel checked the change you just made${round}, each on their own: ${names}.`;
+  const incomplete = silent.length ? `\n\n${silent.join(', ')} gave no verdict. The review is incomplete. Do not report a pass.` : '';
   // Past the limit: listed without a number, so they're seen but need no answer.
   const cut = leftOut.length
     ? `\n\nThere were more than ${MAX_FINDINGS}, so these less serious ones have no number and need no answer in end_turn, but check them too:\n${leftOut.map((f) => `- [${f.severity}]${f.by ? ` (${f.by})` : ''}${f.where ? ` ${f.where}:` : ''} ${f.claim}`).join('\n')}`
     : '';
-  if (added.length) return `${head} Their findings, numbered together (one may repeat another's: answer it the same way):\n\n${added.map(findingLine).join('\n')}${cut}\n\n${replies}${edits}${missing}\n\n${answerEach(added[0].id)}`;
+  if (added.length) return `${head} Their findings, numbered together (one may repeat another's: answer it the same way):\n\n${added.map(findingLine).join('\n')}${cut}${incomplete}\n\n${replies}${edits}${missing}\n\n${answerEach(added[0].id)}`;
   if (ledger && !ledger.unstructured) return `${head} None of them found anything that holds up.${edits}${missing}\n\n${replies}\n\nSay so in a line in your reply and finish as you were.`;
-  return `${head}\n\n${replies}${edits}${missing}\n\nCheck each finding against the code: fix what holds up and run the tests again. In your reply, say briefly what they found, what you fixed, and anything you left and why. If none found anything, say so in a line and finish as you were.`;
+  return `${head}${incomplete}\n\n${replies}${edits}${missing}\n\nCheck any feedback against the code, fix what holds up and run the tests again. Say that the review was incomplete.`;
 }
 
 function earlierFindings(findings: ReviewFinding[]): string {

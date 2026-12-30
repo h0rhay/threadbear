@@ -3,7 +3,7 @@
 // logins someone signed in to on that machine, and on 26 Nov 2026 Bruce
 // stalled on its one login while the M5 had others with room. A year-long
 // token (year-token.ts) works on any machine, so the main Mac can hand its
-// tokens to a runner Mike switches on in the Runners panel.
+// tokens to a runner Mike switches on in Settings > Runners.
 //
 // Convex carries them, but only ever sealed: the receiving runner answers a
 // `logins.sealKey` call with the public half of its secrets key (secrets.ts),
@@ -18,7 +18,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { sealBytes } from './secrets.ts';
-import { TOKEN_FILE, readYearToken, rememberToken } from './year-token.ts';
+import { getYearTokenPath, TOKEN_FILE, readYearToken, rememberToken, yearTokenRemover } from './year-token.ts';
 import { atomicWriteFileSync, renameWithRetry } from './fsutil.ts';
 import type { Account, Pool } from './protocol.ts';
 import type { Clock, TimerHandle } from './clock.ts';
@@ -217,7 +217,7 @@ function listNames(dir: string | undefined): string[] {
 }
 
 /** A folder itself, not a link or junction to one. */
-function realFolder(p: string): boolean {
+export function realFolder(p: string): boolean {
   try {
     return fs.lstatSync(p).isDirectory();
   } catch {
@@ -245,8 +245,8 @@ function sameToken(a: string, b: string): boolean {
   return x.length === y.length && crypto.timingSafeEqual(x, y);
 }
 
-function writeToken(dir: string, l: SharedLogin): void {
-  atomicWriteFileSync(path.join(dir, TOKEN_FILE), JSON.stringify({ token: l.token, ...(l.madeAt ? { madeAt: l.madeAt } : {}) }) + '\n', 0o600);
+function writeToken(dir: string, l: SharedLogin, staging = dir): void {
+  atomicWriteFileSync(getYearTokenPath(dir, staging), JSON.stringify({ token: l.token, ...(l.madeAt ? { madeAt: l.madeAt } : {}) }) + '\n', 0o600);
 }
 
 function writeMarker(dir: string, email: string, now: Date): void {
@@ -319,12 +319,17 @@ async function addLogin(layout: ShareLayout, l: SharedLogin, now: Date): Promise
     if (problem) throw new Error(`Couldn't make ${id}'s folder private: ${problem}`);
     // The marker first, so a folder that's here at all is one this made.
     writeMarker(temp, l.email, now);
-    writeToken(temp, l);
     atomicWriteFileSync(path.join(temp, '.claude.json'), claudeJsonFor(layout, l), 0o600);
     const said = linkShared(layout, temp);
     const final = path.join(layout.accountsDir, id);
     if (fs.existsSync(final)) throw new Error(`${id} appeared while it was being made; try again.`);
-    renameWithRetry(temp, final);
+    writeToken(final, l, temp);
+    try {
+      renameWithRetry(temp, final);
+    } catch (e) {
+      yearTokenRemover(final, temp)();
+      throw e;
+    }
     return { accountId: id, said };
   } catch (e) {
     fs.rmSync(path.join(temp, TOKEN_FILE), { force: true });
@@ -342,7 +347,9 @@ function removeLogin(layout: ShareLayout, id: string, dir: string, now: Date): v
   const aside = path.join(layout.accountsDir, REMOVED_DIR);
   fs.mkdirSync(aside, { recursive: true, mode: 0o700 });
   const to = path.join(aside, `${id}-${now.toISOString().replace(/[:.]/g, '-')}`);
+  const removeToken = yearTokenRemover(dir);
   renameWithRetry(dir, to);
+  removeToken();
   dropTokenFiles(to);
 }
 
@@ -366,7 +373,7 @@ function updateProfile(dir: string, l: SharedLogin): boolean {
 
 // A real folder directly in `parent`, by where it really is: a link or
 // junction there to a folder elsewhere (Token Stats', say) isn't.
-function ownFolderIn(child: string, parent: string): boolean {
+export function ownFolderIn(child: string, parent: string): boolean {
   if (!realFolder(child)) return false;
   try {
     return path.dirname(fs.realpathSync(child)) === fs.realpathSync(parent);
@@ -389,7 +396,11 @@ function clearRemoved(accountsDir: string): void {
   for (const name of listNames(aside)) {
     const dir = path.join(aside, name);
     // Only one this set aside: named for its login, with its marker.
-    if (/^claude-\d+-/.test(name) && realFolder(dir) && readMarker(dir)) dropTokenFiles(dir);
+    const id = /^(claude-\d+)-/.exec(name)?.[1];
+    if (id && realFolder(dir) && readMarker(dir)) {
+      yearTokenRemover(path.join(accountsDir, id), dir)();
+      dropTokenFiles(dir);
+    }
   }
 }
 
@@ -398,9 +409,11 @@ function clearRemoved(accountsDir: string): void {
 // being made now.
 function clearPartials(accountsDir: string): void {
   for (const name of listNames(accountsDir)) {
-    if (!/^\.claude-\d+\.partial-/.test(name)) continue;
+    const id = /^\.(claude-\d+)\.partial-/.exec(name)?.[1];
+    if (!id) continue;
     const dir = path.join(accountsDir, name);
     if (!realFolder(dir)) continue;
+    yearTokenRemover(path.join(accountsDir, id), dir)();
     dropTokenFiles(dir);
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -471,8 +484,9 @@ export async function applyShared(layout: ShareLayout, wanted: SharedLogin[], fa
         // recipe) is this Mac's login already: taken on, so renewals and
         // the switch reach it. Any other was signed in here: left alone.
         const copied = same.find((a) => {
+          if (!ownFolderIn(a.configDir, layout.accountsDir)) return false;
           const theirs = readYearToken(a.configDir);
-          return theirs !== undefined && sameToken(theirs.token, l.token) && ownFolderIn(a.configDir, layout.accountsDir);
+          return theirs !== undefined && sameToken(theirs.token, l.token);
         });
         // On Windows the helper refuses a folder holding links (a copied
         // folder's skills junction, say): then it's left as it is, as one
@@ -537,7 +551,7 @@ export type SharerDeps = {
   blocked: () => string | undefined;
   // Another runner by id, from the sidebar's list (live while the app is
   // open): undefined if it doesn't know it.
-  runner: (runnerId: string) => { name: string; online: boolean; box?: boolean; self?: boolean } | undefined;
+  runner: (runnerId: string) => { name: string; online: boolean; self?: boolean } | undefined;
   // The runners heard from in the last few minutes, asked of the backend
   // now: the timer's word, as the sidebar's list stops updating while no
   // app is open. Undefined when it can't be asked.
@@ -556,7 +570,7 @@ export type SharerDeps = {
 };
 
 /**
- * The Runners panel's switches and their sends. One send per runner at a
+ * Settings > Runners' switches and their sends. One send per runner at a
  * time; asked for meanwhile, one more goes after it.
  */
 export class LoginSharer {
@@ -613,6 +627,36 @@ export class LoginSharer {
     return this.deps.blocked();
   }
 
+  /** On for a runner that isn't up yet (cloud-runner.ts): kept now, sent once it is. */
+  want(runnerId: string): void {
+    if (this.stopped) throw new Error('This runner is handing over to a new one; try again in a moment.');
+    this.saved.runners[runnerId] = { on: true, state: 'waiting' };
+    this.save(true);
+  }
+
+  /** That runner is being deleted, its disk with it. */
+  forget(runnerId: string): void {
+    // Stopped: the new runner has the file now, and an id that has gone does nothing in it.
+    if (this.stopped || !this.saved.runners[runnerId]) return;
+    delete this.saved.runners[runnerId];
+    this.save();
+  }
+
+  isOn(runnerId: string): boolean {
+    return this.saved.runners[runnerId]?.on === true;
+  }
+
+  /** One runner's switch, its logins sent first if they never landed or have changed since: it may have been asleep. */
+  async landed(runnerId: string): Promise<ShareRow> {
+    const s = this.saved.runners[runnerId];
+    return s?.on && (s.state !== 'ok' || s.digest !== this.wanted()) && !this.deps.blocked() ? this.send(runnerId) : this.row(runnerId);
+  }
+
+  /** The emails that would go. */
+  emails(): string[] {
+    return shareable(this.deps.accounts(), this.deps.pools()).map((a) => a.email!);
+  }
+
   /** runners.sharedLogins: every runner with its switch on, or still being turned off. */
   list(): ShareRow[] {
     if (this.deps.blocked()) return [];
@@ -647,7 +691,6 @@ export class LoginSharer {
       if (known && !on) r = { name: runnerId, online: false };
     }
     if (!r || r.self) throw new Error("That isn't another of your runners.");
-    if (r.box) throw new Error("A virtual runner's box runs on its own cloud token, not this Mac's logins.");
     const was = this.saved.runners[runnerId];
     if (!on && !was) return this.row(runnerId);
     // A switch flipped means a send, whatever went before. Emails still to
@@ -774,8 +817,9 @@ export class LoginSharer {
       digest = on ? digestOf(logins) : '';
       s.tried = digest;
       const key = logins.length ? await this.deps.sealKey(runnerId) : undefined;
-      // Handed over meanwhile: the new runner sends from here on.
-      if (this.stopped) return this.row(runnerId, false);
+      // Handed over meanwhile: the new runner sends from here on. Or switched
+      // off, or that runner deleted: they don't go (Codex's review, 23 Dec 2026).
+      if (this.stopped || (on && !this.isOn(runnerId))) return this.row(runnerId, false);
       const sealed = key ? sealLogins(runnerId, key, logins) : [];
       // That runner's word, checked: only emails this sent go on its list
       // (Gemini's review: a runner key could otherwise name any login).

@@ -1,8 +1,7 @@
 // A project's page, in the main panel in place of a thread (a port of the
 // Swift app's ProjectPage): its icon and title, who made it and when, New
-// Thread; then its parts, goals, state, task board, notes, folders, threads
-// and the patches its folders give them. The title is edited in place; goals,
-// state and notes with Edit, in a box with Save and Cancel. Archive, parts,
+// Thread; then its parts, goals, state, task board, notes, folders and
+// threads. The title is edited in place; goals, state and notes with Edit, in a box with Save and Cancel. Archive, parts,
 // merge and delete are in the bar's ... menu.
 use crate::app::Threadbear;
 use crate::projects::{project_icon, ProjectAction, ProjectSubView};
@@ -14,7 +13,6 @@ use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _, StyledExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use threadbear_core::highlights::patches::{gives, source_name};
 use threadbear_core::inbox::ThreadSummary;
 use threadbear_core::new_thread::abbreviate_home;
 use threadbear_core::projects::{self as rules, Project, TextField};
@@ -46,12 +44,7 @@ impl Threadbear {
                         .collect();
                 return self.render_project_threads_view(&project, &threads, cx);
             }
-            ProjectSubView::Home => {
-                if let Some(coordinator) = self.coordinator_for_project(&project.id).cloned() {
-                    return self.render_coordinator_home(&project, &coordinator, window, cx);
-                }
-            }
-            ProjectSubView::Brief | ProjectSubView::Tasks(_) => {}
+            ProjectSubView::Home | ProjectSubView::Tasks(_) => {}
         }
         let threads: Vec<ThreadSummary> =
             rules::threads_in(&project.id, self.threads.values().map(|t| &**t))
@@ -59,11 +52,10 @@ impl Threadbear {
                 .cloned()
                 .collect();
         let header = self.render_page_header(&project, threads.len(), window, cx);
-        let mut column = v_flex().w_full().gap(px(30.)).child(header);
-        if let Some(add) = self.render_add_coordinator(&project, window, cx) {
-            column = column.child(add);
-        }
-        column = column
+        let mut column = v_flex()
+            .w_full()
+            .gap(px(30.))
+            .child(header)
             .child(self.render_text_section(&project, TextField::Goals, window, cx))
             .child(self.render_text_section(&project, TextField::State, window, cx));
         if self.project_tasks_on() {
@@ -72,8 +64,7 @@ impl Threadbear {
         column = column
             .child(self.render_text_section(&project, TextField::Notes, window, cx))
             .child(self.render_folders_section(&project, cx))
-            .child(self.render_threads_section(&project, &threads, cx))
-            .child(self.render_patches_section(&project, &threads, cx));
+            .child(self.render_threads_section(&project, &threads, cx));
         let scroller = self.project_page_scroller(&project, column);
         if !self.project_tasks_on() {
             return scroller;
@@ -759,13 +750,7 @@ impl Threadbear {
             // Bold, code and links, with the line breaks kept, through the
             // open gate like every link in the app.
             let base = project.folders.first().cloned().unwrap_or_default();
-            let markdown = if field == TextField::Notes
-                && self.coordinator_for_project(&project.id).is_some()
-            {
-                text
-            } else {
-                keep_breaks(&text)
-            };
+            let markdown = keep_breaks(&text);
             let view = crate::open_gate::reading_markdown_view(
                 SharedString::from(format!("project-{}-{}", project.id, field.title())),
                 markdown,
@@ -835,14 +820,14 @@ impl Threadbear {
             .into_any_element()
     }
 
-    /// `FoldersSection`: patches load from each of its folders. A folder shows
-    /// in Finder; the minus, under the pointer, takes it out.
+    /// `FoldersSection`: its threads get what plugins add for each of them. A
+    /// folder shows in Finder; the minus, under the pointer, takes it out.
     fn render_folders_section(&mut self, project: &Project, cx: &mut Context<Self>) -> AnyElement {
         let id = project.id.clone();
         let add = quiet_button(
             "folders-add",
             "Add folder…",
-            "Add a folder: the project's threads get the patches in it",
+            "Add a folder: the project's threads get what plugins add for it",
             true,
             cx,
             cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -904,7 +889,7 @@ impl Threadbear {
             );
         }
         if project.folders.is_empty() {
-            section = section.child(div().text_size(px(style::size::LABEL)).line_height(px(16.)).text_color(style::faint_text(cx)).child("None yet. A thread in the project gets the patches in each of its folders."));
+            section = section.child(div().text_size(px(style::size::LABEL)).line_height(px(16.)).text_color(style::faint_text(cx)).child("None yet. A thread in the project gets what plugins add for each of its folders."));
         }
         section.into_any_element()
     }
@@ -1045,131 +1030,6 @@ impl Threadbear {
         }
         section.into_any_element()
     }
-
-    /// `PatchesSection`: what its folders give its threads, as their summaries
-    /// say, each patch once, and where each came from.
-    fn render_patches_section(
-        &mut self,
-        project: &Project,
-        threads: &[ThreadSummary],
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let refs: Vec<&ThreadSummary> = threads.iter().collect();
-        let found = rules::patches_across(project, &refs);
-        let mut section = v_flex().w_full().gap(px(12.)).child(page_heading(
-            "Patches",
-            (!found.is_empty()).then(|| found.len().to_string()),
-            None,
-            cx,
-        ));
-        let home = crate::files::home_dir();
-        let (faint, secondary) = (style::faint_text(cx), style::secondary_text(cx));
-        for (n, (patch, thread)) in found.iter().enumerate() {
-            let mut block = v_flex().gap(px(3.)).child(
-                h_flex()
-                    .gap(px(6.))
-                    .items_center()
-                    .child(
-                        icons::symbol("square.dashed")
-                            .with_size(px(11.))
-                            .text_color(secondary),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(style::size::LABEL))
-                            .line_height(px(16.))
-                            .font_medium()
-                            .child(patch.id.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(style::size::SMALL))
-                            .line_height(px(14.))
-                            .text_color(faint)
-                            .child(source_name(&patch.source)),
-                    ),
-            );
-            if let Some(error) = &patch.error {
-                block = block.child(
-                    div()
-                        .text_size(px(style::size::DETAIL))
-                        .line_height(px(15.))
-                        .text_color(style::failed(cx))
-                        .child(error.clone()),
-                );
-            } else {
-                let says = gives(
-                    &patch.id,
-                    &thread.actions(),
-                    &thread.panels(),
-                    &thread.hooks(),
-                );
-                if !says.is_empty() {
-                    block = block.child(
-                        div()
-                            .text_size(px(style::size::DETAIL))
-                            .line_height(px(15.))
-                            .text_color(secondary)
-                            .child(says),
-                    );
-                }
-            }
-            if patch.file.is_none() && thread.is_remote() {
-                // Another Mac's folder: nothing here to show it in.
-                if let Some(folder) = &patch.folder {
-                    block = block.child(
-                        div()
-                            .text_size(px(style::size::SMALL))
-                            .line_height(px(14.))
-                            .text_color(faint)
-                            .child(abbreviate_home(folder, &home)),
-                    );
-                }
-            } else if let Some(from) = patch.file.clone().or_else(|| patch.folder.clone()) {
-                let file = patch.file.clone();
-                let (thread_cwd, remote) = (thread.cwd.clone(), thread.is_remote());
-                let shown = abbreviate_home(&from, &home);
-                block = block.child(
-                    crate::highlights::tipped(
-                        div()
-                            .id(("patch-from", n))
-                            .cursor_pointer()
-                            .text_size(px(style::size::SMALL))
-                            .line_height(px(14.))
-                            .text_color(faint)
-                            .hover(|s| s.underline()),
-                        if file.is_none() {
-                            "Show the folder in Finder"
-                        } else {
-                            "Open the file"
-                        },
-                    )
-                    .on_click(move |_, _, cx| {
-                        let origin = if remote {
-                            crate::open_gate::Origin::OtherMac
-                        } else {
-                            crate::open_gate::Origin::ThisMac
-                        };
-                        match &file {
-                            Some(file) => crate::open_gate::open_link(
-                                &threadbear_core::open_policy::file_url(file),
-                                origin,
-                                &thread_cwd,
-                                cx,
-                            ),
-                            None => crate::open_gate::reveal(&from, origin, cx),
-                        }
-                    })
-                    .child(shown),
-                );
-            }
-            section = section.child(block);
-        }
-        if found.is_empty() {
-            section = section.child(div().text_size(px(style::size::LABEL)).line_height(px(16.)).text_color(faint).child("None from its folders yet. A patch in .threadbear/patches in one of them shows here, and on every thread in the project."));
-        }
-        section.into_any_element()
-    }
 }
 
 impl Threadbear {
@@ -1210,22 +1070,7 @@ impl Threadbear {
                     .child("Projects"),
                 )
                 .child(div().flex_none().text_color(faint).child("/"))
-                // A project with a coordinator rings its icon, as the
-                // Projects list and the coordinator's sidebar row do.
-                .child(match self.coordinator_for_project(&project.id) {
-                    Some(c) => div()
-                        .flex_none()
-                        .px(px(2.))
-                        .child(crate::projects::coordinator_ringed(
-                            project_icon(Some(&project), "", 14., cx),
-                            14.,
-                            1.5,
-                            c.state == threadbear_core::coordinators::State::Paused,
-                            cx,
-                        ))
-                        .into_any_element(),
-                    None => project_icon(Some(&project), "", 14., cx),
-                })
+                .child(project_icon(Some(&project), "", 14., cx))
                 .child(
                     div()
                         .min_w_0()
@@ -1233,7 +1078,6 @@ impl Threadbear {
                         .font_semibold()
                         .child(project.title.clone()),
                 )
-                .children(self.render_coordinator_bar_status(&project.id, cx))
                 .when(project.archived, |s| {
                     s.child(div().flex_none().text_color(faint).child("·  Archived"))
                 })

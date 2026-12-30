@@ -130,6 +130,7 @@ sub snapshot {
     }
 }
 my %probe_children;
+my $probe_limit = 2;
 sub carriers {
     my ($proof, $rows) = @_;
     # This descriptor is a lease capability, not a path/word in argv. Its
@@ -163,9 +164,11 @@ sub carriers {
             my $input = IO::Select->new($out, $err);
             my ($data, $errors) = ('', '');
             my $output_fd = fileno($out);
-            # Under load lsof can need more than 2 s; once cleanup has been
-            # stuck for 30 s, give it 10 rather than kill it every time.
-            my $deadline = clock_gettime(CLOCK_MONOTONIC) + (cleanup_age() >= 30 ? 10 : 2);
+            # Under load lsof can need more than 2 s; double the limit on a
+            # timeout up to 10 s (and give it 10 s once cleanup has run for
+            # 30 s) so a slow lsof finishes on the next try rather than being
+            # killed every 2 s for 30 s straight.
+            my $deadline = clock_gettime(CLOCK_MONOTONIC) + (cleanup_age() >= 30 ? 10 : $probe_limit);
             my $timed_out = 0;
             while ($input->count) {
                 my $left = $deadline - clock_gettime(CLOCK_MONOTONIC);
@@ -197,6 +200,7 @@ sub carriers {
                 }
             }
             $probe_seen{$_} = 1 for keys %found;
+            if ($timed_out || $done == 0) { $probe_limit = $probe_limit < 5 ? $probe_limit * 2 : 10; }
             if ($done == 0) { kill 'KILL', $pid; $probe_children{$pid} = 1; return (0, {}); }
             my $status = $?;
             # lsof exits 1 without diagnostics when no descriptor matches.
@@ -317,7 +321,7 @@ sub start_anchor {
     open(STDOUT, '>', '/dev/null');
     open(STDERR, '>', '/dev/null');
     # Never hold a command's output pipes, host locks, or an app-looking argv.
-    POSIX::close(198); POSIX::close(199); POSIX::close(200);
+    POSIX::close($_) for 198 .. 201;
     $0 = "threadbear-perf-anchor $group";
     @ARGV = ();
     my $time = started($$);
@@ -446,11 +450,11 @@ $cleanup_started = awake_now();
 my $limit = $ENV{THREADBEAR_PERF_REAP_LIMIT} // '';
 my $give_up_after = $limit =~ /\A\d+\z/ ? 0 + $limit : 600;
 # From here this process starts only ps and lsof, and they mustn't inherit
-# the host locks (fds 198-200, from perf-lock.pl): a probe that was killed
+# the host locks or the copy's (fds 198-201, from perf-lock.pl): a probe that was killed
 # but hasn't exited yet would hold them after this reaper had gone. The
 # handles stay open for the life of the process: closing one would unlock.
 my @lock_handles;
-for my $fd (198 .. 200) {
+for my $fd (198 .. 201) {
     my $handle;
     next unless open($handle, '>>&=', $fd) || open($handle, '<&=', $fd);
     my $flags = fcntl($handle, F_GETFD, 0);

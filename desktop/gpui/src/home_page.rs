@@ -21,42 +21,47 @@ use threadbear_core::home::{HomeStat, PokeLines};
 /// How long a poke's line stays under the picture (`PokeablePicture.shownFor`).
 const POKE_SHOWN: Duration = Duration::from_millis(2500);
 
-/// A page's picture: the Swift app's own, built into the app so it needs no
-/// files beside it.
+/// A home page illustration bundled with the app.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Art {
     Scheduled,
     Librarian,
+    LivePages,
+    Tasks,
 }
 
 impl Art {
     fn image(self) -> Arc<Image> {
         static SCHEDULED: OnceLock<Arc<Image>> = OnceLock::new();
         static LIBRARIAN: OnceLock<Arc<Image>> = OnceLock::new();
-        match self {
-            Art::Scheduled => SCHEDULED
-                .get_or_init(|| {
-                    Arc::new(Image::from_bytes(
-                        ImageFormat::Png,
-                        include_bytes!("../../../shared/art/scheduled.png").to_vec(),
-                    ))
-                })
-                .clone(),
-            Art::Librarian => LIBRARIAN
-                .get_or_init(|| {
-                    Arc::new(Image::from_bytes(
-                        ImageFormat::Png,
-                        include_bytes!("../../../shared/art/librarian.png").to_vec(),
-                    ))
-                })
-                .clone(),
-        }
+        static LIVE_PAGES: OnceLock<Arc<Image>> = OnceLock::new();
+        static TASKS: OnceLock<Arc<Image>> = OnceLock::new();
+        let (cache, bytes): (_, &[u8]) = match self {
+            Art::Scheduled => (
+                &SCHEDULED,
+                include_bytes!("../../../shared/art/scheduled.png"),
+            ),
+            Art::Librarian => (
+                &LIBRARIAN,
+                include_bytes!("../../../shared/art/librarian.png"),
+            ),
+            Art::LivePages => (
+                &LIVE_PAGES,
+                include_bytes!("../../../shared/art/live-pages.png"),
+            ),
+            Art::Tasks => (&TASKS, include_bytes!("../../../shared/art/tasks.png")),
+        };
+        cache
+            .get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec())))
+            .clone()
     }
 
     fn label(self) -> &'static str {
         match self {
             Art::Scheduled => "The bear winding a big alarm clock, beside a calendar",
+            Art::LivePages => "The green bear projecting a chart from its mechanical eye",
             Art::Librarian => "The librarian bear, filing a card in a card catalogue",
+            Art::Tasks => "The green bear ticking a checklist on a clipboard with a big pencil",
         }
     }
 
@@ -67,6 +72,7 @@ impl Art {
         let (w, h) = match self {
             Art::Scheduled => (765., 822.),
             Art::Librarian => (732., 676.),
+            Art::LivePages | Art::Tasks => (724., 543.),
         };
         let scale = f32::min(280. / w, 260. / h);
         (w * scale, h * scale)
@@ -76,6 +82,8 @@ impl Art {
         match self {
             Art::Scheduled => PokeLines::SCHEDULED,
             Art::Librarian => PokeLines::LIBRARIAN,
+            Art::LivePages => PokeLines::LIVE_PAGES,
+            Art::Tasks => PokeLines::TASKS,
         }
     }
 }
@@ -104,67 +112,64 @@ impl Pokes {
     }
 }
 
+/// A picture of the bear, `width` by `height`. Poked, it squashes and sways
+/// from its feet and settles (HomePage's keyframes). GPUI can't turn a
+/// picture, so the Swift app's tilt is a sway: the picture's middle moving as
+/// far as the tilt would take it.
+pub(crate) fn wobbling(
+    image: Arc<Image>,
+    (width, height): (f32, f32),
+    poked: Option<std::time::Instant>,
+) -> AnyElement {
+    let length = threadbear_core::juice::WOBBLE;
+    let picture = img(image).size_full().object_fit(ObjectFit::Contain);
+    let Some(at) = poked.filter(|at| at.elapsed() < length) else {
+        return picture.into_any_element();
+    };
+    div()
+        .relative()
+        .size_full()
+        .child(div().absolute().bottom_0().child(picture).with_animation(
+            SharedString::from(format!("home-wobble-{at:?}")),
+            Animation::new(length),
+            move |el, t| {
+                let (squash, sway) =
+                    threadbear_core::juice::wobble(t * length.as_secs_f32(), height);
+                let (w, h) = (width * squash, height * (2. - squash));
+                el.w(px(w)).h(px(h)).left(px((width - w) / 2. + sway))
+            },
+        ))
+        .into_any_element()
+}
+
 impl Threadbear {
     fn pokes_mut(&mut self, art: Art) -> &mut Pokes {
         match art {
             Art::Scheduled => &mut self.scheduled.pokes,
             Art::Librarian => &mut self.librarian_pokes,
+            Art::LivePages => &mut self.live_pages.pokes,
+            Art::Tasks => &mut self.tasks_pokes,
         }
     }
 
-    /// `HomePage`: the picture, the lines about the view, its numbers in
-    /// tiles, and `below` under them.
-    pub(crate) fn render_home_page(
+    /// A page's picture of the bear, which wobbles and says a line when
+    /// it's poked. `scale` shrinks it from the size a home page gives it,
+    /// for the Tasks page, where it sits beside the title.
+    pub(crate) fn render_home_picture(
         &mut self,
         art: Art,
-        about: AnyElement,
-        stats: &[HomeStat],
-        below: Option<AnyElement>,
+        scale: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let secondary = style::secondary_text(cx);
         let line = self.pokes_mut(art).line;
-        let poked = self
-            .pokes_mut(art)
-            .poked
-            .filter(|at| at.elapsed() < threadbear_core::juice::WOBBLE);
+        let poked = self.pokes_mut(art).poked;
         let (width, height) = art.size();
-        // Poked, it squashes and sways from its feet and settles (HomePage's
-        // keyframes). GPUI can't turn a picture, so the Swift app's tilt is a
-        // sway: the picture's middle moving as far as the tilt would take it.
-        let picture_el = match poked {
-            None => img(art.image())
-                .size_full()
-                .object_fit(ObjectFit::Contain)
-                .into_any_element(),
-            Some(at) => {
-                let length = threadbear_core::juice::WOBBLE;
-                div()
-                    .relative()
-                    .size_full()
-                    .child(
-                        div()
-                            .absolute()
-                            .bottom_0()
-                            .child(img(art.image()).size_full().object_fit(ObjectFit::Contain))
-                            .with_animation(
-                                SharedString::from(format!("home-wobble-{at:?}")),
-                                Animation::new(length),
-                                move |el, t| {
-                                    let (squash, sway) = threadbear_core::juice::wobble(
-                                        t * length.as_secs_f32(),
-                                        height,
-                                    );
-                                    let (w, h) = (width * squash, height * (2. - squash));
-                                    el.w(px(w)).h(px(h)).left(px((width - w) / 2. + sway))
-                                },
-                            ),
-                    )
-                    .into_any_element()
-            }
-        };
-        let picture = div()
+        let (width, height) = (width * scale, height * scale);
+        let picture_el = wobbling(art.image(), (width, height), poked);
+        div()
             .relative()
+            .flex_none()
             .child(
                 div()
                     .id("home-picture")
@@ -191,7 +196,21 @@ impl Threadbear {
                         .text_color(secondary)
                         .child(line),
                 )
-            });
+            })
+            .into_any_element()
+    }
+
+    /// `HomePage`: the picture, the lines about the view, its numbers in
+    /// tiles, and `below` under them.
+    pub(crate) fn render_home_page(
+        &mut self,
+        art: Art,
+        about: AnyElement,
+        stats: &[HomeStat],
+        below: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let picture = self.render_home_picture(art, 1., cx);
         let tiles = (!stats.is_empty()).then(|| {
             // Three across at most, so six tiles make even rows.
             h_flex().flex_wrap().max_w(px(620.)).gap(px(14.)).children(

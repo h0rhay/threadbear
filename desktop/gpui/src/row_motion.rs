@@ -68,6 +68,12 @@ impl RowMotion {
             .rows_drawn(rows, quiet, reduce, Instant::now());
     }
 
+    /// Whether any row is still on its way to its place.
+    #[cfg(feature = "automation")]
+    pub(crate) fn moving(&self) -> bool {
+        self.glides.borrow().moving(Instant::now())
+    }
+
     /// Where a keyed row or heading was laid out last frame, from the list's top.
     pub(crate) fn placed(&self, key: &str) -> Option<(f32, f32)> {
         self.placed.borrow().get(key).copied()
@@ -226,23 +232,28 @@ impl RowMotion {
     /// A row that glides from its last place to its new one, and fades in
     /// when it's new.
     pub(crate) fn row(self: &Rc<Self>, key: &str, row: AnyElement) -> AnyElement {
-        let arrived = self.glides.borrow_mut().arrived(key, Instant::now());
+        let now = Instant::now();
+        let arrived = self.glides.borrow_mut().arrived(key, now);
         let row = match arrived {
-            // Keyed by when it arrived, so a row that comes back runs it again.
-            Some(at) => div()
-                .relative()
-                .child(row)
-                .with_animation(
-                    SharedString::from(format!("arrive-{key}-{at:?}")),
-                    Animation::new(ARRIVE).with_easing(ease_out_quint()),
-                    |el, t| el.opacity(t).top(px(-ARRIVE_DROP * (1. - t))),
-                )
-                .into_any_element(),
+            // Not `with_animation`: its id would join the ids of all that's in
+            // the row and go as the fade ends, and GPUI keeps a press by those
+            // ids, so a click on a row still arriving was lost (23 Dec).
+            Some(at) => {
+                let t =
+                    ease_out_quint()(juice::progress(now.saturating_duration_since(at), ARRIVE));
+                div()
+                    .relative()
+                    .opacity(t)
+                    .top(px(-ARRIVE_DROP * (1. - t)))
+                    .child(row)
+                    .into_any_element()
+            }
             None => row,
         };
         Glide {
             key: key.to_owned(),
             child: row,
+            arriving: arrived.is_some(),
             motion: self.clone(),
         }
         .into_any_element()
@@ -313,6 +324,8 @@ pub(crate) fn rolling(
 struct Glide {
     key: String,
     child: AnyElement,
+    /// Fading in, so it's drawn again next frame.
+    arriving: bool,
     motion: Rc<RowMotion>,
 }
 
@@ -365,7 +378,7 @@ impl Element for Glide {
             .glides
             .borrow_mut()
             .place(&self.key, top, Instant::now());
-        if offset != 0. {
+        if offset != 0. || self.arriving {
             window.request_animation_frame();
         }
         self.motion.painted.borrow_mut().insert(

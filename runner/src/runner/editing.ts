@@ -15,7 +15,10 @@ import { cutOut } from '../store.ts';
 import { appliedChanges, undoChanges } from '../undo-edits.ts';
 import crypto from 'node:crypto';
 import type { ThreadState } from '../runner.ts';
+import { isInside } from '../patches.ts';
 import { checkImages } from './messages.ts';
+import { keptElsewhere } from './pools.ts';
+import { poolAccounts } from '../pools.ts';
 import { providerName } from '../providers.ts';
 
 export const editingPart = {
@@ -44,9 +47,14 @@ export const editingPart = {
     const held = rt.turn?.precompact;
     if (held && rt.turn?.inputs?.get(held.msg.turnId) === seq) throw new RpcError(ErrorCode.busy, 'This message is waiting while the conversation compacts; edit it once that has finished.');
     const adapter = this.adapters[rec.provider];
+    if (this.sprites?.holds(rec.cwd)) throw new RpcError(ErrorCode.badParams, "A thread in its own Sprite can't go back to an earlier message yet. Send what you'd change as a new message.");
     if (!adapter?.rewind) throw new RpcError(ErrorCode.badParams, `${providerName(rec.provider)} threads can't go back to an earlier message.`);
     const account = this.accounts.get(rec.accountId);
-    if (!account) throw new RpcError(ErrorCode.badParams, `Account ${rec.accountId} isn't available on this Mac.`);
+    if (!account) throw new RpcError(ErrorCode.badParams, this.formatLoginNotice(rec.accountId, rec.provider));
+    // Its folder's threads are kept on another pool: the session is cut
+    // there, not on the login it's leaving (below), so one must be here.
+    const off = this.offKeptPool(rec);
+    if (off && !poolAccounts(off, this.usableAccounts()).length) throw new RpcError(ErrorCode.badParams, keptElsewhere(off));
     // Going back needs a fresh CLI (it resumes at the cut), and releasing
     // this one stops its background shells and sub-agents, which may have
     // been started turns before the edited message (an upload, 4 Nov). So
@@ -58,9 +66,12 @@ export const editingPart = {
     rt.editing = true;
     // Going back is new work: the answer it replaces isn't a finish.
     delete rec.finished;
+    this.threadTouched(rec.id);
     try {
       // Messages waiting behind the turn were sent after the edited one,
       // so they go with the rest.
+      const waiting = rec.queue;
+      this.dropQueuedCouncil(st, 'you went back to an earlier message');
       if (rec.queue.length) {
         rec.queue = [];
         this.markDirty(st);
@@ -77,6 +88,11 @@ export const editingPart = {
       if (rt.session) this.releaseSession(st);
       while (rt.closing) await rt.closing;
       if (rt.deleted || this.threads.get(rec.id) !== st) throw new RpcError(ErrorCode.threadNotFound, `Thread not found: ${threadId}`);
+      if (!this.holdToKeptPool(st)) {
+        rec.queue = [...waiting, ...rec.queue];
+        this.markDirty(st);
+        throw new RpcError(ErrorCode.badParams, keptElsewhere(this.keptPool(rec)!));
+      }
       // Cut the native session. One never started (its first turn failed
       // before the CLI got going) has nothing to cut.
       let cut: RewindResult = { fresh: true };
@@ -105,6 +121,13 @@ export const editingPart = {
         rec.sessionUsed = false;
         rec.sessionCostTotal = 0;
         delete rec.resumeAt;
+        // The setup it was asked to run may not have (its approval was
+        // still open, say), and the new session never heard of it.
+        const w = rec.worktree;
+        const asked = w && !w.removedAt && isInside(rec.cwd, w.path) && !this.saidBefore(rec, seq) ? rec.setupAsked : undefined;
+        // Not if it changed, or its trust was taken back, since it was asked.
+        const ask = asked && this.patchTrust.verify(asked.file, asked.hash) ? asked.notice : undefined;
+        if (ask && !rec.agentNotice?.includes(ask)) rec.agentNotice = rec.agentNotice ? `${rec.agentNotice}\n\n${ask}` : ask;
         if (!rec.handoff && this.saidBefore(rec, seq)) rec.handoff = { fromCwd: rec.cwd, fromAccountId: rec.accountId };
       } else if (cut.resumeAt) rec.resumeAt = cut.resumeAt;
       // The kept context breakdown counted the turns just cut (Codex review).
@@ -138,6 +161,9 @@ export const editingPart = {
         delete rec.panelRequest;
         this.endPanelWait(st, false);
       }
+      // A plugin's check of a turn that's cut too.
+      this.setWaitingChecks(st, new Map());
+      rt.rewinds = (rt.rewinds ?? 0) + 1;
       this.markDirty(st);
       this.log.info('went back to an earlier message', { threadId: rec.id, seq, toSeq, how: files.how, undone: files.undone.length, failed: files.failed.length, fresh: Boolean(cut.fresh) });
       rt.editing = false;

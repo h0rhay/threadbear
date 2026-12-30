@@ -11,6 +11,7 @@ pub enum SettingsSection {
     NewThreads,
     Usage,
     Sleep,
+    Emails,
     Quitting,
     Updates,
     Appearance,
@@ -26,6 +27,7 @@ pub enum SettingsSection {
     PrivateFolders,
     Pools,
     Plugins,
+    Connectors,
     DefaultRunner,
     Runners,
     RunnerVersion,
@@ -38,10 +40,11 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 29] = [
         Self::NewThreads,
         Self::Usage,
         Self::Sleep,
+        Self::Emails,
         Self::Quitting,
         Self::Updates,
         Self::Appearance,
@@ -57,6 +60,7 @@ impl SettingsSection {
         Self::PrivateFolders,
         Self::Pools,
         Self::Plugins,
+        Self::Connectors,
         Self::DefaultRunner,
         Self::Runners,
         Self::RunnerVersion,
@@ -71,9 +75,12 @@ impl SettingsSection {
     /// The tab's script/link name (matches `settings_window::Tab::name`).
     pub const fn tab_name(self) -> &'static str {
         match self {
-            Self::NewThreads | Self::Usage | Self::Sleep | Self::Quitting | Self::Updates => {
-                "general"
-            }
+            Self::NewThreads
+            | Self::Usage
+            | Self::Sleep
+            | Self::Emails
+            | Self::Quitting
+            | Self::Updates => "general",
             Self::Appearance | Self::Panels | Self::MessageBox => "appearance",
             Self::Notifications | Self::QuietInbox => "notifications",
             Self::Keyboard => "keyboard",
@@ -82,6 +89,7 @@ impl SettingsSection {
             Self::SmallJobs | Self::PrivateFolders => "models",
             Self::Pools => "pools",
             Self::Plugins => "plugins",
+            Self::Connectors => "connectors",
             Self::DefaultRunner | Self::Runners | Self::RunnerVersion => "runners",
             Self::DevicesAdd | Self::DevicesPaired | Self::FullSync => "devices",
             Self::Experiments | Self::ActivityLog | Self::WebRuntime => "advanced",
@@ -93,6 +101,7 @@ impl SettingsSection {
             Self::NewThreads => "New threads",
             Self::Usage => "Usage",
             Self::Sleep => "Sleep",
+            Self::Emails => "Emails",
             Self::Quitting => "Quitting",
             Self::Updates => "Updates from Mike",
             Self::Appearance => "Appearance",
@@ -108,6 +117,7 @@ impl SettingsSection {
             Self::PrivateFolders => "Private folders",
             Self::Pools => "Pools",
             Self::Plugins => "Plugins",
+            Self::Connectors => "Connectors",
             Self::DefaultRunner => "Default runner",
             Self::Runners => "Runners",
             Self::RunnerVersion => "Runner",
@@ -129,13 +139,16 @@ impl SettingsSection {
                 "general usage spare week unused quota weekly fable sonnet opus limits model reset"
             }
             Self::Sleep => "general sleep keep mac awake caffeinate power working idle",
+            Self::Emails => {
+                "general emails mail hold held auto outside content prompt injection safety send post ask first"
+            }
             Self::Quitting => "general quitting ask before quitting quit confirm cmd+q close app",
             Self::Updates => "general updates from mike bring them in releases fork upstream",
             Self::Appearance => {
                 "appearance theme look same as the mac windows light dark background pure black midnight paper custom hex accent color colour bear spacing roomy compact text size zoom font allo system serif mono"
             }
             Self::Panels => {
-                "appearance panels move panels by their background drag open pull requests in the pane pr github dock layout"
+                "appearance panels move panels by their background drag open pull requests in the pane pr github dock layout hide the left bar until hover icons rail edge"
             }
             Self::MessageBox => {
                 "appearance message box composer send later arrow chevron schedule hide"
@@ -154,7 +167,7 @@ impl SettingsSection {
                 "code review lab reviewers panel every change big risky changes codex gemini claude grok opencode"
             }
             Self::PullRequests => {
-                "code review pull requests pr github auto-fix wand watch comments failing checks ci merge conflict"
+                "code review pull requests pr github auto-fix wand watch comments failing checks ci merge conflict repos repositories owner organisation organization also never allow exclude"
             }
             Self::SmallJobs => {
                 "models small jobs run on titles librarian haiku pool provider order"
@@ -164,8 +177,13 @@ impl SettingsSection {
             }
             Self::Pools => "pools accounts logins rotation failover backup claude codex",
             Self::Plugins => "plugins agent plugins mcp skills folders extensions",
+            Self::Connectors => {
+                "connectors gateway services signed in sign out connect plugbear notion sentry gmail"
+            }
             Self::DefaultRunner => "runners default runner new threads start on machine this mac",
-            Self::Runners => "runners machines order online remote sync",
+            Self::Runners => {
+                "runners machines order online offline remote sync cpu memory disk screen logins uptime build cloud fly delete cost"
+            }
             Self::RunnerVersion => "runners runner version daemon background update",
             Self::DevicesAdd => {
                 "phone browser devices add pair iphone qr code website open signed in"
@@ -228,44 +246,34 @@ pub fn matches_section(section: SettingsSection, query: &str, extra: &[&str]) ->
 mod tests {
     use super::*;
 
-    fn matched(query: &str, plugins_on: bool) -> Vec<SettingsSection> {
+    fn matched(query: &str) -> Vec<SettingsSection> {
         SettingsSection::ALL
             .into_iter()
-            .filter(|s| *s != SettingsSection::Plugins || plugins_on)
             .filter(|s| matches_section(*s, query, &[]))
             .collect()
     }
 
     #[test]
     fn empty_query_matches_nothing() {
-        assert!(matched("", true).is_empty());
-        assert!(matched("   ", true).is_empty());
+        assert!(matched("").is_empty());
+        assert!(matched("   ").is_empty());
     }
 
     #[test]
     fn finds_moved_settings_across_tabs() {
-        assert_eq!(matched("fable", false), vec![SettingsSection::Usage]);
-        assert_eq!(matched("ding", false), vec![SettingsSection::Notifications]);
-        assert_eq!(matched("quiet", false), vec![SettingsSection::QuietInbox]);
-        assert_eq!(matched("full sync", false), vec![SettingsSection::FullSync]);
+        assert_eq!(matched("fable"), vec![SettingsSection::Usage]);
+        assert_eq!(matched("ding"), vec![SettingsSection::Notifications]);
+        assert_eq!(matched("quiet"), vec![SettingsSection::QuietInbox]);
+        assert_eq!(matched("full sync"), vec![SettingsSection::FullSync]);
+        assert_eq!(matched("web runtime"), vec![SettingsSection::WebRuntime]);
+        assert_eq!(matched("mac awake"), vec![SettingsSection::Sleep]);
+        assert_eq!(matched("font"), vec![SettingsSection::Appearance]);
         assert_eq!(
-            matched("web runtime", false),
-            vec![SettingsSection::WebRuntime]
-        );
-        assert_eq!(matched("mac awake", false), vec![SettingsSection::Sleep]);
-        assert_eq!(matched("font", false), vec![SettingsSection::Appearance]);
-        assert_eq!(
-            matched("review", false),
+            matched("review"),
             vec![SettingsSection::CodeReview, SettingsSection::PullRequests]
         );
-        assert_eq!(
-            matched("auto-fix", false),
-            vec![SettingsSection::PullRequests]
-        );
-        assert_eq!(
-            matched("version", false),
-            vec![SettingsSection::RunnerVersion]
-        );
+        assert_eq!(matched("auto-fix"), vec![SettingsSection::PullRequests]);
+        assert_eq!(matched("version"), vec![SettingsSection::RunnerVersion]);
     }
 
     #[test]
@@ -283,8 +291,7 @@ mod tests {
     }
 
     #[test]
-    fn plugins_hidden_when_experiment_is_off() {
-        assert!(matched("mcp", false).is_empty());
-        assert_eq!(matched("mcp", true), vec![SettingsSection::Plugins]);
+    fn finds_plugins_by_what_is_in_them() {
+        assert_eq!(matched("mcp"), vec![SettingsSection::Plugins]);
     }
 }

@@ -3,7 +3,7 @@
 // main panel's note), and tabs opened beside the thread for what it shows.
 import { Given, Then, When } from '@cucumber/cucumber';
 import assert from 'node:assert/strict';
-import type { Dump } from '../support/driver.ts';
+import { sleep, type Dump } from '../support/driver.ts';
 import type { ThreadbearWorld } from '../support/world.ts';
 
 Then('the Threads panel is folded away', async function (this: ThreadbearWorld) {
@@ -12,6 +12,27 @@ Then('the Threads panel is folded away', async function (this: ThreadbearWorld) 
 
 Then('the Threads panel is showing', async function (this: ThreadbearWorld) {
   await this.until('the Threads panel on screen', (d) => d.threadsShowing === true);
+});
+
+When('I turn on Hide the left bar until hover', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'settings', tab: 'appearance' });
+  await this.app.do({ cmd: 'settings', search: 'Hide the left bar until hover' });
+  await this.app.do({ cmd: 'click', settings: true, tip: "Hide the bar of icons on the left until the pointer is at the window's left edge" });
+  await this.app.do({ cmd: 'settings', close: true });
+});
+
+When('I move the pointer to {int}, {int} in the window', async function (this: ThreadbearWorld, x: number, y: number) {
+  await this.app.do({ cmd: 'pointer-move', x, y });
+});
+
+Then(/^the left bar is (showing|hidden)$/, async function (this: ThreadbearWorld, state: string) {
+  await this.until(`the left bar ${state}`, (d) => d.leftBarShowing === (state === 'showing'));
+});
+
+Then('the left bar stays out', async function (this: ThreadbearWorld) {
+  // Long enough for the last move to have put it away.
+  await sleep(500);
+  assert.equal((await this.app.dump()).leftBarShowing, true);
 });
 
 async function threadId(world: ThreadbearWorld, title: string): Promise<string> {
@@ -25,6 +46,29 @@ When('I open {string} in a new panel', async function (this: ThreadbearWorld, ti
   // As the row's Open in New Panel does (the Swift app's row menu is a real
   // menu, which a script can read but not pick from).
   await this.app.do({ cmd: 'open-panel', id: await threadId(this, title) });
+});
+
+// As the row's Open in New Tab does.
+When('I open {string} in a new tab', async function (this: ThreadbearWorld, title: string) {
+  await this.app.do({ cmd: 'open-panel', id: await threadId(this, title), tab: true });
+});
+
+// The tabs of the main panel's group in the layout's one line
+// ("thread+thread:<id>*", the one in front starred), when the thread's own
+// panel is one of them.
+function tabsWithMain(d: Dump, id: string): { front: boolean } | undefined {
+  for (const group of (d.dock ?? '').split(/[\s|/[\]]+/)) {
+    const tabs = group.split('+');
+    if (!tabs.some((t) => t.replace(/\*$/, '') === 'thread')) continue;
+    if (tabs.includes(`thread:${id}*`)) return { front: true };
+    if (tabs.includes(`thread:${id}`)) return { front: false };
+  }
+  return undefined;
+}
+
+Then(/^"([^"]*)" is a tab with the main panel, (in front|behind it)$/, async function (this: ThreadbearWorld, title: string, where: string) {
+  const id = await threadId(this, title);
+  await this.until(`${title} in a tab with the main panel, ${where}`, (d) => tabsWithMain(d, id)?.front === (where === 'in front'));
 });
 
 // The box in the thread's own panel, reached by its thread
@@ -99,6 +143,13 @@ Then('the main panel says {string} is open in its own panel', async function (th
   const id = await threadId(this, title);
   const d = await this.until(`the note that ${title} is open in its own panel`, (d) => d.openElsewhere === id && d);
   assert.equal(d.selection?.id, id, 'the main panel has it selected');
+});
+
+// By place, as its bar has nothing to name: in a window this wide the pane
+// beside the thread runs from about 900 to 1190 across.
+When('I click in the bar of the pane beside the thread', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'resize', w: 1240, h: 800 });
+  await this.app.do({ cmd: 'click-at', x: 1100, y: 14 });
 });
 
 When('the agent asks to show the {string} panel as a tab', async function (this: ThreadbearWorld, panel: string) {

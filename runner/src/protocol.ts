@@ -6,6 +6,9 @@ import type { WaitState } from './wait-state.ts';
 
 export const PROTOCOL_VERSION = 1;
 
+// The existing note row carries only text. The relay restores this one as an error.
+export const MISSING_LOGIN_PREFIX = 'Login unavailable on ';
+
 // cursor, opencode and grok run over ACP (adapters/acp/); each turns up as a
 // login only where its CLI is installed and logged in (adapters/acp/agents.ts).
 export type Provider = 'claude' | 'codex' | 'cursor' | 'opencode' | 'grok' | 'antigravity';
@@ -45,6 +48,13 @@ export function isPermissionMode(v: unknown): v is PermissionMode {
   return typeof v === 'string' && (PERMISSION_MODES as readonly string[]).includes(v);
 }
 
+// What the main Mac's app can switch another runner's thread to (backend API
+// 187). Not Plan first, whose plan is approved on a card of that thread's own.
+export const REMOTE_ACCESS_MODES = ['full', 'auto', 'ask'] as const satisfies readonly PermissionMode[];
+export function isRemoteAccessMode(v: unknown): v is (typeof REMOTE_ACCESS_MODES)[number] {
+  return typeof v === 'string' && (REMOTE_ACCESS_MODES as readonly string[]).includes(v);
+}
+
 // A new thread's mode in a `create` command another runner takes through
 // the backend (docs/protocol/runners.md, "Other runners' threads through the
 // backend"). Plan first goes as Ask with `plan: true`: a runner or backend
@@ -66,8 +76,12 @@ export function remoteCreateModeOf(a: { permissionMode?: unknown; plan?: unknown
   return a.permissionMode;
 }
 // 'ultra' is Codex's multi-agent level; Claude never offers it.
-export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
-export const EFFORT_LEVELS: readonly EffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+// 'persistent' is Codex's Persistent mode (GPT-6.3-Astra, Dec 2026): a turn
+// that may run for hours, sent as turn/start's `effort`. Only a model whose
+// model/list row lists it gets it (checkSettings), so never Claude's.
+export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra' | 'persistent';
+export const EFFORT_LEVELS: readonly EffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
+export const PERSISTENT_EFFORT = 'persistent' satisfies EffortLevel;
 
 export function isEffortLevel(v: unknown): v is EffortLevel {
   return typeof v === 'string' && (EFFORT_LEVELS as readonly string[]).includes(v);
@@ -76,6 +90,7 @@ export function isEffortLevel(v: unknown): v is EffortLevel {
 // One row of a CLI's model picker: `id` is what to send as a thread's model,
 // `model` the full id it runs as.
 export type ModelChoice = {
+  supportsFastMode?: true;
   id: string;
   model: string;
   title: string;
@@ -102,6 +117,7 @@ export type AccountUsage = {
   source: 'tokenStats' | 'live' | 'shared';
   stale?: boolean; // Token Stats has gone quiet and there's no live reading since
   blocked?: boolean; // the provider says this login is at its limit
+  spendLimitUntil?: string; // ISO time to retry this Claude login after a spend limit
   notice?: string; // Token Stats' own note
   // Codex: the usage-limit resets the login has left (docs/protocol/settings.md,
   // "Usage resets"), from its last account/rateLimits/read.
@@ -198,6 +214,7 @@ export type Pool = {
   accountIds: string[]; // in order; may mix providers
   backup?: Record<string, boolean>; // per-login overrides; Grok/OpenCode default to backup
   folders?: string[]; // ~ allowed; a new thread under one starts here
+  keepThreads?: true; // with folders: their threads run on this pool's logins only
   icon?: string; // an SF Symbol name Mike picked ("leaf"); the app has a fallback
   builtIn?: boolean; // from the code default, not runner.json
 };
@@ -255,6 +272,28 @@ export type ContextUsage = {
 // saved permissionMode (e.g. Full access held on Auto).
 export type OutsideMark = { source: string; since: string; savedMode?: PermissionMode };
 
+// Where a running council is up to (ThreadSummary.council): its stage
+// (alone: the seats working on their own; measuring: a measurement being
+// picked, written or run; attacks: the seats reading each other; chair: a
+// fresh chair deciding), when it started (apps tick the time themselves),
+// the attack round when there's a third, whether the user finished it
+// early, whether Finish now still does anything, and a few runner-written
+// words per model ("Codex answered", "Grok running Evidence 1").
+type CouncilStage = 'alone' | 'measuring' | 'attacks' | 'chair';
+export type CouncilProgress = {
+  stage: CouncilStage;
+  startedAt: string;
+  round?: number;
+  finishing?: true;
+  canFinish?: true;
+  models: { name: string; status: string; pose?: CouncilPose; active?: true; out?: true }[];
+};
+// What a model's bear is doing over the message box (docs/protocol/threads.md,
+// "A council"): each names a picture in shared/art/council, but `arguing`,
+// which goes between `sitting` and `talking`.
+type CouncilPose = 'writing' | 'sitting' | 'arguing' | 'holding' | 'measuring' | 'judging' | 'asleep';
+
+export type CloudStartStep = 'setup' | 'starting' | 'github' | 'codex' | 'failed';
 export type ThreadSummary = {
   id: string;
   title: string;
@@ -262,12 +301,15 @@ export type ThreadSummary = {
   accountId: string;
   poolId?: string; // absent: pinned to accountId
   waitingForRoom?: WaitingForRoom;
+  keptPoolId?: string; // the pool its folder keeps its threads on, as last seen
   // Off: a turn that hits its login's limit doesn't wait for room and
   // carry on by itself (Mike turned it off on the limit box). Absent: on.
   carryOnAtReset?: false;
   // Its last turn couldn't reach the API; it carries on by itself once
   // the runner reaches it again (Runner.onNetworkLost).
   waitingForNetwork?: { since: string };
+  // Waiting here to start on Cloud (docs/protocol/cloud-start.md).
+  cloudStart?: { step: CloudStartStep; message?: string; repo?: string; login?: string; other?: string; signIn?: { message: string; setting?: true } };
   provider: Provider;
   model?: string;
   effort?: EffortLevel;
@@ -289,23 +331,36 @@ export type ThreadSummary = {
   createdAt: string;
   updatedAt: string;
   lastActivityAt: string;
+  // When the turn under way started: what a working row's timer counts from.
+  // lastActivityAt also moves with each message sent into the turn.
+  turnStartedAt?: string;
   snoozedUntil?: string;
   snoozedUntilRestart?: boolean; // hibernating until the runner next starts
   snoozedUntilRelease?: true; // with snoozedUntilRestart: until it starts on a new release
   wakeOnEmptyInbox?: true; // with snoozedUntil: or until the Inbox empties, if that comes first
   // Hibernated in Mike's words ("Hibernate in words"): what he said, the
   // topic it waits for, and pending while the time is worked out.
-  wakeWhen?: { said: string; topic?: string; pending?: true; agent?: true };
+  // `watched`: an email or direct message can wake it.
+  wakeWhen?: { said: string; topic?: string; person?: string; watched?: true; pending?: true; agent?: true };
   waitingOn?: { threadId: string; title: string; until?: string; done?: true }[]; // hibernating until these finish (or do `until`)
   awaitingAppRestart?: true; // hibernating until the Mac app restarts onto what this thread landed
+  // Its own work outside its CLI, that a schedule it booked watches
+  // (Schedule.waitingFor): what, and a line on when it's next looked at.
+  waitingForWork?: { what: string; line: string };
   awaitingRuns?: true; // hibernating until GitHub workflow runs finish (end_turn's waitForRuns)
   awaitingApp?: { commit?: string; short?: string }; // waiting to hear the app restarted onto this commit (wait_for_app_restart), for the Updates panel
   woke?: { at: string; since?: string }; // woke from hibernating by itself, not looked at yet
+  keepWaiting?: { id: string; from: string; app?: string }; // whose message (its MailReply.id) woke it from a wait in words that threads.keepWaiting can put back
   onOldRunner?: boolean; // finishing a turn on a runner that handed over (Handovers)
   // What it's waiting on, worked out by the runner for every app to draw
   // (docs/protocol/needs-you.md, "Wait state"; runner/src/wait-state.ts).
   // Absent from runners before 23 Nov: apps fall back to their own rule.
   waitState?: WaitState;
+  // A council under way in this thread (docs/protocol/threads.md, "A
+  // council"), for the stage bar every app draws while it runs: absent
+  // otherwise. The thread is parked idle meanwhile, so apps show the bar on
+  // this, not on the thread being busy.
+  council?: CouncilProgress;
   archivedAt?: string;
   // Who archived it and, from the done card's Archive menu, the user's word
   // on how it went; only while archivedAt is set (Who archived a thread).
@@ -316,8 +371,6 @@ export type ThreadSummary = {
   // it's still archived by Threadbear (docs/protocol/threads.md, "Inbox guess").
   quietlyArchived?: { at: string; why: string };
   starredAt?: string; // in the Starred section above the Inbox, unless archived
-  /** This thread coordinates the project; absent for ordinary threads. */
-  coordinatorProjectId?: string;
   preview: string;
   lastSeq: number;
   lastSeenSeq: number;
@@ -327,8 +380,7 @@ export type ThreadSummary = {
   costUsd?: number;
   panels?: Panel[]; // absent when the folder has none
   actions?: Action[]; // likewise
-  hooks?: Hook[]; // likewise
-  patches?: PatchInfo[]; // the patches that apply to the folder, built in and the project's; absent when none
+  patches?: PatchInfo[]; // what of the folder's own waits or runs: its worktree.json, its Claude Code settings, and what's built in; absent when none
   // Background sub-agents and shell jobs the live CLI is still running
   // (and ones just finished whose result it's about to read). Absent when
   // there's none.
@@ -391,15 +443,22 @@ export type ThreadSummary = {
 // unmerged: work it pushed to a branch (an open PR) that isn't on the
 // remote's default branch. scheduled: a schedule that will message it
 // again (at: when), which doesn't stop an archive. Clients show any other
-// kind as its text.
+// kind as its text. An unmerged one naming an open PR also has url (the
+// PR's address), label (the chip's words, "<repo> #59") and after (the
+// words after the chip); text is still the whole line. Not sent to Convex.
 type LooseEndKind = 'unlanded' | 'uncommitted' | 'unpushed' | 'unmerged' | 'thread' | 'running' | 'scheduled';
-export type LooseEnd = { kind: LooseEndKind; text: string; threadId?: string; at?: string };
+// `work`: the scheduled one watching the thread's own work, which its card says
+// instead (ThreadSummary.waitingForWork). Not sent to Convex.
+export type LooseEnd = { kind: LooseEndKind; text: string; threadId?: string; at?: string; url?: string; label?: string; after?: string; work?: true };
 
 export type ShareAccess = 'off' | 'link';
 
 export type ThreadShare = {
   access: ShareAccess;
   slug: string; // the link is <website>/s/<slug>
+  // false: shared without its pictures. Absent only from a runner of a release
+  // from before it (a draining one's threads), which shares them.
+  pictures?: boolean;
   updatedAt: string;
 };
 
@@ -431,6 +490,10 @@ export type ThreadStartedBy = {
   icon?: string; // an SF Symbol a tool asked for (tool only)
   threadId?: string; // the thread that started it (thread, librarian)
   threadTitle?: string; // that thread's title then
+  // kind thread, started on this runner for a thread on the main Mac, whose
+  // runner passes each reply back to it (far-reports.ts): a finished one is
+  // put away as a nested helper is (quiet-inbox.ts), though it's detached.
+  passedBack?: true;
   why?: string; // a few words: why it exists, then how it came out
   // kind schedule: the thread that made the schedule (its createdBy), absent
   // when Mike did, and the threads that changed what it sends, where or
@@ -489,15 +552,16 @@ export type ProjectIcon = {
   image?: ImageRef; // a copy in the runner's data dir, at most 256 px
   symbol?: string; // an SF Symbol name, when there's no picture
   from?: string; // the file the picture was copied from
-  // librarian: found by itself and kept up to date; mike or agent: chosen,
-  // and left alone until set back to automatic.
+  // librarian: found by itself and kept up to date; mike: chosen, and left
+  // alone until set back to automatic; agent: the same until the repo gets
+  // a new icon of its own (docs/protocol/projects.md, "Icons").
   by: ProjectMaker;
   updatedAt: string;
 };
 
 // 'notes': a project's notes got long and were tidied; the entry is the
 // project's, with an empty threadId.
-export type LibrarianReason = 'first-message' | 'first-turn' | 'new-folder' | 'moved' | 'catch-up' | 'asked' | 'notes' | 'waited-on';
+export type LibrarianReason = 'first-message' | 'first-turn' | 'new-folder' | 'moved' | 'catch-up' | 'asked' | 'notes' | 'waited-on' | 'tasks';
 
 export type LibrarianJob = {
   threadId: string;
@@ -560,90 +624,61 @@ export type Subagent = {
   endedAt?: string;
 };
 
-// An action a patch gives a thread: a chip above the composer that runs a
+// An action a plugin gives a thread: a chip above the composer that runs a
 // command in the thread's folder (its output goes into the transcript as an
 // action.run event), sends a canned prompt, or opens a web page on the
 // device it was pressed on (no RPC, nothing in the transcript).
 type ActionKind = 'command' | 'prompt' | 'url';
 export type Action = {
-  id: string; // "<patch>.<slug of the title>"
+  id: string; // "plugin.<plugin id>.<its id>", or "worktree.land" and the like
   title: string;
   kind: ActionKind;
   command?: string; // kind "command"
   prompt?: string; // kind "prompt"
   url?: string; // kind "url": an http or https page
-  patch: string;
-  folder?: string; // where the command runs (a project patch's: the folder holding its .threadbear/); absent: the thread's folder
-  projectId?: string; // the project whose folder gave it
+  patch: string; // who gave it: "plugin:<id>", or "worktree" and the like for the runner's own
+  folder?: string; // where the command runs; absent: the thread's folder
   note?: string;
-  icon?: string; // an SF Symbol for the chip: the action's own, else its patch's
-  iconFile?: string; // or a picture for it instead (absolute path: an image or a .app)
-  badge?: number; // a count on the chip, from the patch's badge function
+  icon?: string; // an SF Symbol for the chip
+  iconFile?: string; // or a picture for it instead (absolute path)
+  badge?: number; // a count on the chip
 };
 
-// A hook a patch gives a thread: a command the runner runs by itself when
-// something happens (for now, when a turn completes), posted into the
-// transcript like an action, and told to the agent as a new message when
-// `tell` says so.
-type HookTrigger = 'turn.end';
-type HookTell = 'failures' | 'always' | 'never';
-export type Hook = {
-  id: string; // "<patch>.<slug of the title>"
-  title: string;
-  on: HookTrigger;
-  command: string;
-  // What the runner hands the shell instead, for a patch trusted by its hash:
-  // `command`'s script by its absolute path, every word quoted (patch-trust.ts,
-  // automaticCommand). Clients show `command`.
-  exec?: string;
-  edited?: string; // only after a turn that edited a file matching this glob (relative to the folder)
-  tell: HookTell; // when the result goes to the agent as a message
-  patch: string;
-  folder?: string; // as Action's; only edits inside it count
-  projectId?: string;
-  note?: string;
-};
+// When what a plugin's check said after a turn goes to the agent as a message.
+export type HookTell = 'failures' | 'always' | 'never';
 
-// A patch that applies to a thread's folder and where it came from.
-// 'claude': the thread folder's Claude Code settings, listed while they run
-// commands that aren't trusted (claude-trust.ts).
-type PatchSource = 'builtin' | 'home' | 'project' | 'claude';
+// What of the thread's folder has rules of its own, and where it came from:
+// 'project', its `.threadbear/worktree.json`; 'claude', its Claude Code
+// settings, listed while they run commands that aren't trusted
+// (claude-trust.ts); 'builtin', the built-in panels.
+type PatchSource = 'builtin' | 'project' | 'claude';
 export type PatchInfo = {
   id: string;
   source: PatchSource;
-  file?: string; // the module, for home and project patches
+  file?: string; // the worktree.json, or the first settings file
   folder?: string; // the folder it applies from
   projectId?: string; // set when it came from a project's folder
-  error?: string; // set when the file couldn't be loaded; it then gives nothing
-  matched?: string[]; // a tool patch (appliesTo): the paths that made it apply
-  liveError?: string; // a when or badge function that threw or took too long
-  // A patch that loads without a hash (home's) runs something Threadbear
-  // can't follow, so threads that ask first ask before every file edit:
-  // what, where, and what to change (docs/protocol/trust.md, "Agent writes that
-  // run as code").
-  editsAsk?: string;
-  // A project's patch file that isn't trusted yet, so wasn't loaded and
-  // gives nothing (docs/protocol/trust.md, "Trusting a repo's patches"): "new"
-  // when nothing from its folder is trusted, "changed" when an earlier
-  // version was. `hash` is the version patches.trust would trust.
+  error?: string; // set when the file can't be used as it is; nothing in it runs
+  liveError?: string; // why part of it doesn't run here (Windows)
+  // One that isn't trusted yet, so nothing in it runs
+  // (docs/protocol/trust.md, "Trusting a repo's worktree setup"): "new"
+  // when it never was, "changed" when an earlier version was. `hash` is the
+  // version patches.trust would trust.
   untrusted?: 'new' | 'changed';
   hash?: string;
-  helpers?: string[]; // with untrusted: the local files it imports, which the hash covers too
+  helpers?: string[]; // with untrusted: the other files the hash covers
   // With untrusted "changed": what differs from the version last trusted
   // there (docs/protocol/trust.md, "What changed"). Says only; trusts nothing.
   changes?: PatchChanges;
   grants?: string[]; // with untrusted, a folder's Claude settings in a thread that asks first: what they'd let run without asking, in words
-  icon?: string; // the patch file's icon, an SF Symbol
-  iconFile?: string; // or its picture (absolute path: an image or a .app)
 };
 
-// What changed in a waiting patch of a trusted repo: the scripts it runs
-// by themselves since they were approved, or why its folder waits again
+// What changed in a trusted repo's worktree.json that waits again: the
+// scripts it runs since they were approved, or why its folder waits
 // (docs/protocol/trust.md, "What changed").
 export type PatchChanges = {
   since?: string; // ISO time that version was trusted
-  recheck?: true; // nothing on record, and all that was trusted there was before 6 Nov's change to how patches are checked
-  note?: string; // why a trusted repo's patch folder waits for you again (written while a thread without Full access could have, or moved in from another Mac), in words
+  note?: string; // why a trusted repo's .threadbear folder waits for you again (written while a thread without Full access could have, or moved in from another Mac), in words
   files?: {
     path: string; // relative to the folder holding .threadbear/ (absolute outside it)
     was: 'changed' | 'added' | 'removed'; // added: now in the hash, not then (a new helper, or one Threadbear now follows)
@@ -654,26 +689,26 @@ export type PatchChanges = {
   }[];
 };
 
-// A panel a patch gives a thread (docs/protocol/patches.md, "Patches"). The runner
-// works them out from the thread's folder; nothing is persisted.
+// A panel beside a thread, a plugin's or a built-in one (docs/protocol/panels.md).
+// The runner works them out from the thread's folder; nothing is persisted.
 type PanelKind = 'url' | 'image' | 'list';
 export type Panel = {
   id: string; // unique within the thread, e.g. "convex.dashboard"
   title: string; // the tab's label
   kind: PanelKind;
   url?: string; // kind "url": what the panel shows and what Open in browser opens
-  icon?: string; // an SF Symbol name for its button on the app's right-hand rail: its own, else its patch's
-  iconFile?: string; // or a picture instead (absolute path: an image or a .app), the tool's own icon
-  patch: string; // the patch it came from: "convex", "xcode"
+  icon?: string; // an SF Symbol name for its button on the app's right-hand rail
+  iconFile?: string; // or a picture instead (absolute path)
+  patch: string; // where it came from: "plugin:<id>", "convex", "xcode"
   projectId?: string;
   note?: string; // one line about it: the deployment name, the booted device
-  badge?: number; // a count on its rail button, from the patch's badge function
-  summary?: string; // a line or few for its card in Highlights, from the patch's summary function
-  convex?: { deployment: string; deploymentUrl: string; team?: string; project?: string }; // the Convex panel's cloud deployment, for panels.convexKey
-  from?: string; // a panel button's: the folder whose patch it is (Reply buttons)
+  badge?: number; // a count on its rail button
+  summary?: string; // a line or few for its card in Highlights
+  convex?: { deployment: string; deploymentUrl: string; team?: string; project?: string }; // the Convex panel's deployment (cloud, or a local one at http://127.0.0.1:<port>), for panels.convexKey
+  from?: string; // a panel button's: the folder it's from (Reply buttons)
 };
 
-// One row of a `list` panel, as its patch's `items` function returns it.
+// One row of a `list` panel, as its plugin's script gave it.
 export type PanelItem = {
   title: string;
   detail?: string;
@@ -685,9 +720,6 @@ export type PanelItem = {
   section?: string;
   // Short, faint, at the end of the title's line: a date or a count.
   trailing?: string;
-  // A switch at the end of the title's line; a press sends panels.toggle
-  // (docs/protocol/patches.md, Patches, "Row toggles").
-  toggle?: { id: string; on: boolean; icon?: string; title?: string };
 };
 
 export type BackgroundKind = 'agent' | 'shell' | 'monitor' | 'other';
@@ -696,6 +728,14 @@ export type BackgroundTask = {
   kind: BackgroundKind;
   description: string;
   finished?: boolean;
+  state?: BackgroundState;
+};
+
+// What a job left running is really doing (job-state.ts works it out). Left
+// off when it can't be told, and a client then says "1 job" as before.
+export type BackgroundState = {
+  is: 'queued' | 'working' | 'quiet';
+  since: string;
 };
 
 // Agents are still working for this thread: sub-agents, or a workflow's
@@ -816,7 +856,7 @@ type CodexTurnUsage = {
 // window went in as its file path).
 // marks: Mike's own marks on the pictures,
 // each placed by a [Mark N] marker in reply.
-export type ReviewDraft = { pickedId?: string; pickedIds?: string[]; notes: Record<string, string>; reply?: string; images?: ImageRef[]; none?: true; marks?: ReviewUserMark[] };
+export type ReviewDraft = { noneFor?: string[]; later?: string[]; pickedId?: string; pickedIds?: string[]; notes: Record<string, string>; reply?: string; images?: ImageRef[]; none?: true; marks?: ReviewUserMark[] };
 
 // Marks on a picture (docs/protocol/events.md
 // "Marks: the canvas"). box: x0, y0, x1, y1 as fractions of the picture
@@ -848,7 +888,7 @@ export type DesignReview = {
   // image is the option's first shot, kept for clients that only show one.
   // shots, when given, is every shot in order, image included. url: the
   // option running live, to open beside the pictures.
-  options: { id: string; title: string; note?: string; reference?: boolean; image: ImageRef; shots?: ReviewShot[]; url?: string }[];
+  options: { id: string; title: string; question?: string; suggested?: boolean; note?: string; reference?: boolean; image: ImageRef; shots?: ReviewShot[]; url?: string }[];
   status: 'pending' | 'answered' | 'cancelled' | 'superseded';
   revision: number;
   createdAt: string;
@@ -860,7 +900,7 @@ export type DesignReview = {
 
 // A button an agent put in its reply (docs/protocol/events.md, "Reply buttons"):
 // pressing it starts a thread with the brief, sends a message to a
-// thread, or opens another folder's patch panel beside this one. Exactly one
+// thread, or opens another folder's web panel beside this one. Exactly one
 // of start, send and panel.
 type ReplyButtonStart = {
   text: string;
@@ -874,8 +914,8 @@ type ReplyButtonStart = {
   why?: string;
 };
 type ReplyButtonSend = { threadId: string; threadTitle: string; text: string };
-// A web panel of another folder's patches (its id there and its title),
-// shown beside the thread whose reply has the button.
+// Another folder's web panel (its id there and its title), shown beside the
+// thread whose reply has the button.
 type ReplyButtonPanel = { cwd: string; panelId: string; title: string };
 export type ReplyButton = {
   id: string;
@@ -893,13 +933,19 @@ export type ReplyButton = {
   outside?: string;
 };
 
+// The email or direct message that woke a thread waiting for it, for the
+// apps to draw (docs/protocol/hibernation.md, "The reply that woke it"):
+// who sent it by name, never by address, and `app` for a chat's. `id` is the
+// wake's own (KeptWait.id), which ThreadSummary.keepWaiting names.
+export type MailReply = { id: string; from: string; app?: string; subject?: string; text?: string; at?: string; url?: string };
+
 // Persisted event bodies, without the envelope.
 export type EventBody =
   | { type: 'review.updated'; review: DesignReview }
   | { type: 'button.updated'; button: ReplyButton }
   // origin is set only on messages the runner sent by itself (the resume
   // after a restart).
-  | { type: 'user.message'; text: string; images: ImageRef[]; videos?: ImageRef[]; origin?: MessageOrigin; notOwner?: true; wakeReason?: string; scheduleId?: string; reviewId?: string; reviewResponse?: ReviewDraft; answers?: AskAnswer[]; editOf?: number; sentAs?: string }
+  | { type: 'user.message'; text: string; images: ImageRef[]; videos?: ImageRef[]; origin?: MessageOrigin; notOwner?: true; wakeReason?: string; reply?: MailReply; scheduleId?: string; reviewId?: string; reviewResponse?: ReviewDraft; answers?: AskAnswer[]; editOf?: number; sentAs?: string }
   // summary: the turn's summary, written by the runner from end_turn
   // givesWay: the turn's summary, with bullet replies off: any message of
   // the turn is the reply over it, however short
@@ -910,6 +956,11 @@ export type EventBody =
   // runner turn finished with queued messages left to answer.
   | { type: 'assistant.text'; itemId: string; text: string; summary?: true; givesWay?: true; narration?: true; final?: true; part?: number }
   | { type: 'reasoning'; itemId: string; text: string }
+  // The agent's harness saying in its reply that the login ran out (Antigravity's
+  // "⚠ Third-party quota reached. ... Resets in 77h19m34s."), in place of the
+  // assistant.text it streamed as: kept for debugging, never shown, as the
+  // pool's note says it (docs/protocol/events.md).
+  | { type: 'usage.banner'; itemId: string; text: string }
   | { type: 'tool.call'; itemId: string; name: string; kind: ToolKind; title: string; input: Record<string, unknown> }
   | {
       type: 'tool.result';
@@ -959,10 +1010,11 @@ export type EventBody =
       usage?: ClaudeTurnUsage | CodexTurnUsage | Record<string, unknown>;
       error?: string;
       errorKind?: TurnErrorKind;
+      // "Not it, keep waiting" stopped it: the message (its turnId) the user
+      // turned away, which no later session is told of (runner/pools.ts, handoffNote).
+      turnedAway?: string;
       needs?: NeedsWho;
       asks?: OpenAsk[];
-      // The earlier card this coordinator wake carried forward, with its ticks.
-      carriedAsks?: { seq: number; ticked?: number[] };
       // With needs "nothing": end_turn's suggested follow-ups.
       next?: string[];
       // "one" when the follow-ups are mutually exclusive directions to choose between; absent means "any" (multi-pick).
@@ -986,9 +1038,12 @@ export type EventBody =
   // backend gets (sync.ts toMessageDoc), so another Mac, the phone and the
   // website can say what a thread did by itself. queuedUserInput: the note
   // recovery leaves for queued messages a restart stopped, true when any was
-  // someone's own (restart.ts).
-  | { type: 'system.note'; text: string; wake?: true; login?: true; folder?: true; savedMessage?: true; boxLost?: true; outside?: true; elsewhere?: true; supersededReminder?: string; queuedUserInput?: boolean }
-  | { type: 'error'; message: string }
+  // someone's own (restart.ts). startedThreadId: a follow-up on the done
+  // card was started in this new thread (threads.carryOn), for the app to link.
+  // reply: on the note a Codex thread gets for the message that woke it.
+  // turnedAway: "Back to waiting", with the message as on turn.completed.
+  | { type: 'system.note'; text: string; wake?: true; woke?: true; login?: true; folder?: true; savedMessage?: true; outside?: true; elsewhere?: true; supersededReminder?: string; queuedUserInput?: boolean; startedThreadId?: string; reply?: MailReply; turnedAway?: string }
+  | { type: 'error'; message: string; loginNotice?: string }
   // A command action that ran (patches.ts): its output, truncated like a
   // tool result. Outside any turn.
   | {
@@ -1002,7 +1057,7 @@ export type EventBody =
       text: string;
       truncated: boolean;
       durationMs: number;
-      trigger?: HookTrigger | 'worktree.setup' | 'worktree.teardown'; // set when a hook, a new worktree's setup or an archived one's teardown ran it, absent for a chip or tb run
+      trigger?: 'turn.end' | 'worktree.setup' | 'worktree.teardown'; // set when a plugin's check, a new worktree's setup or an archived one's teardown ran it, absent for a chip or tb run
     }
   // Mike edited the message at fromSeq (docs/protocol/threads.md, "Editing a
   // message"): fromSeq..toSeq are gone from the conversation. Outside any turn.
@@ -1031,14 +1086,27 @@ export type NeedsWho = 'you' | 'nothing';
 // (suggested, an index into options) marked; he can always write his own.
 // optionNotes: with one reply, what each option does if Mike picks it, in
 // the options' order ("" for none); the card draws them under the labels.
-export type Ask = { action: string; taskId?: string; where?: string; reply?: string; why?: string; options?: string[]; optionNotes?: string[]; suggested?: number; links?: AskLink[] };
+export type Ask = { action: string; where?: string; reply?: string; why?: string; options?: string[]; optionNotes?: string[]; suggested?: number; links?: AskLink[]; rule?: AskRule };
+// A rule ask's change in parts (rule-cards.ts), for an app that draws it in
+// a block of its own rather than as the ask's words, which say the same:
+// the question, the rule line taken out and the lines put in. Each is drawn
+// as plain text, never Markdown. Only the runner makes one. It goes to the
+// backend too (API 150), for another Mac; the phone and the website still
+// draw the words.
+export type AskRule = { title: string; remove?: string[]; add?: string[] };
 // Somewhere to go to do or judge an ask: a web page, or a file or folder
 // on this Mac (an absolute or ~ path). The app shows each as a button.
 export type AskLink = { title: string; url: string };
 // Which of the open card's asks a message answers, and how, so the app
 // can show the answers as answers rather than as text Mike wrote. The
 // agent only ever sees the message's text.
-export type AskAnswer = { action: string; answer: string };
+// `rule`: the parts of a rule card the app drew in place of its words, as
+// sent with the answer (threads.send), so the runner can check them against
+// the proposal before the answer does anything. `extras`: the app drew more
+// of the ask than its words (or parts) and buttons (a reason, a note under a
+// button, a link), which a rule card has none of. Neither is stored with the message.
+// `options`: the buttons it drew for the ask.
+export type AskAnswer = { action: string; answer: string; options?: string[]; rule?: AskRule; extras?: true };
 export type OpenAsk = Ask & { ticked?: true };
 
 export type PersistedEvent = Envelope & EventBody;
@@ -1086,6 +1154,11 @@ export type Schedule = {
   check?: string;
   // How long the check may take, in seconds (at most 300); absent, 60.
   checkTimeoutSecs?: number;
+  // Only for one that messages the thread that booked it: the work that
+  // thread started outside its CLI and is waiting on, in a few words ("the
+  // YouTube upload"). The thread is under Running until then, not
+  // Hibernating (docs/protocol/needs-you.md, "Wait state").
+  waitingFor?: string;
   paused: boolean;
   createdAt: string;
   updatedAt: string;
@@ -1107,6 +1180,17 @@ export type Schedule = {
 // itself (the resume after a restart), or a schedule (schedules.ts).
 // How a message one thread's agent sends another starts (threadbear-mcp.ts).
 // The app parses it into a card; the runner knows it isn't from Mike.
+// The Done card's "Start it in a new thread" (threads.carryOn,
+// docs/protocol/connection.md): the backend API that carries it to another
+// runner (a `create` with `carryOn`, and phone:carryOn), its refusal when the
+// row isn't on the card any more, and the longest row text a command takes.
+export const CARRY_ON_API_VERSION = 166;
+export const CARRY_ON_GONE = "That follow-up isn't on the card any more.";
+// A follow-up's thread still on a draining runner: refused as `busy` until it
+// has moved (round-two review, 21 Dec 2026), here, on a forward and from a phone.
+export const CARRY_ON_MOVING = "This thread is moving to the updated runner. Try again in a moment.";
+export const CARRY_ON_TEXT_MAX = 2000;
+
 export const AGENT_MESSAGE_PREFIX = '[Sent by the agent in the thread ';
 // How the `then` of a thread's own move_thread starts: the agent's note to
 // itself for after the move, which the app also draws as a card.

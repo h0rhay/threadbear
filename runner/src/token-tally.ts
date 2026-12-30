@@ -2,11 +2,14 @@
 // charts (docs/protocol/settings.md, "Usage history"). Read from the CLIs' own
 // transcripts, so turns run outside Threadbear count too: Claude's
 // <configDir>/projects/**/*.jsonl, Codex's <configDir>/sessions and
-// archived_sessions, and OpenCode's $XDG_DATA_HOME/opencode/opencode.db
-// (read-only, assistant steps' tokens, model and estimated USD cost only).
+// archived_sessions, OpenCode's $XDG_DATA_HOME/opencode/opencode.db
+// (read-only, assistant steps' tokens, model and estimated USD cost only),
+// Grok's sessions' usage.json and Antigravity's conversation files
+// (token-tally-acp.ts).
 // Only what's new since the last look is read, and the hourly totals and
 // where it got to in each file are kept in <data dir>/token-tally.json, so a
-// restart doesn't read everything again. The Claude and Codex parsing follows
+// restart doesn't read everything again. Hours too old for it move to
+// token-history.json, for good (token-history.ts). The Claude and Codex parsing follows
 // Token Stats' (mikerosoft-tools/token-stats, UsageParsers.swift) so the two
 // agree.
 import fs from 'node:fs';
@@ -18,13 +21,15 @@ import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
 import crypto from 'node:crypto';
 import { readJsonSync } from './fsutil.ts';
+import { TokenHistory } from './token-history.ts';
+import { agyConversationFiles, grokUsageFiles, readAgyCalls, readGrokUsage, type Spent, type TallyFileStat } from './token-tally-acp.ts';
 
 export const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
-// How far back a file nobody has read yet is worth reading: the Usage
-// panel's longest range, 90 days.
+// How far back a file nobody has read yet is worth reading.
 const FIRST_READ_DAYS = 91;
-// Hours older than this are dropped. A token-tally.json kept for fewer days
+// Hours older than this move to token-history.json, and no line older than
+// this is counted again, so none can be counted twice. A token-tally.json kept for fewer days
 // (15 before 9 Dec 2026) is read again from scratch, as its cursors are past
 // the lines it left out.
 const KEEP_DAYS = 92;
@@ -80,7 +85,9 @@ type Cursor = {
   account: string;
   size: number;
   mtimeMs: number;
-  offset: number; // the end of the last whole line read
+  // The end of the last whole line read. Grok: the last turn counted.
+  // Antigravity: the next row to read.
+  offset: number;
   // Claude: the newest message ids, with what each has counted so far and
   // the hour it went into.
   ids?: [string, number, ...Counts][];
@@ -131,6 +138,7 @@ export class TokenTally {
   private passing?: Promise<void>;
   private savedAt = 0;
   private dirty = false;
+  private readonly history: TokenHistory;
   private saving: Promise<void> = Promise.resolve();
 
   constructor(o: { dataDir: string; clock: Clock; log: Logger; accounts: () => TallyAccount[]; opencodeDb?: string }) {
@@ -165,6 +173,9 @@ export class TokenTally {
         this.opencodeCursor = saved.opencode;
       }
     }
+    // After the tally: a runner handing over writes them the other way round,
+    // so an hour is always in one of the two.
+    this.history = new TokenHistory(o.dataDir, o.log);
   }
 
   start(): void {
@@ -194,21 +205,32 @@ export class TokenTally {
 
   // The hours since `since`, per account, oldest first.
   rows(since: number): { accountId: string; hours: HourRow[] }[] {
-    const out: { accountId: string; hours: HourRow[] }[] = [];
-    for (const [accountId, m] of this.hours) {
-      const hours = [...m.entries()]
-        .filter(([start]) => start + HOUR_MS > since)
-        .sort((a, b) => a[0] - b[0])
-        .map(([start, c]) => [start, ...c] as HourRow);
-      out.push({ accountId, hours });
+    const all = new Map([...this.hours].map(([id, m]) => [id, new Map([...m].map(([start, c]) => [start, [start, ...c] as HourRow]))]));
+    for (const [id, rows] of this.history.hourRows()) {
+      for (const r of rows) {
+        if (r[0] + HOUR_MS <= since) continue;
+        let m = all.get(id);
+        if (!m) all.set(id, (m = new Map()));
+        if (!m.has(r[0])) m.set(r[0], r);
+      }
     }
-    return out;
+    return [...all].map(([accountId, m]) => ({ accountId, hours: [...m.values()].filter(([start]) => start + HOUR_MS > since).sort((a, b) => a[0] - b[0]) }));
   }
 
   // Hourly API spend by upstream provider and model since `since`, oldest first.
   spendRows(since: number): { accountId: string; hours: SpendRow[] }[] {
     const out: { accountId: string; hours: SpendRow[] }[] = [];
-    for (const [accountId, m] of this.spend) {
+    const all = new Map([...this.spend].map(([id, m]) => [id, new Map(m)]));
+    for (const [id, rows] of this.history.spendRows()) {
+      for (const [hour, provider, model, cost, tokens] of rows) {
+        if (hour + HOUR_MS <= since) continue;
+        let m = all.get(id);
+        if (!m) all.set(id, (m = new Map()));
+        const key = spendKey(hour, provider, model);
+        if (!m.has(key)) m.set(key, { hour, provider, model, cost, tokens });
+      }
+    }
+    for (const [accountId, m] of all) {
       const hours = [...m.values()]
         .filter((b) => b.hour + HOUR_MS > since && (b.cost > 0 || b.tokens > 0))
         .sort((a, b) => a.hour - b.hour || a.provider.localeCompare(b.provider) || a.model.localeCompare(b.model))
@@ -257,7 +279,28 @@ export class TokenTally {
         if (this.stopped) return;
         continue;
       }
-      // The other ACP agents keep no transcripts in a form this can read.
+      if (account.provider === 'grok' || account.provider === 'antigravity') {
+        const grok = account.provider === 'grok';
+        // `agy` keeps its conversations beside the ACP server's.
+        const roots = grok ? [path.join(account.configDir, 'sessions')] : [path.join(account.configDir, 'conversations'), path.join(path.dirname(account.configDir), 'antigravity-cli', 'conversations')];
+        for (const root of roots) {
+          let real: string;
+          try {
+            real = await fs.promises.realpath(root);
+          } catch {
+            continue; // not there
+          }
+          if (seenRoots.has(real)) continue;
+          seenRoots.add(real);
+          for await (const file of grok ? grokUsageFiles(real) : agyConversationFiles(real)) {
+            if (this.stopped) return;
+            await this.readAcpFile(account, file, firstCutoff, keepFrom);
+            if (this.dirty && this.clock.now() - this.savedAt >= SAVE_EVERY_MS) this.save();
+          }
+        }
+        continue;
+      }
+      // Cursor keeps no transcripts in a form this can read.
       if (account.provider !== 'claude' && account.provider !== 'codex') continue;
       const roots =
         account.provider === 'codex'
@@ -329,6 +372,36 @@ export class TokenTally {
     cursor.size = file.size;
     cursor.mtimeMs = file.mtimeMs;
     this.cursors.set(key, cursor);
+    this.dirty = true;
+  }
+
+  // A Grok session's usage.json or an Antigravity conversation: what its
+  // turns spent since the last look.
+  private async readAcpFile(account: TallyAccount, file: TallyFileStat, firstCutoff: number, keepFrom: number): Promise<void> {
+    let c = this.cursors.get(file.path);
+    if (c && c.size === file.size && c.mtimeMs === file.mtimeMs) return;
+    if (!c && file.mtimeMs < firstCutoff) return;
+    if (!c || c.account !== account.id) c = { account: account.id, size: 0, mtimeMs: 0, offset: 0 };
+    let spent: Spent[];
+    if (account.provider === 'grok') {
+      const read = readGrokUsage(file.path, c.offset);
+      if (!read) return; // half written: next time
+      spent = read.turns;
+      c.offset = read.upTo;
+    } else {
+      // Against the wall clock, as mtimes are.
+      const read = await readAgyCalls(file.path, c.offset, Date.now() - file.mtimeMs > IDS_QUIET_MS, file.wal);
+      // Not a conversation, or damaged: left alone until it changes.
+      spent = read?.calls ?? [];
+      if (read) c.offset = read.next;
+    }
+    for (const s of spent) {
+      if (s.at < keepFrom) continue;
+      this.addTo(account.id, Math.floor(s.at / HOUR_MS) * HOUR_MS, s.counts);
+    }
+    c.size = file.size;
+    c.mtimeMs = file.mtimeMs;
+    this.cursors.set(file.path, c);
     this.dirty = true;
   }
 
@@ -514,7 +587,23 @@ export class TokenTally {
     }
   }
 
+  // Hours too old for the tally go to the history, and leave here once
+  // they're safely there.
   private prune(keepFrom: number): void {
+    // Handed over: the new runner moves them.
+    if (!this.writes) return;
+    const oldHours = new Map<string, HourRow[]>();
+    for (const [id, m] of this.hours) {
+      const rows = [...m].filter(([hour]) => hour + HOUR_MS <= keepFrom).map(([hour, c]) => [hour, ...c] as HourRow);
+      if (rows.length) oldHours.set(id, rows);
+    }
+    const oldSpend = new Map<string, SpendRow[]>();
+    for (const [id, m] of this.spend) {
+      const rows = [...m.values()].filter((b) => b.hour + HOUR_MS <= keepFrom).map((b) => [b.hour, b.provider, b.model, round6(b.cost), b.tokens] as SpendRow);
+      if (rows.length) oldSpend.set(id, rows);
+    }
+    if (!oldHours.size && !oldSpend.size) return;
+    if (!this.history.keep(oldHours, oldSpend)) return;
     for (const [id, m] of this.hours) {
       for (const hour of m.keys()) {
         if (hour + HOUR_MS <= keepFrom) {

@@ -316,9 +316,19 @@ rest, and `tb <command> --help` explains one.
   `node --test` runs. Discovery fixtures supply their own `userHome` and
   `pathEnv`, so installed CLIs on the check host cannot add accounts.
 - What `./check.sh` runs: `--quick` is the runner's typecheck and unit tests
-  (about a minute), and the GPUI port's core and client tests and a `cargo
-  check` of the GPUI app when `desktop/` changed; the full run adds a
-  `cargo check` of the whole workspace. It lints the code files a landing changed (everything
+  (about a minute), and when `desktop/` changed the GPUI port's core and
+  client tests, Clippy over the whole workspace and a `cargo check` of the
+  GPUI app, with automation and as it's installed. The full run does the
+  same, and finishes the unit tests rather than stopping at the first file
+  that fails. Either way, when `ios/` changed it
+  runs the iPhone kit's `swift test`, and when something the iPhone app
+  compiles changed (its targets' folders, the project, the local packages)
+  it builds the app for the simulator with `xcodebuild` ("iphone app
+  build": arm64 only, unsigned, no simulator booted, its derived data kept
+  in `~/.cache/threadbear-check/build/iphone-app` on a check host),
+  skipping with a note on a host with no Xcode or no iOS Simulator SDK.
+  Intel Macs skip both iPhone steps because the Convex library requires
+  Apple silicon. The check lints the code files a landing changed (everything
   when the lint setup or packages change) with mikecann-lint
   (`eslint.config.mjs`): fix the cause the message names; old problems are
   exempt in `eslint-suppressions.json`, and a disable comment needs a reason
@@ -355,7 +365,12 @@ rest, and `tb <command> --help` explains one.
   with its reason); one that must stay is added with `node scripts/unused-exports.mjs --update` and
   its reason after a `#` on its line. `--list` shows everything it found. It skips the deploy tests unless something they
   cover changed from main (`--all` runs them anyway). Nothing in it touches
-  the live runner. In `--quick` (tb land's check) the runner's unit tests
+  the live runner. In `--quick` (tb land's check), if any checks through
+  desktop formatting fail, the run reports them before starting runner
+  tests or compiling apps. In a split check each host makes this decision
+  independently, so a Mac build already running can still finish. Full
+  checks, `--all`, `--fresh` and `--only` still work through all their steps.
+  In `--quick` the runner's unit tests
   stop at the first test file that fails, rather than finishing the rest,
   and run that file again alone: if it fails again the step fails there,
   with the files after it not run; if it passes (a test that only fails
@@ -381,8 +396,8 @@ rest, and `tb <command> --help` explains one.
   host can run (`LINUX_STEPS` in check-remote.sh, `check.sh --part linux`)
   go to the cloud box and the rest (`--part mac`) to Tinker
   Desk, at the same time, and it passes only if both halves do. The Mac half
-  also checks the desktop app's macOS build (`desktop macos check`), which
-  the Linux host can't compile. Its output
+  also lints and checks the desktop app's macOS build (`desktop macos lint`,
+  `desktop macos check`), which the Linux host can't compile. Its output
   shows each half's lines marked `[no Mac]` and `[Mac]` as they come, then
   the two merged as one check, `Checking on cloud+tinker-desk`. With only
   one kind of host answering it runs whole as before; a Linux half no Linux
@@ -397,11 +412,33 @@ rest, and `tb <command> --help` explains one.
   `~/.cache/threadbear-check` (longest unused first; any idle three days go
   anyway), so build into those only through `desktop/scripts/remote.sh`.
   A host that stops answering partway is dropped for the
-  next one; if none can be reached it runs here at low priority. `--e2e`
+  next one. If none can be reached, `tb land`'s check and the runner's
+  self-update wait and try again later, never running here; a bare
+  `./check.sh` you run yourself falls back to running here at low
+  priority. With no check host set at all, `tb land` checks each landing by
+  itself here, never in a group. `--e2e`
   always runs here, as it needs the claude login. A tool the checks need
   that a host's system lacks (ImageMagick on a Linux box, installed without
   sudo) goes in `~/.cache/threadbear-check/bin` there: a run's PATH has it
   after the system's own folders.
+- The short ssh setup commands in `desktop/scripts/remote.sh` each have a
+  minute. A timeout returns 255 so an installed app can try another host
+  or retry later. If the first folder setup stalls, the automatic app
+  updater first tries `~/.cache/threadbear-check/gpui-update` on that
+  same trusted Mac. A new cache needs 20 GiB free. This keeps the app building
+  if the main cache volume is waiting on a permission prompt. A transfer
+  times out after three minutes without data. The host queue and the build have their usual time to finish.
+  A run waits in the host's queue once: it copies the checkout first, then
+  gives back idle build folders and runs in the same turn. It takes a turn
+  of its own before the copy only with `--try`, or when the host has under
+  3 GiB free or this checkout hasn't run there for days (it says so, and
+  then waits twice).
+- The shared build folders there clear out what old builds left behind twice
+  a day, after a build (`desktop/scripts/shared-cargo/tidy-target.pl`): object
+  files from all but the newest build of each crate, and incremental folders a
+  week old. By hand, only while holding that folder's `shared-<n>.lock`:
+  `tidy-target.pl <target> now`. Not under `taskpolicy -b`, which made it
+  about ten times slower.
 - Tinker Desk's GPUI build folder (`~/.cache/threadbear-check/gpui`) is a
   volume on its external SSD mounted there, not a link (remote.sh refuses
   links on that path). A `--desk` run that sits with no output may be waiting
@@ -520,7 +557,11 @@ are `runner/test/unit/mutate.test.ts`.
   trust, cron and schedule maths, state machines), then the rest of
   `runner/src` by name. A module is only redone when it, the tests run for it,
   or the test files nearest to it change, so each evening carries on where the
-  last stopped. Everything is in `~/.cache/threadbear-check/mutation` there:
+  last stopped. It's the least urgent work on that machine: when a run that goes
+  first is waiting there (a landing's check, the app's update build, the pendant
+  transcriber), it gives up its place in `heavy` within seconds, losing only the
+  mutant it was on, and queues for another turn until 22:30. The report says how
+  often it did. Everything is in `~/.cache/threadbear-check/mutation` there:
   `src/` (its copy of main), `state.json` (every module's results),
   `nights/<date>/mutation.json` (what ran, the score, the new survivors) and
   `night.log`, kept two weeks.
@@ -719,11 +760,15 @@ reason "Updating to main at <short>: <subject>". `launch.mjs`'s crash
 rollback covers a release that doesn't come up.
 
 - With a check host in `runner.json` (`checkHost`/`checkHosts`), the
-  typecheck and unit tests go there through `check.sh --quick`, the same
-  way a thread's checks do, and run on this Mac at low priority only when
-  no host answers. Mike, 9 Nov: six updates that morning each ran the
-  whole unit suite on his M5 for ten minutes. With no check host they run
-  in the clone as before.
+  typecheck and unit tests go there through `check.sh --runner`, the same
+  way a thread's checks do. When no host answers the update waits and
+  tries again later, keeping the release it has: an update nobody is
+  watching never runs the suite on this Mac (the fork-aware council, 20 Dec
+  2026). Mike, 9 Nov: six updates that morning each ran the whole unit
+  suite on his M5 for ten minutes. While it waits, the Updates panel and
+  `tb status` name the hosts it's waiting for and when it gives up
+  (`hostWait`); before 21 Dec they said up to date. With no check host they
+  run in the clone as before.
 - A commit that `tb land` checked on a check host isn't checked a second
   time. Main only moves to a commit a landing's check passed, and that
   check leaves a line in `threadbear-land-times.log`
@@ -756,7 +801,11 @@ rollback covers a release that doesn't come up.
   `update.json` when a rerun is all it takes), watches `tb status` until
   main goes through and archives itself, so Mike only sees it when it needs
   him. One at a time: a failure at a newer commit goes to the open thread.
-  A failed backend deploy does the same. Only when no thread can be started
+  A failed backend deploy does the same. The read that checks each backfill
+  (`migrations:done`) gets one minute. If it times out or gives no usable
+  answer the deploy stops before changing the schema and releases the lock.
+  The updater retries on its next two checks before reporting the failure.
+  Only when no thread can be started
   (a release that doesn't record its checkout) is it a `runner.notice`
   warning instead. Either way `tb status` shows it. The failure is
   kept in `<home>/runner/update.json`, and not tried again until

@@ -48,6 +48,8 @@ async function ownerUpload(s: S, id: string, bytes = 1): Promise<string> {
   return id;
 }
 
+const PAGE = '<meta name="viewport" content="width=1280, height=960"><h1>Live</h1>';
+
 test('relay:queueCommand accepts designReviews and respondReview with validation and reply pictures', async () => {
   const s = await setup();
   const listCmd = await call(s.ctx, relayApi.queueCommand, { key: OWNER, runnerId: MINI, threadId: 'B', kind: 'designReviews', args: {} });
@@ -147,13 +149,14 @@ test('Relay lists, fetches (with local asset caching), and responds to design re
               title: 'Live page',
               image: { path: '/remote/a.png', mediaType: 'image/png' },
               media: { path: '/remote/a.html', mediaType: 'text/html' },
+              note: 'Scroll it.',
               marks: [{ kind: 'circle', box: [0.1, 0.2, 0.3, 0.4], note: 'Tighter gap', ink: 'yellow' }],
             },
           ],
         },
       ],
     };
-    const dto = phoneReview(sourceReview, new Set(), new Set([htmlSrc]));
+    const dto = phoneReview(sourceReview, new Set(), new Set([htmlSrc]), true);
     const queued: { kind: string; args: Record<string, unknown> }[] = [];
     const downloaded: string[] = [];
     let imageReads = 0;
@@ -165,7 +168,7 @@ test('Relay lists, fetches (with local asset caching), and responds to design re
         upload: async () => 'st-reply',
         download: async (url) => {
           downloaded.push(url);
-          return url.includes('html') ? Buffer.from('<h1>Live</h1>') : Buffer.from('PNGDATA');
+          return url.includes('html') ? Buffer.from(PAGE) : Buffer.from('PNGDATA');
         },
         post: async (_kind, fn, args) => {
           if (fn === 'relay:queueCommand') {
@@ -222,12 +225,16 @@ test('Relay lists, fetches (with local asset caching), and responds to design re
     assert.equal(review.id, 'rev-1');
     assert.equal(review.recommended, 'A');
     assert.equal(review.options[0]!.shots![0]!.marks![0]!.note, 'Tighter gap');
+    // A shot's note is on the shot alone, not in the option's words as well.
+    assert.deepEqual([review.options[0]!.note, review.options[0]!.shots![0]!.note], ['Fits on laptops.', 'Scroll it.']);
     const cachedStill = review.options[0]!.image.path;
     const cachedHtml = review.options[0]!.shots![0]!.media!.path;
     assert.ok(cachedStill.startsWith(cacheDir) && cachedStill.endsWith('.png'), cachedStill);
     assert.ok(cachedHtml.startsWith(cacheDir) && cachedHtml.endsWith('.html'), cachedHtml);
     assert.equal(fs.readFileSync(cachedStill, 'utf8'), 'PNGDATA');
-    assert.equal(fs.readFileSync(cachedHtml, 'utf8'), '<h1>Live</h1>');
+    assert.equal(fs.readFileSync(cachedHtml, 'utf8'), PAGE);
+    // The size the page says, which the other runner doesn't send.
+    assert.deepEqual([review.options[0]!.shots![0]!.media!.width, review.options[0]!.shots![0]!.media!.height], [1280, 960]);
     assert.equal(downloaded.length, 2);
 
     // 3. reviews.respond sends picks + reply + picture and returns answered review.
@@ -235,12 +242,14 @@ test('Relay lists, fetches (with local asset caching), and responds to design re
       threadId: 'B',
       reviewId: 'rev-1',
       revision: 3,
-      draft: { pickedIds: ['A'], notes: { A: 'Ship it' }, reply: 'Go with A [Picture 1]', images: [{ path: '/inbox/shot.png', mediaType: 'image/png' }] },
+      draft: { pickedIds: ['A'], notes: { A: 'Ship it' }, reply: 'Go with A [Picture 1]', noneFor: ['Theme'], later: ['Icon'], images: [{ path: '/inbox/shot.png', mediaType: 'image/png' }] },
     })) as { review: DesignReview };
     assert.equal(answered.review.status, 'answered');
     assert.equal(answered.review.revision, 4);
     assert.equal(queued[2]!.kind, 'respondReview');
     assert.deepEqual(queued[2]!.args.images, ['st-reply']);
+    const sent = queued[2]!.args.draft as { noneFor: string[]; later: string[] };
+    assert.deepEqual([sent.noneFor, sent.later], [['Theme'], ['Icon']]);
     assert.deepEqual((queued[2]!.args.draft as { replyImages: number[] }).replyImages, [0]);
   } finally {
     fs.rmSync(cacheDir, { recursive: true, force: true });

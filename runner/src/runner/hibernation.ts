@@ -7,7 +7,7 @@ import type { RunnerPart } from './part.ts';
 import type { PermissionMode, ReviewFinding, ThreadSummary } from '../protocol.ts';
 import { ErrorCode, RpcError, sentByAgent } from '../protocol.ts';
 import { fromMike } from './messages.ts';
-import { LATE_CHECKS_MAX, LATE_CHECK_LOST, SAID_MAX, WAKE_SYSTEM, awayFor, hibernateNote, lateCheckPrompt, lateChecksOf, lateNews, lateSleepMs, lateWait, lateWhy, localWhen, parseWakeTime, readWakeAnswer, topicCheckNews, wakePrompt, type LateWait } from '../wake-when.ts';
+import { LATE_CHECKS_MAX, LATE_CHECK_LOST, SAID_MAX, WAKE_SYSTEM, awayFor, hibernateNote, lateCheckPrompt, lateChecksOf, lateNews, lateSleepMs, lateWait, lateWhy, localWhen, ownWords, parseWakeTime, privateWait, readWakeAnswer, topicCheckNews, UNHEARD_WAIT_MS, wakePrompt, type LateWait } from '../wake-when.ts';
 import type { ThreadState } from '../runner.ts';
 import { NO_WAKE_TIME } from './timings.ts';
 import { parseWhen } from '../when.ts';
@@ -18,6 +18,7 @@ import { NEW_WATCH, inboxStep, type Sleeper } from '../inbox-empty.ts';
 import { sectionOf } from '../wait-state.ts';
 import crypto from 'node:crypto';
 import { providerName } from '../providers.ts';
+import { COUNCIL_ANSWER_CHARS } from '../council.ts';
 import { LAB_REVIEW_REPLY_CHARS, addVerdict, addVerdicts, answerEach, findingLine, panelWake, reviewEdits } from './lab-review.ts';
 import { cutSafely, safeEnd } from '../safe-cut.ts';
 import { above, LEAST, raises, type Authority } from '../threadbear-mcp.ts';
@@ -48,7 +49,7 @@ export const hibernationPart = {
   // the thread comes back and the call fails with why.
   // `by: 'agent'`: its own agent asked (snoozeAfterTurn), waiting for
   // something to happen (WakeWhen.by).
-  async hibernateWhen(this: Runner, params: { threadId: string; said: string; by?: 'agent'; askedBy?: Authority }): Promise<{ thread: ThreadSummary; until?: string; topic?: string; why: string }> {
+  async hibernateWhen(this: Runner, params: { threadId: string; said: string; by?: 'agent'; askedBy?: Authority }): Promise<{ thread: ThreadSummary; until?: string; topic?: string; person?: string; why: string }> {
     const st = this.mustGet(params.threadId);
     const said = params.said.trim();
     if (!said) throw new RpcError(ErrorCode.badParams, 'Say when it should wake.');
@@ -76,20 +77,25 @@ export const hibernationPart = {
       this.log.info('hibernated in words (local)', { threadId: st.rec.id, until: local.until });
       return { thread: this.summary(st), ...local };
     }
+    // A private folder's thread is never sent. Mike's own words alone are,
+    // as he wrote them for this; its agent's come from the thread, so they
+    // are read here (Codex's and Gemini's reviews, 22 Dec 2026).
+    let hidden = this.isThreadPrivate(st.rec);
+    const kept = hidden && by ? privateWait(said, this.clock.now()) : undefined;
     const models = this.models;
-    if (!models) throw new RpcError(ErrorCode.other, 'Model calls are off in this runner.');
+    if (!models && !kept) throw new RpcError(ErrorCode.other, 'Model calls are off in this runner.');
     const gist = this.threadGist(st.rec.id, { recent: 0 });
     // Its agent's own words wake it later (wakeForTopic): kept to the access
     // it had as it wrote them (runner/ceiling.ts).
     if (by) {
-      st.rec.wakeCeiling = { said, ceiling: ceilingMode(leastAuthority(params.askedBy, this.authoritySaved(st.rec.id)).mode) };
+      st.rec.wakeCeiling = { said, ceiling: ceilingMode(leastAuthority(params.askedBy, st.rec.confined ? LEAST : { mode: heldMode(st.rec) }).mode) };
       this.markDirty(st);
     }
     const input = { said, now: this.clock.now(), timeZone, title: st.rec.title, first: gist.first, brief: st.rec.brief?.text, ...(by ? { by } : {}) };
     this.update({ threadId: st.rec.id, snoozedUntil: NO_WAKE_TIME, noted: true }, { thenPark: [{ kind: 'wordsAsked', said, ...(by ? { by } : {}) }] });
     this.markDirty(st);
     const ask = (withThread: boolean) =>
-      models.generate({
+      models!.generate({
         feature: 'wake-when',
         ...(withThread ? { cwd: st.rec.cwd } : {}),
         system: WAKE_SYSTEM,
@@ -97,14 +103,18 @@ export const hibernationPart = {
         maxTokens: 300,
         strong: true,
       });
-    let res = await ask(true);
-    // A private folder's thread isn't sent: his words alone are usually enough.
-    if (!res.ok && res.reason === 'private') res = await ask(false);
-    // Woken, hibernated another way or deleted meanwhile: that wins.
-    if (st.rt.deleted || st.rec.wakeWhen?.pending !== true || st.rec.wakeWhen.said !== said) {
+    let res = kept ? undefined : await ask(!hidden);
+    // Marked private just now.
+    if (res && !res.ok && res.reason === 'private') {
+      hidden = true;
+      res = by ? undefined : await ask(false);
+    }
+    // Woken, hibernated another way or deleted meanwhile: that wins, as does
+    // Mike's own wait with the same words as its agent's.
+    if (st.rt.deleted || st.rec.wakeWhen?.pending !== true || st.rec.wakeWhen.said !== said || st.rec.wakeWhen.by !== by) {
       throw new RpcError(ErrorCode.other, 'The thread was woken or put away again while this was worked out.');
     }
-    const answer = res.ok ? readWakeAnswer(res.value, this.clock.now()) : { error: res.message || `No answer from the model (${res.reason}).` };
+    const answer = !res ? (kept ?? privateWait(said, this.clock.now())) : res.ok ? readWakeAnswer(res.value, this.clock.now()) : { error: res.message || `No answer from the model (${res.reason}).` };
     if ('error' in answer) {
       this.park(st, { kind: 'wordsFailed', said });
       st.rec.updatedAt = this.isoNow();
@@ -114,6 +124,9 @@ export const hibernationPart = {
       if (by) this.recheckStarter(st);
       throw new RpcError(ErrorCode.other, `Couldn't work out when to wake it: ${answer.error}`);
     }
+    // Waiting on a person (wake-when.ts): an agent's always says what for,
+    // as only that gets it a check at its latest time.
+    if (answer.person && by) answer.topic ??= ownWords(said);
     // Back to sleep after a check at its latest time (wakeAtTime). While
     // its checks are counted the wait has a latest time even if the model
     // gives none, so they end with Mike rather than a sleep with no end
@@ -130,26 +143,43 @@ export const hibernationPart = {
         this.markDirty(st);
       }
     }
+    // What may never be heard still wakes it some time.
+    const unheard = hidden && Boolean(answer.topic || answer.person);
+    if ((answer.person || unheard) && !answer.until) answer.until = new Date(this.clock.now() + UNHEARD_WAIT_MS).toISOString();
+    // Mike's own topic is something he talks about, for the librarian to
+    // hear: what a person does isn't one, and only the note says it.
+    const { topic: what, ...rest } = answer;
+    const settled = { ...rest, ...(what && (by || !answer.person) ? { topic: what } : {}) };
     // What it already checked counts only for the same words, from its agent.
-    this.park(st, { kind: 'wordsAnswered', said, ...(answer.until ? { until: answer.until } : {}), ...(answer.topic ? { topic: answer.topic } : {}), ...(by ? { by } : {}) });
-    this.emit(st, { type: 'system.note', text: hibernateNote(answer, said, timeZone, by) });
+    this.park(st, { kind: 'wordsAnswered', said, ...(settled.until ? { until: settled.until } : {}), ...(settled.topic ? { topic: settled.topic } : {}), ...(settled.person ? { person: settled.person } : {}), ...(by ? { by } : {}) });
+    this.emit(st, { type: 'system.note', text: hibernateNote(answer, said, timeZone, by, unheard) });
     this.armSnoozeTimer();
     // Its starter's card counts it as working while it waits to land
     // (loose-ends.ts): its own loose ends may have come in first.
     if (by) this.recheckStarter(st);
-    this.log.info('hibernated in words', { threadId: st.rec.id, until: answer.until, topic: answer.topic });
-    return { thread: this.summary(st), ...answer };
+    this.log.info('hibernated in words', { threadId: st.rec.id, until: settled.until, topic: settled.topic, person: Boolean(settled.person) });
+    return { thread: this.summary(st), ...settled };
+  },
+
+  // Whether nothing of a thread may be shown to a model: its folder is
+  // marked private, or it came from one. A sample isn't.
+  isThreadPrivate(this: Runner, rec: ThreadState['rec']): boolean {
+    if (!this.threadPrivate) return Boolean(rec.wasPrivate || this.models?.isPrivateFolder?.(rec.cwd));
+    return this.threadPrivate(rec.sample ? { ...rec, sample: undefined } : rec);
   },
 
   // Threads hibernating until Mike next talks about something, or (`happened`)
   // until something their agent waits for has happened, for the librarian
-  // to listen for.
+  // to listen for. Not a wait on a person, which only the email watcher and
+  // its latest time end, nor one in a private folder: these go in the look
+  // at any other thread, titles and all.
   waitingTopics(this: Runner): { threadId: string; title: string; topic: string; happened?: true }[] {
     const now = this.clock.now();
     const out: { threadId: string; title: string; topic: string; happened?: true }[] = [];
     for (const { rec, rt } of this.threads.values()) {
       const topic = rec.wakeWhen?.topic;
-      if (!topic || rt.deleted || rec.archivedAt || !rec.snoozedUntil || Date.parse(rec.snoozedUntil) <= now) continue;
+      if (!topic || rec.wakeWhen?.person || rt.deleted || rec.archivedAt || !rec.snoozedUntil || Date.parse(rec.snoozedUntil) <= now) continue;
+      if (this.isThreadPrivate(rec)) continue;
       out.push({ threadId: rec.id, title: rec.title, topic, ...(rec.wakeWhen?.by === 'agent' ? { happened: true as const } : {}) });
     }
     return out;
@@ -164,12 +194,12 @@ export const hibernationPart = {
     const st = this.threads.get(threadId);
     const wakeWhen = st?.rec.wakeWhen;
     const topic = wakeWhen?.topic;
-    if (!st || !wakeWhen || !topic || st.rt.deleted || st.rec.archivedAt || threadId === inThreadId || this.bucket(st.rec) !== 'snoozed') return false;
+    if (!st || !wakeWhen || !topic || wakeWhen.person || st.rt.deleted || st.rec.archivedAt || threadId === inThreadId || this.bucket(st.rec) !== 'snoozed') return false;
     // Not the wait the librarian judged: set again while its model ran.
     if (shown && (shown.topic !== topic || shown.happened !== (wakeWhen.by === 'agent'))) return false;
     const where = this.threads.get(inThreadId)?.rec.title;
     if (wakeWhen.by !== 'agent') {
-      this.wake(st, { why: `you talked about ${topic}${where ? ` in "${where}"` : ' in another thread'}` });
+      this.wake(st, { why: `you talked about ${topic}${where ? ` in "${where}"` : ' in another thread'}`, alone: true });
       this.armSnoozeTimer();
       this.log.info('woke for a topic', { threadId, inThreadId, topic });
       return true;
@@ -254,7 +284,7 @@ export const hibernationPart = {
       this.log.error('could not send a woken thread its check', { threadId: rec.id, error: String(e) });
     }
     if (how !== 'started') {
-      rec.forceUnread = true;
+      this.markUnread(rec);
       // The wake left what it had queued for the check's send to start.
       try {
         this.kickQueue(st);
@@ -475,9 +505,10 @@ export const hibernationPart = {
 
   // A turn finished with nothing needed and nothing left running: kept with
   // its reply, then any thread waiting on it hears.
-  markFinished(this: Runner, st: ThreadState, lastText: string | undefined, turnOutside?: string): void {
+  markFinished(this: Runner, st: ThreadState, lastText: string | undefined, turnOutside?: string, completedReview = false): void {
     // A review's findings are the point, so more of them go across.
-    const max = st.rec.reviewOf ? LAB_REVIEW_REPLY_CHARS : WAIT_FOR_REPLY_CHARS;
+    // And a council seat's answer is the whole of what it was asked for.
+    const max = st.rec.reviewOf ? LAB_REVIEW_REPLY_CHARS : st.rec.councilOf ? COUNCIL_ANSWER_CHARS : WAIT_FOR_REPLY_CHARS;
     let reply = lastText?.trim() ?? '';
     if (!reply) {
       try {
@@ -486,9 +517,13 @@ export const hibernationPart = {
         reply = '';
       }
     }
+    const first = st.rec.reviewReminder?.reply;
+    if (this.awaitedReview(st.rec) && typeof first === 'string' && first && first !== reply) {
+      reply = reply ? `${cutSafely(reply, max / 2)}\n\nBefore the reminder:\n${first}` : first;
+    }
     if (reply.length > max) reply = reply.slice(0, safeEnd(reply, max)) + '…';
     const outside = st.rec.outside?.source ?? turnOutside;
-    st.rec.finished = { at: this.isoNow(), ...(reply ? { reply } : {}), ...(outside ? { outside } : {}) };
+    st.rec.finished = { at: this.isoNow(), ...(reply ? { reply } : {}), ...(outside ? { outside } : {}), ...(completedReview && !st.rec.reviewVerdict ? { retryReview: true } : {}) };
     this.markDirty(st);
     this.reconcileWaits();
   },
@@ -532,12 +567,18 @@ export const hibernationPart = {
 
   reconcileWaitsOf(this: Runner, st: ThreadState): void {
     if (st.rt.deleted) return;
+    // A council it asked for, or sits on (runner/council.ts).
+    if (st.rec.council || st.rec.councilOf) this.reconcileCouncil(st);
+    this.kickQueuedCouncil(st);
     this.promoteLegacyReview(st);
     if (st.rec.pendingReview?.length) this.reconcilePendingReview(st);
     const waits = st.rec.waitingOn;
     if (!waits || st.rec.archivedAt || this.bucket(st.rec) !== 'snoozed') return;
     // Review waits are reconciled and delivered through pendingReview above.
     if (waits.every((w) => w.review)) return;
+    // A council's seats wake nobody as they finish: the council reads
+    // their answers itself and ends the wait (reconcileCouncil, above).
+    if (waits.some((w) => w.council)) return;
     for (const w of waits) {
       if (w.done) continue;
       const t = this.threads.get(w.threadId);
@@ -573,9 +614,9 @@ export const hibernationPart = {
     for (const w of waits) {
       if (w.done) {
         // One finished under the release before verdicts were kept here.
-        const t = w.done.how === 'finished' && !w.done.verdict ? this.threads.get(w.threadId) : undefined;
-        if (t?.rec.reviewVerdict) {
-          w.done.verdict = structuredClone(t.rec.reviewVerdict);
+        const t = w.done.how === 'finished' && w.done.verdict === undefined ? this.threads.get(w.threadId) : undefined;
+        if (t) {
+          w.done.verdict = t.rec.reviewVerdict && t.rec.finished?.at === w.done.at ? structuredClone(t.rec.reviewVerdict) : null;
           this.markDirty(st);
         }
         continue;
@@ -587,10 +628,17 @@ export const hibernationPart = {
       // while the others still work (or while the parent finishes a turn)
       // keeps its findings.
       if (fin) {
+        // Only a completed turn is eligible. Reconcile on the new runner
+        // if it took over while the review was still running.
+        if (fin.retryReview && this.draining) continue;
+        if (fin.retryReview && this.retryMissingVerdict(t, fin.reply, fin.outside)) continue;
         const edited = [...reviewEdits(this, t)];
-        w.done = { at: fin.at, how: 'finished', ...(fin.reply ? { reply: fin.reply } : {}), ...(t.rec.reviewVerdict ? { verdict: structuredClone(t.rec.reviewVerdict) } : {}), ...(edited.length ? { edited } : {}), ...(fin.outside ? { outside: fin.outside } : outsideOf(t.rec)) };
+        w.done = { at: fin.at, how: 'finished', ...(fin.reply ? { reply: fin.reply } : {}), verdict: t.rec.reviewVerdict ? structuredClone(t.rec.reviewVerdict) : null, ...(edited.length ? { edited } : {}), ...(fin.outside ? { outside: fin.outside } : outsideOf(t.rec)) };
       } else if (t.rec.archivedAt) {
-        w.done = { at: t.rec.archivedAt, how: 'archived' };
+        const first = t.rec.reviewReminder;
+        w.done = first
+          ? { at: t.rec.archivedAt, how: 'finished', reply: first.reply, verdict: null, ...(first.outside ? { outside: first.outside } : outsideOf(t.rec)) }
+          : { at: t.rec.archivedAt, how: 'archived' };
       } else {
         continue;
       }
@@ -641,16 +689,33 @@ export const hibernationPart = {
       const names = held.map((x) => `"${x.title}"`).join(', ');
       const one = held.length === 1;
       if (placeOf(st.rec).kind === 'snoozed') {
-        this.wake(st, { why: one ? `${names} finished` : 'the threads it was waiting on finished' });
+        this.wake(st, { why: one ? `${names} finished` : 'the threads it was waiting on finished', alone: true });
         this.armSnoozeTimer();
       } else {
-        st.rec.forceUnread = true;
+        this.markUnread(st.rec);
         st.rec.updatedAt = this.isoNow();
         this.markDirty(st);
       }
       this.emit(st, { type: 'system.note', text: `${names} ${one ? 'has' : 'have'} less access than this thread, so what ${one ? 'it' : 'they'} said wasn't passed to this thread's agent without you. Read ${one ? 'it' : 'them'}, and send a message here to carry on.` });
       this.log.info('woke without passing on a reply from a thread with less access', { threadId: st.rec.id, held: held.map((x) => x.threadId) });
       return;
+    }
+    // A backup put away before it finished still owes the original
+    // review's missing verdict. Keep the first reply available, without
+    // giving it to a different reviewer or a thread with more access.
+    const backup = st.rec.labReviewSource?.backup;
+    if (backup && typeof backup.from === 'string') {
+      const w = waits.find(x => x.threadId === backup.to);
+      if (w?.done) {
+        const first = this.threads.get(backup.from)?.rec;
+        const original = first?.reviewOf === st.rec.id && first.lastTurnCompletedSeq === backup.seq;
+        const feedback = original && !first.finished?.outside && !first.reviewReminder?.outside && !first.outside && this.mayTellOf(me, backup.from)
+          ? first.finished?.reply ?? first.reviewReminder?.reply : undefined;
+        const note = `The first reviewer gave no verdict (thread ${backup.from.slice(0, 8)}).`;
+        const latest = w.done.how === 'finished' ? w.done.reply : 'The backup was put away before it finished.';
+        const reply = [note, latest && cutSafely(latest, LAB_REVIEW_REPLY_CHARS / 2), feedback && `Earlier feedback:\n${feedback}`].filter(Boolean).join('\n\n');
+        w.done = { ...w.done, how: 'finished', reply: cutSafely(reply, LAB_REVIEW_REPLY_CHARS), verdict: w.done.verdict ?? null };
+      }
     }
     if (waits.length > 1) return this.deliverPanel(st, waits);
     return this.deliverReview(st, waits[0]);
@@ -672,14 +737,14 @@ export const hibernationPart = {
     return !above(me, them);
   },
 
-  // What a thread's agent is held to as a sender: its saved mode, as
+  // What a thread's agent is held to as a sender: how far it reaches, as
   // send_message goes by (threadbear-mcp.ts, restricted), not the more a
   // running turn may still have after it was lowered (Codex's review of
   // Daybreak finding 111). One not here counts as the least.
   authoritySaved(this: Runner, threadId: string): Authority {
     const st = this.threads.get(threadId);
     if (!st || st.rec.confined) return LEAST;
-    return { mode: heldMode(st.rec) };
+    return { mode: this.reach(st.rec) };
   },
 
   // Whether what a waited-on thread said may go to the waiting thread's
@@ -706,7 +771,7 @@ export const hibernationPart = {
       // Woken for Mike instead, with no turn: he reads them and says what next.
       const names = held.map((x) => `"${x.title}"`).join(', ');
       const one = held.length === 1;
-      this.wake(st, { why: wokeFor(held) });
+      this.wake(st, { why: wokeFor(held), alone: true });
       this.armSnoozeTimer();
       this.emit(st, { type: 'system.note', text: `${names} ${one ? 'has' : 'have'} less access than this thread, so what ${one ? 'it' : 'they'} said wasn't passed to this thread's agent without you. Read ${one ? 'it' : 'them'}, and send a message here to carry on.` });
       this.log.info('woke without passing on a reply from a thread with less access', { threadId: st.rec.id, held: held.map((x) => x.threadId) });
@@ -761,7 +826,7 @@ export const hibernationPart = {
       // Its verdict, numbered into the ledger (lab-review.ts): the agent
       // answers each by id in end_turn, and can't end the turn without.
       const ledger = st.rec.labReview;
-      const added = ledger ? addVerdict(ledger, w.done.verdict ?? reviewer?.rec.reviewVerdict) : [];
+      const added = ledger ? addVerdict(ledger, w.done.verdict ?? undefined) : [];
       if (ledger) this.markDirty(st);
       const round = ledger && ledger.rounds > 1 ? ` (review round ${ledger.rounds})` : '';
       if (ledger && !ledger.unstructured && !added.length) {
@@ -770,14 +835,14 @@ export const hibernationPart = {
         text = `${who} reviewed the change you just made${round} (thread ${id8}). Its findings, numbered:\n\n${added.map(findingLine).join('\n')}\n\nIts reply, with the detail:\n\n${findings}${edits}\n\n` +
           answerEach(added[0].id);
       } else {
-        text = `${who} reviewed the change you just made (thread ${id8}). Its findings:\n\n${findings}${edits}\n\n` +
-          'Check each finding against the code: fix what holds up and run the tests again. In your reply, say briefly what it found, what you fixed, and anything you left and why. If it found nothing, say so in a line and finish as you were.';
+        text = `The review of your change (thread ${id8}) ended with no verdict from ${who}. Its reply:\n\n${findings}${edits}\n\n` +
+          'Check any feedback against the code, fix what holds up and run the tests again. Say that the review was incomplete. Do not report a pass.';
       }
     } else {
       text = `The review of your change (thread ${id8}) ${w.done?.how === 'deleted' ? 'was deleted' : 'was archived'} before it finished, so it wasn't reviewed. Say so in a line in your reply and finish as you were.`;
     }
     if (placeOf(st.rec).kind === 'snoozed') {
-      this.wake(st, { why: `${who} reviewed the change` });
+      this.wake(st, { why: st.rec.labReview?.unstructured ? 'the review ended without a verdict' : `${who} reviewed the change` });
       this.armSnoozeTimer();
     }
     // Checked against its access now (deliverWaits): raised again while it
@@ -799,7 +864,7 @@ export const hibernationPart = {
       const reviewer = this.threads.get(w.threadId);
       const by = ledger?.panel?.find((p) => p.threadId === w.threadId)?.reviewer ?? (reviewer ? providerName(reviewer.rec.provider) : 'A reviewer');
       const reviewed = w.done?.how === 'finished' || w.done?.how === 'met';
-      return { w, reviewer, by, reviewed, verdict: reviewed ? (w.done?.verdict ?? reviewer?.rec.reviewVerdict) : undefined };
+      return { w, reviewer, by, reviewed, verdict: reviewed ? w.done?.verdict ?? undefined : undefined };
     });
     const done = parts.filter((x) => x.reviewed);
     // None came back: the change wasn't reviewed, and the round isn't
@@ -814,6 +879,7 @@ export const hibernationPart = {
         by: x.by,
         threadId: x.w.threadId,
         reviewed: x.reviewed,
+        noVerdict: x.reviewed && !x.verdict,
         reply: x.w.done?.reply,
         // As it was when it finished, kept in case it's gone since.
         edited: !x.reviewed ? [] : Array.isArray(x.w.done?.edited) ? x.w.done.edited : x.reviewer ? [...reviewEdits(this, x.reviewer)] : [],
@@ -823,7 +889,7 @@ export const hibernationPart = {
       leftOut,
     );
     if (placeOf(st.rec).kind === 'snoozed') {
-      this.wake(st, { why: 'the review panel reviewed the change' });
+      this.wake(st, { why: ledger?.unstructured ? 'the review ended without a verdict' : 'the review panel reviewed the change' });
       this.armSnoozeTimer();
     }
     // Checked against its access now (deliverWaits): raised again while it
@@ -896,26 +962,47 @@ export const hibernationPart = {
     return wakesOnStart(placeOf(rec), this.release);
   },
 
+  // Whether a thread whose time has passed sleeps on for now, to be looked at again.
+  sleepsOn(this: Runner, st: ThreadState): boolean {
+    // A check turn starts a CLI: not while main.ts is still starting (its
+    // tools aren't ready, holdWaits), nor on a runner that's handing its
+    // threads over or waiting to restart (the turn belongs to the next one).
+    if ((this.holdWaits || Boolean(this.draining) || Boolean(this.refusing)) && this.checksAtLatest(st)) return true;
+    // Its agent's snooze, while main.ts is starting: not before the
+    // schedules are in, as one booked keeps its wake quiet (wake).
+    if (this.holdWaits && this.agentTimeSnooze(st)) return true;
+    // Waiting on a council held for the handover that brought it here:
+    // its deadline is about to be moved on (reconcileCouncil).
+    return Boolean(st.rec.council?.held && this.parkedOnCouncil(st.rec));
+  },
+
+  // Cloud has done what was asked of it while it slept, in order: whatever is
+  // still over its time wakes, and what slept until it started, if it still does.
+  letSnoozesEnd(this: Runner): void {
+    this.holdSnoozes = false;
+    for (const id of this.heldRestarts) {
+      const st = this.threads.get(id);
+      try {
+        if (st && this.wakesOnStart(st.rec)) this.wake(st, 'restart');
+      } catch (e) {
+        this.log.error("couldn't wake a thread that slept until a restart", { threadId: id, error: String(e) });
+      }
+    }
+    this.heldRestarts.clear();
+    this.armSnoozeTimer();
+  },
+
   armSnoozeTimer(this: Runner): void {
     this.snoozeTimer?.cancel();
     this.snoozeTimer = undefined;
     if (this.stopping || this.draining) return;
     const now = this.clock.now();
     let next = Infinity;
-    // A check turn starts a CLI: not while main.ts is still starting (its
-    // tools aren't ready, holdWaits), nor on a runner that's handing its
-    // threads over or waiting to restart (the turn belongs to the next
-    // one). The thread sleeps on, its time passed, and is looked at again.
-    const noTurns = this.holdWaits || Boolean(this.draining) || Boolean(this.refusing);
     for (const st of this.threads.values()) {
       if (!st.rec.snoozedUntil) continue;
       const t = Date.parse(st.rec.snoozedUntil);
       if (t > now) next = Math.min(next, t);
-      else if (noTurns && this.checksAtLatest(st)) next = Math.min(next, now + 60_000);
-      // Its agent's snooze, while main.ts is starting: not before the
-      // schedules are in, as one booked keeps its wake quiet (wake). Looked
-      // at again once it has started.
-      else if (this.holdWaits && this.agentTimeSnooze(st)) next = Math.min(next, now + 60_000);
+      else if (this.holdSnoozes || this.sleepsOn(st)) next = Math.min(next, now + 60_000);
       else {
         // One thread that can't be woken (its log can't be written) doesn't
         // stop the others' wakes or the timer: it's tried again in an hour.
@@ -961,7 +1048,7 @@ export const hibernationPart = {
       if (!st) return;
       try {
         this.log.info('woke a thread as the inbox emptied', { threadId: st.rec.id });
-        this.wake(st, { why: 'your Inbox emptied' });
+        this.wake(st, { why: 'your Inbox emptied', alone: true });
       } catch (e) {
         // Its log couldn't be written, say: still armed, tried again in a minute.
         this.log.error("couldn't wake a thread as the inbox emptied", { threadId: st.rec.id, error: String(e) });
@@ -990,7 +1077,7 @@ export const hibernationPart = {
     let n = elsewhere;
     for (const st of this.threads.values()) {
       const { rec } = st;
-      if (rec.coordinatorHelperFor || rec.archivedAt || rec.starredAt) continue;
+      if (rec.archivedAt || rec.starredAt) continue;
       const state = st.rt.waitState ?? this.summary(st).waitState;
       if (state && sectionOf(state, false) === 'inbox') n++;
     }
@@ -1037,7 +1124,7 @@ export const hibernationPart = {
       // Before the wake, which may start a message it had queued.
       rec.wakeNews = { text: lateNews(wait, timeZone, now, stopped ? { stopped } : undefined), at, ...withCeiling(this.snoozeCeiling(st, wait)) };
       try {
-        this.wake(st, { why: lateWhy(wait, timeZone, stopped ? { stopped, now } : undefined) });
+        this.wake(st, { why: lateWhy(wait, timeZone, stopped ? { stopped, now } : undefined), alone: true });
       } catch (e) {
         // Not woken (its log can't be written): still asleep, tried again.
         if (had) rec.wakeNews = had;
@@ -1087,7 +1174,12 @@ export const hibernationPart = {
   // inbox with nothing to say why (30 Oct).
   // `check`: wakeToCheck's, for a turn to check: not marked unread (how the
   // turn ends says), and what it had queued starts with the check's send.
-  wake(this: Runner, st: ThreadState, cause: 'time' | 'restart' | { why: string }, check = false): void {
+  // `alone`: no message to its agent follows, so this line is the last thing
+  // in it. A wake by time or a restart always is. Those go to the phones and
+  // other Macs too (`woke`, sync.ts): without it a thread back in the inbox
+  // there still ended "Hibernating until 6:10 pm" (Mike, 22 Dec 2026). The
+  // others have the message's own divider there, saying why.
+  wake(this: Runner, st: ThreadState, cause: 'time' | 'restart' | { why: string; alone?: true }, check = false): void {
     const { rec } = st;
     // Read before the wake ends the sleep: its agent's own plain snooze.
     const agentSnooze = cause === 'time' && this.agentTimeSnooze(st);
@@ -1125,14 +1217,14 @@ export const hibernationPart = {
     const quiet = agentSnooze && !check && this.quietWake(st);
     // Starting "Woke up" is what gives it the bear in the app (RowContent.isWakeNote).
     // One staying under Hibernating gets the line for that instead (sayScheduled).
-    if (!(quiet && this.hibernatesForSchedule(rec.id))) this.emit(st, { type: 'system.note', text });
+    if (!(quiet && this.hibernatesForSchedule(rec.id))) this.emit(st, { type: 'system.note', text, ...((typeof cause === 'string' || cause.alone) && !rec.queue.length ? { woke: true as const } : {}) });
     // Already drawn under Hibernating for its schedule (its time passed
     // while a start held the wake), so no move will say it: said here.
     else if (st.rt.waitState === 'scheduled') queueMicrotask(() => this.sayScheduled(st, true));
     // Its "Woke up" mark, until Mike looks (place.ts, wake).
     this.park(st, { kind: 'wake' });
     if (quiet) st.rec.quietWake = true;
-    else if (!check) st.rec.forceUnread = true;
+    else if (!check) this.markUnread(st.rec);
     st.rec.updatedAt = this.isoNow();
     this.markDirty(st);
     if (!check) this.kickQueue(st);
@@ -1164,17 +1256,27 @@ export const hibernationPart = {
       this.log.warn('a thread move refused', { threadId: st.rec.id, event: e.kind, why: res.reason });
       return false;
     }
-    // A new sleep: why it last woke by itself is old news (wakeAtTime).
-    if (e.kind === 'snooze') delete st.rec.wakeNews;
+    // A new sleep: why it last woke by itself is old news (wakeAtTime), and
+    // this start isn't the one it's until (letSnoozesEnd).
+    if (e.kind === 'snooze') {
+      delete st.rec.wakeNews;
+      this.heldRestarts.delete(st.rec.id);
+    }
     // A quiet wake (wake) lasts until Mike looks, a turn starts (startTurn)
     // or it's put away again: left on a thread hibernated or archived
     // since, it would bring it back unread when its schedule went. Not on
     // a message, which may sit queued or fail to start (the reviews, 25 Nov 2026).
     if (PUT_AWAY_MOVES.has(e.kind)) delete st.rec.quietWake;
+    // Hibernated again or archived: no wait to go back to (mail.ts).
+    if (e.kind === 'snooze') this.sleepAgain(st);
+    else if (e.kind === 'archive') this.dropKeptWait(st);
+    this.mailAgainMoved(st);
     // Put away with the runner's nudge for an unread shell still queued: it
     // would run, stale, whenever the thread next came back (the reviews,
     // 28 Nov 2026).
     if (this.bucket(st.rec) !== 'inbox') this.withdrawNudge(st);
+    // Archived, it waited: Cloud is looked for again (cloud-starts.ts).
+    if (st.rec.cloudStart && !st.rec.archivedAt) queueMicrotask(() => this.onCloudStart?.(st.rec.id));
     return true;
   },
 };

@@ -5,6 +5,7 @@
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use threadbear_core::task_views::BadgeColor;
 
 // The window's zoom (TextZoom in Theme.swift): ⌘= and ⌘- scale everything
 // together, like a browser's zoom. Every point size in the window goes through
@@ -429,8 +430,8 @@ pub mod size {
     pub const HEADER: f32 = 15.;
     pub const COMPOSER: f32 = 15.;
     pub const CHIP: f32 = 13.;
-    /// The send button, and the height of the controls row it sits in.
-    pub const SEND_BUTTON: f32 = 28.;
+    pub const COMPOSER_CONTROLS: f32 = 28.;
+    pub const SEND_BUTTON: f32 = 36.;
     /// A picture's chip among the words (PictureChip.Metrics at 15 pt).
     pub const CHIP_HEIGHT: f32 = 20.;
     /// A picture in the strip over the words (AttachmentThumbnail.size).
@@ -1108,6 +1109,19 @@ pub fn chip_fill(cx: &App) -> Hsla {
     pick(cx, white(0.1), black(0.06))
 }
 
+/// The tab at the front of a PR's pill (pr_pills.rs), in its state's colour,
+/// grey for a draft or until GitHub has said. Deeper than the colours a PR's
+/// mark has on the page, as the mark on it is white.
+pub fn pr_tab(state: Option<threadbear_core::pull_requests::PrState>, cx: &App) -> Hsla {
+    use threadbear_core::pull_requests::PrState;
+    match state {
+        Some(PrState::Open) => pick(cx, rgb_hsla(0x238c43), rgb_hsla(0x1a7f37)),
+        Some(PrState::Merged) => pick(cx, rgb_hsla(0x8957e5), rgb_hsla(0x8250df)),
+        Some(PrState::Closed) => pick(cx, rgb_hsla(0xda3633), rgb_hsla(0xcf222e)),
+        Some(PrState::Draft) | None => pick(cx, rgb_hsla(0x6e7681), rgb_hsla(0x6e7781)),
+    }
+}
+
 /// A composer chip's hover fill (ComposerChip).
 pub fn chip_hover_fill(cx: &App) -> Hsla {
     pick(cx, white(0.07), black(0.05))
@@ -1350,13 +1364,32 @@ pub fn failed_text(cx: &App) -> Hsla {
 }
 
 /// `Theme.needsYou` and NSColor.systemOrange.
-/// The ring round a coordinator's own thread's icon (projects.rs).
-pub fn coordinator_ring(cx: &App) -> Hsla {
-    pick(cx, srgb(0.88, 0.64, 0.35, 1.), srgb(0.72, 0.46, 0.16, 1.))
-}
-
 pub fn needs_you_text(cx: &App) -> Hsla {
     pick(cx, srgb(1., 0.62, 0.04, 1.), srgb(0.7, 0.33, 0., 1.))
+}
+
+/// The blue Tasks badge's, NSColor.systemBlue: fixed, never the accent
+/// (which can be any colour, red or orange included).
+pub fn badge_blue(cx: &App) -> Hsla {
+    pick(cx, rgb_hsla(0x0a84ff), rgb_hsla(0x007aff))
+}
+
+/// A Tasks badge's fill: red and amber as a task row's overdue and due today, and
+/// a fixed blue, not the accent.
+pub fn badge_fill(color: BadgeColor, cx: &App) -> Hsla {
+    match color {
+        BadgeColor::Red => failed_text(cx),
+        BadgeColor::Amber => needs_you_text(cx),
+        BadgeColor::Blue => badge_blue(cx),
+    }
+}
+
+/// The count's colour on that fill.
+pub fn badge_ink(color: BadgeColor) -> Hsla {
+    match color {
+        BadgeColor::Amber => gpui_kit::black(),
+        BadgeColor::Red | BadgeColor::Blue => gpui_kit::white(),
+    }
 }
 
 /// `Theme.errorBackground`: behind a failed turn's message.
@@ -1394,6 +1427,40 @@ pub fn sidebar_selection(cx: &App, active: bool) -> Hsla {
 /// `failed`'s red: they're read, not told apart at a glance.
 pub fn status_failed(cx: &App) -> Hsla {
     pick(cx, rgb_hsla(0xe0457b), rgb_hsla(0xc42a63))
+}
+
+/// A system note's colour, by what it's about (rows/note.rs): its icon, and
+/// the box it opens into. Warnings are amber whatever they're about. Picked
+/// with Mike from mockups on 18 Dec 2026 (purple hibernating, yellow woke,
+/// blue worktree, green login, pink model and speed, grey archive).
+pub fn note_tint(kind: threadbear_core::reducer::NoteKind, warning: bool, cx: &App) -> Hsla {
+    use threadbear_core::reducer::NoteKind as K;
+    if warning {
+        return pick(cx, rgb_hsla(0xffb340), rgb_hsla(0xb06d00));
+    }
+    match kind {
+        K::Hibernate | K::Schedule => pick(cx, rgb_hsla(0xa594ff), rgb_hsla(0x6b5bd6)),
+        K::Wake => pick(cx, rgb_hsla(0xffd04d), rgb_hsla(0xa57c00)),
+        K::Inbox | K::Message => pick(cx, rgb_hsla(0x64b5ff), rgb_hsla(0x1f6fd1)),
+        K::Login => pick(cx, rgb_hsla(0x30d158), rgb_hsla(0x248a3d)),
+        K::Folder | K::Worktree => pick(cx, rgb_hsla(0x4cc9f0), rgb_hsla(0x0b7fa3)),
+        K::Patch => pick(cx, rgb_hsla(0x63e6be), rgb_hsla(0x0f8a6b)),
+        K::Review => pick(cx, rgb_hsla(0x8fb3ff), rgb_hsla(0x3d5fc4)),
+        K::Model => pick(cx, rgb_hsla(0xff6fb5), rgb_hsla(0xc2307a)),
+        K::Outside | K::Lifted => pick(cx, rgb_hsla(0xffa36c), rgb_hsla(0xb35a1f)),
+        K::Network => pick(cx, rgb_hsla(0xffb340), rgb_hsla(0xb06d00)),
+        K::Later
+        | K::Archive
+        | K::Session
+        | K::Compact
+        | K::Resume
+        | K::Clear
+        | K::NewSession
+        | K::Stopped
+        | K::Instructions
+        | K::Saved
+        | K::Other => pick(cx, rgb_hsla(0xa1a1a6), rgb_hsla(0x6e6e73)),
+    }
 }
 
 /// A list row's `warning`: Okabe-Ito's yellow, a darker gold on light.

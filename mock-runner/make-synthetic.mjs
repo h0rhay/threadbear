@@ -234,7 +234,9 @@ function others() {
   // Done: finished, unread, and it said nothing waits on Mike, so it's in
   // the inbox with a tick rather than in Needs you.
   smallThread({ name: 'tidy-imports', title: 'Tidy the imports in the uploader', minutesAgo: 9, unread: true, turns: [
-    { user: 'Tidy the imports in the uploader.', reply: 'Sorted and de-duplicated the imports in all six files. The build and tests pass.', needs: 'nothing', next: ['Turn on the lint rule that sorts imports'], ms: 31_000, cost: 0.04 },
+    { user: 'Tidy the imports in the uploader.', reply: 'Sorted and de-duplicated the imports in all six files. The build and tests pass.', needs: 'nothing',
+      next: ['Turn on the lint rule that sorts imports', 'Run the upload end-to-end test', "Drop lodash and moment from the uploader's package.json now that nothing in it imports them"],
+      ms: 31_000, cost: 0.04 },
   ] });
   smallThread({ name: 'settings-tabs', title: 'Rename the Settings tabs', minutesAgo: 47, turns: [
     { user: 'Rename the Settings tabs to General, Sync and Advanced.', tools: [{ id: 'e', name: 'Edit', kind: 'edit', title: 'Edit ~/dev/photo-sync/Sources/Settings/SettingsView.swift', input: { file_path: `${home}/dev/photo-sync/Sources/Settings/SettingsView.swift`, old_string: 'Tab("Prefs")', new_string: 'Tab("General")' } }], reply: 'Done. The tabs now read **General**, **Sync** and **Advanced**.' },

@@ -1,11 +1,17 @@
 // The Convex mirror (src/sync.ts) against a fake deployment: what it
 // writes, when it coalesces, and how it carries on when Convex is away.
+import { CHECK_MS, CHECKS, KEEP_MS } from '../../src/sprites-scope.ts';
+import { matchAnswers, wireAnswers } from '../../src/runner/messages.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import path from 'node:path';
+import net from 'node:net';
+import { patientConnects } from '../../src/network-cause.ts';
 import { FakeAccounts, FakeAdapter, makeHarness, tick, tmpDir, withCodex } from '../helpers/fakes.ts';
-import { ConvexSync, forBackend, APPROVAL_REASON_API_VERSION, RELAY_CARDS_API_VERSION, ASKED_API_VERSION, LINKS_API_VERSION, PROJECTS_DIFF_API_VERSION, STARS_API_VERSION, NETWORK_WAIT_API_VERSION, OPTION_NOTES_API_VERSION, NEXT_PICK_API_VERSION, MOBILE_PICKER_API_VERSION, BACKEND_API_VERSION, MAC_RUNNER_STATS_API_VERSION, TURNS_API_VERSION, ICONS_API_VERSION, RUNNER_ICON_API_VERSION, SCREEN_API_VERSION, SCREEN_PORT_API_VERSION, SCHEDULES_API_VERSION, SHARE_API_VERSION, WOKE_API_VERSION, STARTED_BY_API_VERSION, SECTIONS_API_VERSION, MODELS_API_VERSION, REPLY_IMAGES_API_VERSION, REPLY_IMAGES_LOOKBACK_MS, REPLY_IMAGES_SCANS_PER_FLUSH, toAccountDoc, PRESENCE_MS, SYNC_COALESCE_MS, HEARTBEAT_MS, SHARED_USAGE_POLL_MS, SYNC_BATCH, ensureRunnerId, toThreadDoc, convexPoster, convexUploader, pictureName, type ThreadDoc } from '../../src/sync.ts';
+import { ConvexSync, forBackend, APPROVAL_REASON_API_VERSION, RELAY_CARDS_API_VERSION, ASKED_API_VERSION, LINKS_API_VERSION, PROJECTS_DIFF_API_VERSION, STARS_API_VERSION, NETWORK_WAIT_API_VERSION, OPTION_NOTES_API_VERSION, NEXT_PICK_API_VERSION, MOBILE_PICKER_API_VERSION, BACKEND_API_VERSION, MAC_RUNNER_STATS_API_VERSION, TURNS_API_VERSION, ICONS_API_VERSION, RUNNER_ICON_API_VERSION, SCHEDULES_API_VERSION, SHARE_API_VERSION, SHARE_PICTURES_API_VERSION, WOKE_API_VERSION, STARTED_BY_API_VERSION, SECTIONS_API_VERSION, MODELS_API_VERSION, REPLY_IMAGES_API_VERSION, REPLY_IMAGES_LOOKBACK_MS, REPLY_IMAGES_SCANS_PER_FLUSH, toAccountDoc, PRESENCE_MS, SYNC_COALESCE_MS, HEARTBEAT_MS, ARRIVING_RETRY_MS, SHARED_USAGE_POLL_MS, SYNC_BATCH, TIDY_API_VERSION, ensureRunnerId, toThreadDoc, ruleAskSent, ASK_RULE_API_VERSION, convexPoster, convexUploader, indexPartTimeoutMs, pictureName, type ThreadDoc } from '../../src/sync.ts';
+import { CloudArrivals } from '../../src/cloud-arrivals.ts';
 import type { ModelChoice, Project, ThreadSummary } from '../../src/protocol.ts';
 import { phoneCommands } from '../../src/handover.ts';
 import { Scheduler, type ScheduleBackend } from '../../src/schedules.ts';
@@ -17,7 +23,8 @@ import { scrubText } from '../../src/redaction.ts';
 import { Scrubber } from '../../src/scrub.ts';
 import { MemoryVault, memoryToolControl, memoryVaultMethods } from '../../src/memory-vault.ts';
 import { ruleProposalHost } from '../../src/rule-cards.ts';
-import { SCRUB_API_VERSION, isConvexCloud, MESSAGE_PICTURES_API_VERSION, MESSAGE_WAKE_REASON_API_VERSION, LOGIN_STATE_API_VERSION, sendFrom } from '../../src/sync.ts';
+import { COUNCIL_BAR_API_VERSION, COUNCIL_POSE_API_VERSION, KEEP_WAITING_API_VERSION, SCRUB_API_VERSION, isConvexCloud, MESSAGE_PICTURES_API_VERSION, MESSAGE_WAKE_REASON_API_VERSION, LOGIN_STATE_API_VERSION, NOTE_CARD_API_VERSION, NOTE_CARD_FULL_API_VERSION, STARTED_THREAD_API_VERSION, sendFrom } from '../../src/sync.ts';
+import { noteCard } from '../../src/note-card.ts';
 import { makePng } from '../helpers/png.ts';
 import { ConvexUseTally } from '../../src/convex-use.ts';
 
@@ -243,6 +250,31 @@ test('view follows hibernate and den; cost is to the cent; working comes from ba
   assert.ok(!('waitingForNetwork' in inbox));
   assert.ok(!('waitingForNetwork' in forBackend(offline, NETWORK_WAIT_API_VERSION - 1, now)));
   assert.equal(forBackend(offline, NETWORK_WAIT_API_VERSION, now), offline);
+  // A running council's stage bar (API 157), and none on an archived thread.
+  const bar = { stage: 'alone' as const, startedAt: '2026-11-03T03:50:00.000Z', canFinish: true as const, models: [{ name: 'Claude', status: 'Claude working alone', pose: 'writing' as const, active: true as const }] };
+  const councilDoc = toThreadDoc({ ...base, council: bar }, 'r', now);
+  assert.deepEqual(councilDoc.council, bar);
+  assert.ok(!('council' in toThreadDoc({ ...base, council: bar, archivedAt: '2026-11-03T03:59:00.000Z' }, 'r', now)));
+  assert.ok(!('council' in forBackend(councilDoc, COUNCIL_BAR_API_VERSION - 1, now)));
+  // Its bears' poses only from API 186: an older validator would refuse the row.
+  const noPoses = forBackend(councilDoc, COUNCIL_POSE_API_VERSION - 1, now).council;
+  assert.deepEqual(noPoses, { ...bar, models: bar.models.map(({ pose: _pose, ...m }) => m) });
+  assert.equal(forBackend(councilDoc, COUNCIL_POSE_API_VERSION, now), councilDoc);
+  // Whose reply woke it, while another Mac may put its wait back (API 173).
+  const woken = toThreadDoc({ ...base, keepWaiting: { id: 'm1', from: 'Priya', app: 'Slack' } }, 'r', now);
+  assert.deepEqual(woken.keepWaiting, { id: 'm1', from: 'Priya', app: 'Slack' });
+  assert.ok(!('keepWaiting' in inbox));
+  assert.ok(!('keepWaiting' in forBackend(woken, KEEP_WAITING_API_VERSION - 1, now)));
+  assert.equal(forBackend(woken, KEEP_WAITING_API_VERSION, now), woken);
+  // And whom one hibernates for, for the waiting card there: a person only,
+  // once the words have been read.
+  const wait = { said: 'until Priya sends the files', topic: 'Priya has sent the files', person: 'Priya to send the files', agent: true as const, watched: true as const };
+  const until = '2026-11-04T03:59:00.000Z';
+  const waits = toThreadDoc({ ...base, snoozedUntil: until, wakeWhen: wait }, 'r', now);
+  assert.deepEqual(waits.wakeWhen, wait);
+  assert.ok(!('wakeWhen' in forBackend(waits, KEEP_WAITING_API_VERSION - 1, now)));
+  assert.equal(forBackend(waits, KEEP_WAITING_API_VERSION, now), waits);
+  for (const t of [{ ...base, wakeWhen: wait }, { ...base, snoozedUntil: until, wakeWhen: { ...wait, person: undefined } }, { ...base, snoozedUntil: until, wakeWhen: { ...wait, pending: true as const } }, { ...base, snoozedUntil: until, archivedAt: until, wakeWhen: wait }]) assert.ok(!('wakeWhen' in toThreadDoc(t, 'r', now)));
   // What each answer does goes up with the card, so a Mac reading this
   // thread through the relay draws rows, not plain buttons (8 Nov).
   const card = toThreadDoc({ ...base, needs: 'you', asksSeq: 50, asks: [
@@ -568,6 +600,20 @@ test('the poster speaks the deployment HTTP API and reports its errors', async (
   await assert.rejects(post('query', 'sync:threadsOf', {}), /HTTP 502/);
 });
 
+test("a search of the archive in Convex may take longer than any other call: it reads for 20 s", async (t) => {
+  const limits: number[] = [];
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => (limits.push(ms), timeout(ms)));
+  const post = convexPoster('https://x.convex.cloud', (async () => ({ ok: true, status: 200, json: async () => ({ status: 'success', value: 1 }) })) as unknown as typeof fetch) as (kind: string, fn: string, args: Record<string, unknown>) => Promise<unknown>;
+  await post('action', 'archive:search', {});
+  await post('action', 'archive:putSegment', {});
+  assert.deepEqual(limits, [40_000, 15_000]);
+  // And so may keeping a cloud runner's keys, which asks Fly about them first.
+  for (const fn of ['cloudHost:setUpCloud', 'cloudHost:renewCloudKeys']) await post('action', fn, {});
+  assert.deepEqual(limits.slice(2), [KEEP_MS, KEEP_MS]);
+  assert.ok(KEEP_MS > CHECKS * CHECK_MS + 20_000);
+});
+
 // Daybreak, 7 Nov: sync took any http:// URL, and every post carries the
 // runner key and thread text (src/secure-url.ts).
 test('sync.url has to be https, or plain http to this Mac; anything else leaves sync off and says why', () => {
@@ -647,6 +693,33 @@ test('the poster keeps safe network cause codes and never retries a failed save'
     return true;
   });
   assert.equal(attempts, 1);
+});
+
+// Ben Whitney's Mac, 27 Dec 2026: Node gives a host's first address 500 ms, on
+// a timer in the runner's own loop, so a longer stall dropped a good connect
+// for an address the computer couldn't reach. The stall has to start in the
+// same step as the connect: a loopback one is through by the next.
+test("a stalled runner doesn't drop a good address for one it can't reach", async () => {
+  const before = net.getDefaultAutoSelectFamilyAttemptTimeout();
+  const server = net.createServer((s) => s.end());
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as net.AddressInfo;
+  const lookup = ((_host: string, _opts: unknown, cb: (e: null, all: { address: string; family: number }[]) => void) => {
+    cb(null, [{ address: '127.0.0.1', family: 4 }, { address: '::1', family: 6 }]);
+    const from = Date.now();
+    while (Date.now() - from < 700);
+  }) as net.LookupFunction;
+  try {
+    patientConnects();
+    await new Promise<void>((resolve, reject) => {
+      const socket = net.connect({ host: 'two-addresses.test', port, lookup, autoSelectFamily: true });
+      socket.once('connect', () => { socket.destroy(); resolve(); });
+      socket.once('error', reject);
+    });
+  } finally {
+    net.setDefaultAutoSelectFamilyAttemptTimeout(before);
+    server.close();
+  }
 });
 
 test('the poster reports aggregate network codes, with bounded traversal and no arbitrary cause text', async () => {
@@ -752,10 +825,34 @@ test('the uploader never follows a redirect with the bytes, nor posts them in th
   assert.equal(fetched, 0);
 });
 
+test("the uploader's statuses as the archive's put reads them (403 and 413 a refusal, 429 later, anything else no answer), and its time limit as given", async () => {
+  const answering = (status: number) => (async () => new Response(status === 200 ? '{"storageId":"st_1"}' : '{}', { status })) as unknown as typeof fetch;
+  const kindOf = async (status: number) => convexUploader(answering(status))('https://x.convex.site/archive/upload?ticket=t', new Uint8Array([1]), 'application/octet-stream').then(
+    (id) => id,
+    (e: { data?: { kind?: string } }) => e.data?.kind ?? 'none',
+  );
+  assert.deepEqual(await Promise.all([200, 403, 413, 429, 400, 500, 502].map(kindOf)), ['st_1', 'tooMany', 'tooMany', 'retryLater', 'none', 'none', 'none']);
+  // A body slower than the limit given is cut off; the same under a longer one goes.
+  const slow = (async (_u: unknown, init: RequestInit) =>
+    new Promise<Response>((resolve, reject) => {
+      const t = setTimeout(() => resolve(new Response('{"storageId":"st_2"}')), 300);
+      init.signal?.addEventListener('abort', () => (clearTimeout(t), reject(init.signal!.reason)));
+    })) as unknown as typeof fetch;
+  await assert.rejects(convexUploader(slow)('https://x.convex.site/u', new Uint8Array([1]), 'application/octet-stream', 50));
+  assert.equal(await convexUploader(slow)('https://x.convex.site/u', new Uint8Array([1]), 'application/octet-stream', 5_000), 'st_2');
+});
+
+test("an index part's time limit scales with its size at 1 Mbit/s, never under the 15 s of any POST", () => {
+  assert.equal(indexPartTimeoutMs(1), 15_000);
+  assert.equal(indexPartTimeoutMs(8 * 1024 * 1024), Math.ceil(8 * 1024 * 1024 * 8 / 1000));
+  assert.ok(indexPartTimeoutMs(8 * 1024 * 1024) > 60_000);
+});
+
 // ------------------------------------------------------------ step 2 and 3
 
 import { BUTTONS_API_VERSION, COMMAND_ATTEMPT_API_VERSION, LOGIN_NOTES_API_VERSION, MESSAGE_CHARS, PLAN_API_VERSION, PLAN_CHARS, toMessageDoc, toolLine, inputSummary, WokeRows, WOKE_BY_API_VERSION, type Command, type MessageDoc } from '../../src/sync.ts';
 import { remoteAllowRefused, remoteCardShowsAll } from '../../src/tools.ts';
+import { useYearTokenHome } from '../../src/year-token.ts';
 import { applyShared, sharedFolders } from '../../src/login-share.ts';
 
 type Fake = { h: ReturnType<typeof makeHarness>; sync: ConvexSync; calls: Call[]; push: (value: unknown) => void; applied: string[]; landed: Call[] };
@@ -766,7 +863,7 @@ type Fake = { h: ReturnType<typeof makeHarness>; sync: ConvexSync; calls: Call[]
 // What the fake deployment's photos were fetched from, across setupFull calls in a test.
 const downloads: string[] = [];
 
-function setupFull(opts: { elsewhereThread?: (threadId: string) => ThreadSummary | undefined; heads?: { threadId: string; lastSeq: number }[]; taken?: Set<string>; failApply?: boolean | 'async'; log?: Logger; apiVersion?: number; hold?: (fn: string, args: Record<string, unknown>) => Promise<void> | undefined; holdDownload?: (url: string) => Promise<void> | undefined; answer?: (fn: string, args: Record<string, unknown>) => unknown; loginsShare?: (logins: { email: unknown; box: unknown }[], sentAt: number) => Promise<unknown> } = {}, h = makeHarness()): Fake {
+function setupFull(opts: { cloudMachineId?: string; threadIsPrivate?: (threadId: string) => boolean; elsewhereThread?: (threadId: string) => ThreadSummary | undefined; arrivingSoon?: (threadId: string) => boolean; heads?: { threadId: string; lastSeq: number }[]; taken?: Set<string>; failApply?: boolean | 'async'; log?: Logger; apiVersion?: number; hold?: (fn: string, args: Record<string, unknown>) => Promise<void> | undefined; holdDownload?: (url: string) => Promise<void> | undefined; answer?: (fn: string, args: Record<string, unknown>) => unknown; loginsShare?: (logins: { email: unknown; box: unknown }[], sentAt: number) => Promise<unknown> } = {}, h = makeHarness()): Fake {
   const calls: Call[] = [];
   // In the order they finish, with hold() keeping some back.
   const landed: Call[] = [];
@@ -803,6 +900,7 @@ function setupFull(opts: { elsewhereThread?: (threadId: string) => ThreadSummary
   const sync = new ConvexSync({
     config: { enabled: true, url: 'https://x.convex.cloud', name: 'TestMac', runnerId: 'r1' },
     key: 'k',
+    cloudMachineId: opts.cloudMachineId,
     home: h.cfg.home,
     download: async (url) => {
       downloads.push(url);
@@ -813,7 +911,10 @@ function setupFull(opts: { elsewhereThread?: (threadId: string) => ThreadSummary
       onNotification: (fn) => h.runner.onNotification(fn),
       list: (i) => h.runner.list(i),
       get: (id) => h.runner.get(id),
+      savedNow: (id) => h.runner.savedNow(id),
+      newsAt: (id) => h.runner.newsAt(id),
       events: (id, o) => h.runner.events(id, o),
+      ...(opts.threadIsPrivate ? { threadIsPrivate: opts.threadIsPrivate } : {}),
       listProjects: () => [{ id: 'p1', title: 'Threadbear', folders: ['/w'], goals: 'g', state: 's', notes: 'n', links: [], createdBy: 'mike', createdAt: '2026-10-27T00:00:00.000Z', updatedAt: '2026-10-27T00:00:00.000Z', threadCount: 1 }],
       listSchedules: () => [{ id: 's1', title: 'Nightly', text: 'go', cron: '0 3 * * *', whenText: 'every day at 3 am', paused: false, createdAt: '2026-10-27T00:00:00.000Z', updatedAt: '2026-10-27T00:00:00.000Z', runs: 2, lastRun: { at: '2026-10-27T03:00:00.000Z', outcome: 'sent', threadId: 't9' } }],
       listAccounts: () => [{ id: 'claude-3', provider: 'claude', title: 'three@example.com', configDir: '/tmp/three', models: [{ id: 'x', title: 'X' }] as never, usage: { windows: [{ kind: 'five_hour', title: '5-hour', remainingPercent: 80.5 }], readAt: '2026-10-27T00:00:00.000Z', source: 'live' } }],
@@ -832,6 +933,15 @@ function setupFull(opts: { elsewhereThread?: (threadId: string) => ThreadSummary
         applied.push(`useReset ${accountId}`);
         return { outcome: 'reset' };
       },
+      ...(opts.cloudMachineId ? {
+        cloud: {
+          prepare: async (p) => (applied.push(`prepare ${JSON.stringify(p)}`), { state: 'working' }),
+          gitHub: async (action) => (applied.push(`github ${action}`), { state: 'idle' }),
+          codex: async (ask) => (applied.push(`codex ${JSON.stringify(ask)}`), { state: 'idle' }),
+          ...((a) => ({ take: a.take.bind(a), thread: a.thread.bind(a) }))(new CloudArrivals({ file: path.join(h.home, 'refused.json'), has: (id) => h.runner.has(id), had: (id, m) => h.runner.hadFromMac(id, m), now: () => 1 })),
+          send: (id, text, images, m) => h.runner.sendFromMac(id, text, images, m),
+        },
+      } : {}),
       loginsSealKey: () => {
         applied.push('sealKey');
         return 'AAAA';
@@ -839,14 +949,6 @@ function setupFull(opts: { elsewhereThread?: (threadId: string) => ThreadSummary
       loginsShare: async (logins, sentAt) => {
         applied.push(`share ${logins.length}`);
         return opts.loginsShare ? opts.loginsShare(logins, sentAt) : { logins: [], removed: [] };
-      },
-      screenSet: async (on, sentAt) => {
-        applied.push(`screenSet ${on} ${typeof sentAt}`);
-        return { state: on ? 'starting' : 'off' };
-      },
-      screenToken: (key) => {
-        applied.push(`screenToken ${key}`);
-        return { box: 'BOX', host: 'studio.example.ts.net', port: 6901 };
       },
       getReview: (id, reviewId) => h.runner.getReview(id, reviewId),
       respondReview: (id, reviewId, revision, draft) => {
@@ -887,13 +989,21 @@ function setupFull(opts: { elsewhereThread?: (threadId: string) => ThreadSummary
         applied.push(`hibernateWhen ${p.threadId} ${p.said}`);
         return h.runner.update({ threadId: p.threadId, snoozedUntil: '2026-11-08T00:00:00.000Z' });
       },
-      markSeen: (id) => {
+      keepWaiting: (id, wake) => {
+        applied.push(`keepWaiting ${id} ${wake}`);
+        return h.runner.keepWaiting(id, wake);
+      },
+      markSeen: (id, by) => {
         applied.push(`markSeen ${id}`);
-        return h.runner.markSeen(id, h.runner.get(id).lastSeq);
+        return h.runner.markSeen(id, h.runner.get(id).lastSeq, by);
       },
       create: (p) => {
         applied.push(`create ${p.text} ${p.origin}${p.model ? ` ${p.model}` : ''}${p.effort ? ` ${p.effort}` : ''}`);
         return phoneCommands(h.runner).create(p);
+      },
+      startFollowUp: (p) => {
+        applied.push(`startFollowUp ${p.threadId} ${p.index} ${p.text} ${p.origin}`);
+        return phoneCommands(h.runner).startFollowUp!(p);
       },
       share: (id, p) => {
         applied.push(`share ${id} ${p.access}${p.newLink ? ' new' : ''}`);
@@ -905,6 +1015,7 @@ function setupFull(opts: { elsewhereThread?: (threadId: string) => ThreadSummary
     clock: h.clock,
     log: opts.log ?? nullLogger,
     ...(opts.elsewhereThread ? { elsewhereThread: opts.elsewhereThread } : {}),
+    ...(opts.arrivingSoon ? { arrivingSoon: opts.arrivingSoon } : {}),
     post,
     subscriber,
     secretBox: h.runner.secrets,
@@ -1416,6 +1527,86 @@ test('commands: a create from the phone can name its model and effort; an effort
   assert.deepEqual(applied, ['create one phone haiku high', 'create two phone']);
 });
 
+// A thread the main Mac starts on the cloud runner (docs/protocol/cloud-start.md).
+test('commands: a create under an id the main Mac chose makes one thread however often it is asked, and only on the cloud runner', async () => {
+  const id = '3b241101-e2bb-4255-8caf-4136c566a962';
+  const cloud = setupFull({ cloudMachineId: 'm1' });
+  cloud.sync.start();
+  await cloud.sync.flushNow();
+  const create = (commandId: string, over = {}, cloudOver = {}) => ({ commandId, kind: 'create', args: { text: 'one', cwd: cloud.h.cfg.defaults.cwd, accountId: 'claude-3', from: 'mac', ...over, cloud: { id, messageId: 'q1', note: 'Started on main.', ...cloudOver } }, createdAt: 1 });
+  cloud.push([create('a1'), create('a2')]);
+  await tick(10);
+  cloud.push([create('a3', { text: 'two', cwd: undefined, accountId: undefined }, { messageId: 'q2', notOwner: true }), create('a3b', { text: 'two' }, { messageId: 'q2', notOwner: true })]);
+  await tick(10);
+  assert.equal(cloud.h.runner.list().length, 1);
+  assert.ok(cloud.h.runner.has(id));
+  assert.ok(cloud.h.runner.events(id).events.some((e) => e.type === 'system.note' && e.text === 'Started on main.'));
+  const { rec } = cloud.h.runner.threads.get(id)!;
+  assert.deepEqual(rec.fromMac, ['q1', 'q2']);
+  assert.equal([...cloud.h.runner.events(id).events.filter((e) => e.type === 'user.message'), ...rec.queue].filter((m) => m.text === 'two').length, 1);
+  const ends = cloud.calls.filter((c) => c.fn === 'sync:finishCommand').map((c) => [c.args.ok, c.args.resultThreadId]);
+  assert.deepEqual(ends, [[true, id], [true, id], [true, id], [true, id]]);
+  cloud.push([create('a4', { from: undefined }, { id: '3b241101-e2bb-4255-8caf-4136c566a963' }), create('a5', {}, { id: '3b241101-e2bb-4255-8caf-4136c566a964', ceiling: 'new' }),
+    { commandId: 'c1', kind: 'call', args: { method: 'cloud.prepare', params: { logins: [] }, from: 'mac' }, createdAt: 2 },
+    { commandId: 'c2', kind: 'call', args: { method: 'github.signIn', params: { action: 'start' }, from: 'mac' }, createdAt: 3 },
+    { commandId: 'c3', kind: 'call', args: { method: 'github.signIn', params: { action: 'start' } }, createdAt: 4 },
+    { commandId: 'c4', kind: 'call', args: { method: 'codex.signIn', params: { action: 'start', replaces: id, attempt: 'x' }, from: 'mac' }, createdAt: 5 },
+    { commandId: 'c5', kind: 'call', args: { method: 'codex.signIn', params: { action: 'check' } }, createdAt: 6 }]);
+  await tick(10);
+  assert.equal(cloud.h.runner.list().length, 1, "a phone can't choose an id, and nothing it can't read is run");
+  assert.deepEqual(cloud.applied.filter((a) => /^(prepare|github|codex)/.test(a)), ['prepare {"logins":[]}', 'github start', `codex {"action":"start","replaces":"${id}"}`]);
+
+  const plain = setupFull();
+  plain.sync.start();
+  await plain.sync.flushNow();
+  plain.push([create('b1')]);
+  await tick(10);
+  assert.equal(plain.h.runner.list().length, 0);
+});
+
+// The Done card's "Start it in a new thread" from the phone, the website or
+// another Mac (API 166): a create naming its source thread, run through the
+// same threads.carryOn as the Mac app's, never as a plain create.
+test('commands: a create with carryOn starts the follow-up through threads.carryOn; a stale row, a mismatched or unreadable one, or an agent\'s makes nothing', async () => {
+  const { h, sync, push, applied, calls } = setupFull();
+  sync.start();
+  await sync.flushNow();
+  const t = h.runner.create({ text: 'one', cwd: h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+  const s = session(h, t.id);
+  s.init();
+  s.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e1', name: 'mcp__threadbear__end_turn', kind: 'mcp', title: 'end_turn', input: { needs: 'nothing', next: ['Ship it', 'Check it'] } } });
+  s.out({ kind: 'event', event: { type: 'tool.result', itemId: 'e1', ok: true, text: 'Noted.', truncated: false, images: [] } });
+  s.result('completed');
+  await tick();
+  const count = h.runner.list().length;
+  push([
+    { commandId: 'c1', kind: 'create', threadId: t.id, args: { text: '', carryOn: { threadId: t.id, index: 0, text: 'Ship it' } }, createdAt: 1 },
+    { commandId: 'c2', kind: 'create', threadId: t.id, args: { text: '', carryOn: { threadId: t.id, index: 0, text: 'Check it' } }, createdAt: 2 },
+    { commandId: 'c3', kind: 'create', threadId: t.id, args: { text: '', carryOn: { threadId: 'other-thread', index: 1, text: 'Check it' } }, createdAt: 3 },
+    { commandId: 'c4', kind: 'create', threadId: t.id, args: { text: '', carryOn: { threadId: t.id, index: '1', text: 'Check it' } }, createdAt: 4 },
+    { commandId: 'c5', kind: 'create', threadId: t.id, args: { text: '', by: 'agent', starter: 'abc', carryOn: { threadId: t.id, index: 1, text: 'Check it' }, from: 'mac' }, createdAt: 5 },
+    { commandId: 'c6', kind: 'create', threadId: t.id, args: { text: '', carryOn: { threadId: t.id, index: 1, text: 'Check it' }, from: 'mac' }, createdAt: 6 },
+    // Naming no thread, it isn't bound to the runner that has one.
+    { commandId: 'c7', kind: 'create', args: { text: '', carryOn: { threadId: t.id, index: 1, text: 'Check it' } }, createdAt: 7 },
+  ]);
+  await tick(20);
+  assert.deepEqual(applied.filter((a) => a.startsWith('startFollowUp') || a.startsWith('create')), [`startFollowUp ${t.id} 0 Ship it phone`, `startFollowUp ${t.id} 0 Check it phone`, `startFollowUp ${t.id} 1 Check it undefined`]);
+  const finished = new Map(calls.filter((c) => c.fn === 'sync:finishCommand').map((c) => [c.args.commandId, c.args]));
+  const made = finished.get('c1')!;
+  assert.equal(made.ok, true);
+  assert.equal(typeof made.resultThreadId, 'string');
+  assert.equal(h.events(String(made.resultThreadId)).find((e) => e.type === 'user.message')!.text, `Ship it\n\n(Carried on from "one", thread ${t.id.slice(0, 8)}. Use read_thread on it for the context.)`);
+  assert.equal(h.runner.mustGet(String(made.resultThreadId)).rec.startedBy, undefined);
+  // The phone's message is marked as the phone's, the main Mac's isn't.
+  assert.equal(h.events(String(made.resultThreadId)).find((e) => e.type === 'user.message')!.origin, 'phone');
+  assert.equal(h.events(String(finished.get('c6')!.resultThreadId)).find((e) => e.type === 'user.message')!.origin, undefined);
+  for (const [id, why] of [['c2', /isn't on the card any more/], ['c3', /another thread/], ['c7', /another thread/], ['c4', /couldn't be read/], ['c5', /agent can't/]] as const) {
+    assert.equal(finished.get(id)!.ok, false, id);
+    assert.match(String(finished.get(id)!.note ?? finished.get(id)!.error), why, id);
+  }
+  assert.equal(h.runner.list().length, count + 2);
+});
+
 test('commands: website and iPhone create with only a model id use a login that offers it', async (t) => {
   const claude = new FakeAdapter();
   const codex = new FakeAdapter('codex');
@@ -1498,7 +1689,7 @@ test('commands: a known Opus can start while an iPhone create waits for OpenCode
   assert.equal(h.runner.list().length, 2);
 });
 
-test('an archive command an agent sent (by: "agent") says an agent archived it; one without, the user', async () => {
+test('an archive or unarchive command an agent sent (by: "agent") says an agent did it, and why; one without, the user', async () => {
   const { h, sync, push } = setupFull();
   sync.start();
   await sync.flushNow();
@@ -1518,6 +1709,37 @@ test('an archive command an agent sent (by: "agent") says an agent archived it; 
   assert.equal(h.runner.get(a.id).archivedBy, 'agent');
   assert.notEqual(h.runner.get(b.id).archivedBy, 'agent');
   assert.ok(h.runner.get(b.id).archivedAt);
+  // An agent's unarchive says so too, with which thread did it.
+  push([{ commandId: 'ag3', kind: 'update', threadId: a.id, args: { unarchive: true, by: 'agent', why: 'from "Check-in"' }, createdAt: 3 }]);
+  await tick(10);
+  assert.equal(h.runner.get(a.id).archivedAt, undefined);
+  assert.match((h.runner.events(a.id, {}).events.filter((e) => e.type === 'system.note').at(-1) as { text: string }).text, /^Brought back from the archive by an agent on .+: from "Check-in"\.$/);
+});
+
+// 19 Dec 2026: "Should've shown me" on an archive note's box on the website
+// or a phone (backend API 156) is the Mac's, verdict and all.
+test("an unarchive command with Quiet inbox's shouldHaveShown verdict brings it back and says Quiet inbox shouldn't have hidden it", async () => {
+  const { h, sync, push, applied } = setupFull();
+  sync.start();
+  await sync.flushNow();
+  const t = h.runner.create({ text: 'one', cwd: h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+  const s = session(h, t.id);
+  s.init();
+  s.result('completed');
+  await tick();
+  push([{ commandId: 'w1', kind: 'update', threadId: t.id, args: { archive: true }, createdAt: 1 }]);
+  await tick(10);
+  assert.ok(h.runner.get(t.id).archivedAt);
+  push([{ commandId: 'w2', kind: 'update', threadId: t.id, args: { unarchive: true, verdict: 'shouldHaveShown' }, createdAt: 2 }]);
+  await tick(10);
+  assert.ok(applied.includes(`update {"threadId":"${t.id}","archived":false,"verdict":"shouldHaveShown"}`), applied.join('\n'));
+  assert.equal(h.runner.get(t.id).archivedAt, undefined);
+  assert.match((h.runner.events(t.id, {}).events.filter((e) => e.type === 'system.note').at(-1) as { text: string }).text, /^Brought back from the archive by you on .+: Quiet inbox shouldn't have hidden it\.$/);
+  // An archive's verdict on an unarchive is no verdict at all.
+  push([{ commandId: 'w3', kind: 'update', threadId: t.id, args: { archive: true }, createdAt: 3 }]);
+  push([{ commandId: 'w4', kind: 'update', threadId: t.id, args: { unarchive: true, verdict: 'worked' }, createdAt: 4 }]);
+  await tick(10);
+  assert.ok(applied.includes(`update {"threadId":"${t.id}","archived":false}`), applied.join('\n'));
 });
 
 // 10 Dec 2026: a thread a held-back one on the main Mac started here
@@ -1578,6 +1800,21 @@ test('a send command an agent sent (by: "agent") reaches the runner as not the u
   push([{ commandId: 'as4', kind: 'send', threadId: t.id, args: { text: 'mine', from: 'mac' }, createdAt: 4 }]);
   await tick(10);
   assert.deepEqual(seen[2], {});
+  const his = h.runner.threads.get(t.id)!.rec.lastMikeSeq;
+  // A note from Threadbear's own tools on the main Mac (red-watch, a
+  // check-in: origin "runner", API 138) is this runner's note, with why
+  // it woke the thread, never the user's words or answers.
+  push([{ commandId: 'as5', kind: 'send', threadId: t.id, args: { text: 'CI is red', by: 'runner', wakeReason: 'CI failed', ceiling: 'ask', outside: 'email', answers: [{ action: 'a', answer: 'b' }], from: 'mac' }, createdAt: 5 }]);
+  await tick(10);
+  assert.deepEqual(seen[3], { origin: 'runner', wakeReason: 'CI failed', ceiling: 'ask', outside: 'email' });
+  assert.equal(h.runner.threads.get(t.id)!.rec.lastMikeSeq, his, "not the user's latest message");
+  push([{ commandId: 'as6', kind: 'send', threadId: t.id, args: { text: 'odd', by: 'runner', ceiling: 'root', from: 'mac' }, createdAt: 6 }]);
+  await tick(10);
+  assert.equal(seen.length, 4, "a ceiling it can't read is refused");
+  // Not the main Mac's (the phone's has no `from`): no runner note.
+  push([{ commandId: 'as7', kind: 'send', threadId: t.id, args: { text: 'phone', by: 'runner', wakeReason: 'x' }, createdAt: 7 }]);
+  await tick(10);
+  assert.deepEqual(seen[4], { origin: 'phone' });
 });
 
 // 13 Nov: Continue now on for a Pixel thread at its limit, from the Mac,
@@ -2049,7 +2286,7 @@ test('a message row says which turn it is from, once the backend takes it', asyn
 test("a gone folder's move goes up as a note row, and no other folder note does", () => {
   const at = '2026-11-29T09:00:00.000Z';
   const text = "Moved to the default folder, /home/work: this thread's folder /gone wasn't there.";
-  assert.deepEqual(toMessageDoc('t', { type: 'system.note', seq: 4, ts: at, threadId: 't', text, folder: true } as never), { threadId: 't', seq: 4, role: 'note', text, at });
+  assert.deepEqual(toMessageDoc('t', { type: 'system.note', seq: 4, ts: at, threadId: 't', text, folder: true } as never), { threadId: 't', seq: 4, role: 'note', text, noteCard: { kind: 'folder', warning: true, headline: 'Moved folder', detail: "this thread's folder /gone wasn't there", facts: [{ label: 'Now in', value: '/home/work' }] }, at });
   assert.equal(toMessageDoc('t', { type: 'system.note', seq: 5, ts: at, threadId: 't', text: 'Moved to /x. The session carries on there.' } as never), undefined);
 });
 
@@ -2480,12 +2717,37 @@ test('sharing: the row carries share, "off" included, once the backend takes it'
   const slug = h.runner.get(a.id).share!.slug;
   assert.deepEqual(docs().filter((d) => d.threadId === a.id).at(-1)!.share, { access: 'link', slug });
 
-  // "off" goes up too, so Alex's page for the link keeps its controls.
+  // Whether the pictures go with it, only to a backend that takes that.
+  backend = SHARE_PICTURES_API_VERSION;
+  await sync.stop();
+  sync.start();
+  await tick(20);
+  await sync.flushNow();
+  assert.deepEqual(docs().filter((d) => d.threadId === a.id).at(-1)!.share, { access: 'link', slug, pictures: true });
+  h.runner.share(a.id, { pictures: false });
+  h.clock.advance(SYNC_COALESCE_MS);
+  await tick(20);
+  await sync.flushNow();
+  assert.deepEqual(docs().filter((d) => d.threadId === a.id).at(-1)!.share, { access: 'link', slug, pictures: false });
+
+  // "off" goes up too, so Alex's page for the link keeps its controls, and
+  // without the pictures it stays, until it's said otherwise.
   h.runner.share(a.id, { access: 'off' });
   h.clock.advance(SYNC_COALESCE_MS);
   await tick(20);
   await sync.flushNow();
-  assert.deepEqual(docs().filter((d) => d.threadId === a.id).at(-1)!.share, { access: 'off', slug });
+  assert.deepEqual(docs().filter((d) => d.threadId === a.id).at(-1)!.share, { access: 'off', slug, pictures: false });
+  // A switch pressed on a sheet that hadn't heard: the link stays stopped.
+  assert.equal(h.runner.share(a.id, { pictures: true }).thread.share!.access, 'off');
+  h.runner.share(a.id, { pictures: false });
+  // A release from before it writes `share` afresh: back on this one, they stay out.
+  h.runner.threads.get(a.id)!.rec.share = { access: 'link', slug, updatedAt: '2026-12-28T00:00:00.000Z' };
+  assert.equal(h.runner.get(a.id).share!.pictures, false);
+  // Packed for a move, which has the sharing as it was: refused, not lost.
+  h.runner.threads.get(a.id)!.rt.moving = { moveId: 'm', to: 'r2', toName: 'Mini', state: 'packing' };
+  assert.throws(() => h.runner.share(a.id, { pictures: true }), /moving to another runner/);
+  assert.throws(() => h.runner.share(h.runner.create({ text: 'two', cwd: h.cfg.defaults.cwd, accountId: 'claude-3' }).thread.id, { pictures: false }), /isn't shared/);
+  await sync.stop();
 });
 
 // A PNG's header, enough for the sniffing a shared picture gets.
@@ -2572,12 +2834,81 @@ test('sharing: pictures of a shared thread go to file storage, once each, and go
   await sync.flushNow();
   assert.equal(uploads.length, 1);
 
+  const flush = async () => {
+    h.clock.advance(SYNC_COALESCE_MS);
+    await tick(20);
+    await sync.flushNow();
+  };
+  const drops = () => calls.filter((c) => c.fn === 'sync:dropShareImages').map((c) => c.args);
+  // Sharing it without its pictures drops them, and a new one doesn't go.
+  h.runner.share(t.id, { access: 'link', pictures: false });
+  await flush();
+  assert.deepEqual(drops(), [{ key: 'k', threadId: t.id }]);
+  stored = [];
+  s.text('m2', `Again: ![The chart](${pic})`);
+  await flush();
+  assert.equal(uploads.length, 1);
+  // With them again: both go up.
+  h.runner.share(t.id, { access: 'link', pictures: true });
+  await flush();
+  assert.equal(uploads.length, 3);
+
   // Stopping sharing drops them from the mirror.
   h.runner.share(t.id, { access: 'off' });
-  h.clock.advance(SYNC_COALESCE_MS);
+  await flush();
+  assert.deepEqual(drops(), [{ key: 'k', threadId: t.id }, { key: 'k', threadId: t.id }]);
+});
+
+test("sharing: turning pictures off, or stopping, is written at once, not after the pictures still going up", async () => {
+  const h = makeHarness();
+  const rows: unknown[] = [];
+  const held: (() => void)[] = [];
+  let hold = false;
+  const sync = new ConvexSync({
+    config: { enabled: true, url: 'https://x.convex.cloud', runnerId: 'r1' },
+    key: 'k',
+    runner: h.runner,
+    home: h.cfg.home,
+    version: '0.1.0+test',
+    startedAt: '2026-10-29T00:00:00.000Z',
+    clock: h.clock,
+    log: nullLogger,
+    post: async (_kind, fn, args) => {
+      if (fn === 'sync:heartbeat') return { apiVersion: SHARE_PICTURES_API_VERSION };
+      if (fn === 'sync:upsertThreads') rows.push(...(args.threads as ThreadDoc[]).map((d) => d.share && [d.share.access, d.share.pictures]));
+      if (fn === 'sync:shareImages') return [];
+      if (fn === 'sync:iconUploadUrl') return 'https://upload.example/u';
+      return null;
+    },
+    upload: async () => {
+      if (hold && !held.length) await new Promise<void>((r) => held.push(r));
+      return 'st_1';
+    },
+  });
+  const t = h.runner.create({ text: 'draw it', cwd: h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+  const pic = path.join(paths.media(h.cfg.home, t.id), 'chart.png');
+  fs.mkdirSync(path.dirname(pic), { recursive: true });
+  fs.writeFileSync(pic, pngBytes(32, 16));
+  const s = session(h, t.id);
+  s.init();
+  s.text('m1', `![The chart](${pic})`);
+  s.result('completed');
+  await tick();
+  sync.start();
   await tick(20);
   await sync.flushNow();
-  assert.deepEqual(calls.filter((c) => c.fn === 'sync:dropShareImages').map((c) => c.args), [{ key: 'k', threadId: t.id }]);
+  hold = true;
+  h.runner.share(t.id, { access: 'link' });
+  h.clock.advance(SYNC_COALESCE_MS);
+  await tick(20);
+  assert.equal(held.length, 1, 'the picture is on its way');
+  h.runner.share(t.id, { pictures: false });
+  await tick(20);
+  assert.deepEqual(rows.at(-1), ['link', false]);
+  held.forEach((go) => go());
+  await tick(20);
+  await sync.flushNow();
+  await sync.stop();
 });
 
 test('sharing: a shared thread seen before it comes across in a handover has its pictures sent once it arrives', async () => {
@@ -2673,58 +3004,6 @@ test('schedules: a backend of API 9 gets the scheduler attached, and schedules s
   await f.sync.stop();
 });
 
-// Runner screens (screen.ts): only the main Mac's commands reach this
-// runner's screen, and only fresh.
-test("screen.set and screen.token calls: only the main Mac's reach them, and only fresh", async () => {
-  const { sync, push, applied, calls, h } = setupFull();
-  sync.start();
-  await sync.flushNow();
-  const now = h.clock.now();
-  const KEY = Buffer.alloc(32, 1).toString('base64');
-  push([{ commandId: 'v1', kind: 'call', args: { method: 'screen.set', params: { on: true }, from: 'mac' }, createdAt: now }]);
-  await tick(10);
-  push([{ commandId: 'v2', kind: 'call', args: { method: 'screen.token', params: { key: KEY }, from: 'mac' }, createdAt: now }]);
-  await tick(10);
-  push([{ commandId: 'v3', kind: 'call', args: { method: 'screen.set', params: { on: true } }, createdAt: now }]);
-  await tick(10);
-  push([{ commandId: 'v4', kind: 'call', args: { method: 'screen.token', params: { key: KEY } }, createdAt: now }]);
-  await tick(10);
-  push([{ commandId: 'v5', kind: 'call', args: { method: 'screen.set', params: { on: true }, from: 'mac' }, createdAt: now - 6 * 60_000 }]);
-  await tick(10);
-  assert.deepEqual(applied.filter((a) => a.startsWith('screen')), ['screenSet true number', `screenToken ${KEY}`]);
-  const done = (id: string) => calls.find((c) => c.fn === 'sync:finishCommand' && c.args.commandId === id)!;
-  assert.deepEqual(JSON.parse(String(done('v1').args.result)), { screen: { state: 'starting' } });
-  assert.deepEqual(JSON.parse(String(done('v2').args.result)), { box: 'BOX', host: 'studio.example.ts.net', port: 6901 });
-  for (const id of ['v3', 'v4']) {
-    assert.equal(done(id).args.ok, false);
-    assert.match(String(done(id).args.note), /Only the main Mac/);
-  }
-  assert.match(String(done('v5').args.note), /a while ago/);
-  await sync.stop();
-});
-
-test("the heartbeat carries this Mac's screen once the backend takes it", async () => {
-  let api = SCREEN_API_VERSION - 1;
-  const f = setup({ answer: (fn) => (fn === 'sync:heartbeat' ? { apiVersion: api } : null), extra: { screen: () => ({ state: 'failed', message: 'Tailscale isn\'t running on this Mac.', port: 6901 }) } });
-  f.sync.start();
-  await tick();
-  const beats = () => f.calls.filter((c) => c.fn === 'sync:heartbeat').map((c) => (c.args.runner as { screen?: unknown }).screen);
-  assert.deepEqual(beats(), [undefined], 'not to an older backend, whose validator would refuse it');
-  api = SCREEN_API_VERSION;
-  f.h.clock.advance(HEARTBEAT_MS);
-  await tick();
-  f.h.clock.advance(HEARTBEAT_MS);
-  await tick();
-  assert.deepEqual(beats().at(-1), { state: 'failed', message: "Tailscale isn't running on this Mac." }, 'no port to a backend before it takes one');
-  api = SCREEN_PORT_API_VERSION;
-  f.h.clock.advance(HEARTBEAT_MS);
-  await tick();
-  f.h.clock.advance(HEARTBEAT_MS);
-  await tick();
-  assert.deepEqual(beats().at(-1), { state: 'failed', message: "Tailscale isn't running on this Mac.", port: 6901 });
-  await f.sync.stop();
-});
-
 test('the heartbeat carries the runner icon once the backend takes it', async () => {
   let api = RUNNER_ICON_API_VERSION - 1;
   const f = setup({ config: { icon: 'macmini' }, answer: (fn) => (fn === 'sync:heartbeat' ? { apiVersion: api } : null) });
@@ -2806,13 +3085,13 @@ test("commands: an answer naming its ask in the scrubbed words the phone saw goe
 });
 
 // A runner with the memory vault's rule cards, wired as main.ts does, and its sync.
-function ruleCardSync() {
+function ruleCardSync(opts: Parameters<typeof setupFull>[0] = {}) {
   const vault = new MemoryVault({ dataDir: tmpDir('tb-vault-'), token: 'tok', git: false });
   let methods: ReturnType<typeof memoryVaultMethods> | undefined;
-  const h = makeHarness(undefined, {}, { ruleProposals: ruleProposalHost({ on: () => true, vault, methods: () => methods ?? {} }) });
-  methods = memoryVaultMethods({ vault, on: () => true, ensureImported: () => {}, publish: () => h.runner.syncRuleAsks() });
-  const memory = memoryToolControl({ vault, on: () => true, home: tmpDir('tb-home-'), remoteRunner: () => undefined, proposed: (id, note) => h.runner.noteRuleProposal(id, note) });
-  return { vault, memory, ...setupFull({}, h) };
+  const h = makeHarness(undefined, {}, { ruleProposals: ruleProposalHost({ vault, methods: () => methods ?? {} }) });
+  methods = memoryVaultMethods({ vault, ensureImported: () => {}, publish: () => h.runner.syncRuleAsks() });
+  const memory = memoryToolControl({ vault, home: tmpDir('tb-home-'), remoteRunner: () => undefined, proposed: (id, note) => h.runner.noteRuleProposal(id, note) });
+  return { vault, memory, ...setupFull(opts, h) };
 }
 
 test("commands: a rule card the scrubbing changed can't be added from the phone, and one the phone can't tell apart settles nothing", async () => {
@@ -2833,8 +3112,11 @@ test("commands: a rule card the scrubbing changed can't be added from the phone,
     push([{ commandId: `c${++n}`, kind: 'send', threadId: t.id, args: { text: answers.map((a) => `${a.action}\n${a.answer}`).join('\n\n'), answers }, createdAt: n }]);
     await tick(10);
   };
-  const scrub = new Scrubber({ env: {}, folders: false }).safeText;
+  // A rule card's words as the phone has them: scrubbed as the rule they hold (ruleAskSent).
+  const safe = new Scrubber({ env: {}, folders: false }).safeText;
+  const scrub = (action: string) => safe(ruleAskSent({ action, rule: {} }, safe).action);
   const crew = (title: string) => `Add this rule to the "${title}" project's crew rules: "- Rotate keys."`;
+  assert.equal(scrub(crew('AKIAABCDEFGHIJKLMNOP')), 'Add this rule to the "[REDACTED]" project\'s crew rules: "- Rotate keys."', 'with nothing escaped, as any text is');
 
   memory.proposeRule(me, { scope: 'project', project: 'p_a', rule: 'Rotate keys.' });
   end();
@@ -2865,6 +3147,96 @@ test("commands: a rule card the scrubbing changed can't be added from the phone,
   await phone([{ action: scrub(crew('AKIA1234567890ABCDEF')), answer: 'Skip' }]);
   assert.deepEqual(vault.listProposals().map((p) => p.targetPath), ['projects/p_a/CREW.md']);
   assert.match(s.sent.at(-1)!.text, /The user skipped the rule "- Rotate keys\." on its card/);
+});
+
+test("commands: a rule card's words go up scrubbed as the rule they hold, and a change shown redacted can't be approved from there", async () => {
+  // Neon's review, 18 Dec 2026: the words escape Markdown's characters
+  // (github\_pat\_...), which hid a value from the scrubbing that the parts
+  // beside them went up without, and only the words were checked on a click.
+  const { h, sync, push, vault, memory, calls } = ruleCardSync({ apiVersion: BACKEND_API_VERSION });
+  sync.start();
+  await sync.flushNow();
+  const t = h.runner.create({ text: 'rules', cwd: h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+  const s = session(h, t.id);
+  s.init();
+  const me = { id: t.id, cwd: h.cfg.defaults.cwd, projects: [] };
+  let n = 0;
+  const end = () => {
+    s.out({ kind: 'event', event: { type: 'tool.call', itemId: `e${++n}`, name: 'mcp__threadbear__end_turn', kind: 'mcp', title: 'end_turn', input: { needs: 'nothing' } } });
+    s.result('completed', undefined, undefined, { answered: [...(h.runner.mustGet(t.id).rt.turn?.messages ?? [])] });
+  };
+  const phone = async (answers: { action: string; answer: string }[]) => {
+    push([{ commandId: `c${++n}`, kind: 'send', threadId: t.id, args: { text: answers.map((a) => `${a.action}\n${a.answer}`).join('\n\n'), answers }, createdAt: n }]);
+    await tick(10);
+  };
+  const scrub = new Scrubber({ env: {}, folders: false }).safeText;
+  const key = `github_pat_${'A1b2'.repeat(6)}`;
+  const was = `- Use ${key} for CI.`;
+  const rules = `# Rules\n${was}\n- Other\n`;
+  vault.writeUserRule('global/RULES.md', rules);
+  memory.proposeRule(me, { scope: 'global', replaces: was });
+  end();
+  await tick();
+  const ask = h.runner.get(t.id).asks![0]!;
+  assert.deepEqual(ask.rule, { title: 'Remove this rule from your global rules?', remove: [was] });
+  assert.equal(scrub(ask.action), ask.action, 'escaped, the scrubbing alone misses it');
+  const sent = ruleAskSent(ask, scrub);
+  assert.doesNotMatch(sent.action, /A1b2A1b2/);
+  assert.equal(sent.action, 'Remove this rule from your global rules: "- Use \\[REDACTED\\] for CI."');
+  assert.equal(ruleAskSent({ action: 'Add this rule to your global rules: "- Plain\\."', rule: { title: 'x' } }, scrub).action, 'Add this rule to your global rules: "- Plain\\."', 'one with nothing to hide goes as it is');
+  // What went up: its words and its parts, none with the value.
+  await sync.flushNow();
+  const up = calls.filter((c) => c.fn === 'sync:upsertThreads').flatMap((c) => c.args.threads as ThreadDoc[]).filter((d) => d.asks?.length).at(-1)!;
+  assert.deepEqual(up.asks, [{ action: sent.action, options: ['Remove', 'Skip'], rule: { title: 'Remove this rule from your global rules?', remove: ['- Use [REDACTED] for CI.'] } }]);
+  assert.equal(JSON.stringify(calls).includes('A1b2A1b2'), false);
+  // Remove from the phone, which showed it with the value hidden: refused.
+  await phone([{ action: scrub(sent.action), answer: 'Remove' }]);
+  assert.equal(vault.read('global/RULES.md'), rules);
+  assert.match(s.sent.at(-1)!.text, /picked Remove on the card for taking out the rule .* from the phone or the website, which didn't show all of it .* so nothing was changed/);
+  // And from another Mac, which named the ask's own words but drew its parts with the value hidden.
+  memory.proposeRule(me, { scope: 'global', replaces: was });
+  end();
+  await tick();
+  assert.equal(h.runner.get(t.id).asks?.[0]?.action, ask.action);
+  await phone([{ action: ask.action, answer: 'Remove' }]);
+  assert.equal(vault.read('global/RULES.md'), rules);
+  assert.equal(vault.listProposals().length, 1);
+  assert.match(s.sent.at(-1)!.text, /which didn't show all of it .* so nothing was changed/);
+  // Skip from there still dismisses it.
+  memory.proposeRule(me, { scope: 'global', replaces: was });
+  end();
+  await tick();
+  await phone([{ action: scrub(sent.action), answer: 'Skip' }]);
+  assert.deepEqual(vault.listProposals(), []);
+  assert.equal(vault.read('global/RULES.md'), rules);
+});
+
+test("a rule card's words are scrubbed as the rule they hold on an older backend's row too, and in the message that answers it", () => {
+  // Neon's and Opus's second reviews, 18 Dec 2026: the row lost `rule` before the scrubbing looked for it, and the answer's message repeats the words.
+  const scrub = new Scrubber({ env: {}, folders: false }).safeText;
+  const key = `github_pat_${'A1b2'.repeat(6)}`;
+  const action = `Remove this rule from your global rules: "- Use github\\_pat\\_${'A1b2'.repeat(6)} for CI."`;
+  const ask = { action, options: ['Remove', 'Skip'], rule: { title: 'Remove this rule from your global rules?', remove: [`- Use ${key} for CI.`] } };
+  assert.equal(scrub(action), action, 'escaped, the scrubbing alone misses it');
+  const now = Date.now();
+  const t = { id: 't', title: 'T', cwd: '/w', accountId: 'claude-3', provider: 'claude', permissionMode: 'full', status: 'idle', live: false, needsYou: true, needs: 'you', createdAt: '2026-12-18T01:00:00.000Z', updatedAt: '2026-12-18T01:00:00.000Z', lastActivityAt: '2026-12-18T01:00:00.000Z', preview: 'p', lastSeq: 6, lastSeenSeq: 6, asks: [ask], asksSeq: 6 } as unknown as ThreadSummary;
+  const doc = toThreadDoc(t, 'r', now, undefined, undefined, undefined, scrub);
+  const sent = 'Remove this rule from your global rules: "- Use \\[REDACTED\\] for CI."';
+  assert.equal(doc.asks?.[0]?.action, sent);
+  assert.deepEqual(forBackend(doc, ASK_RULE_API_VERSION - 1, now).asks, [{ action: sent, options: ['Remove', 'Skip'] }]);
+  // His answer on the Mac repeats the ask's words, alone or numbered.
+  for (const text of [`${action}\nSkip`, `1. ${action}\n   Skip\n\n2. Merge it?\n   Yes`]) {
+    const m = toMessageDoc('t', { seq: 7, ts: '2026-12-18T01:00:00.000Z', threadId: 't', type: 'user.message', text, images: [], answers: [{ action, answer: 'Skip' }] } as never, scrub)!;
+    assert.equal(m.text.includes('A1b2A1b2'), false, m.text);
+    assert.ok(m.text.includes(sent));
+    assert.deepEqual(m.answers?.[0], { action: sent, answer: 'Skip' });
+  }
+});
+
+test("a rule card's parts go only to a backend that takes them; an older one gets its words, which say the same", () => {
+  const doc = { threadId: 't', asks: [{ action: 'Remove this rule from your global rules: "- Old"', options: ['Remove', 'Skip'], rule: { title: 'Remove this rule from your global rules?', remove: ['- Old'] } }], asksSeq: 3 } as unknown as ThreadDoc;
+  assert.deepEqual(forBackend(doc, ASK_RULE_API_VERSION, Date.now()).asks, doc.asks);
+  assert.deepEqual(forBackend(doc, ASK_RULE_API_VERSION - 1, Date.now()).asks, [{ action: 'Remove this rule from your global rules: "- Old"', options: ['Remove', 'Skip'] }]);
 });
 
 test('end-of-turn cards: next steps come from the last turn.completed while the thread is idle and done', async () => {
@@ -3052,7 +3424,7 @@ test('a row carries who started it, once the backend takes it', async () => {
 });
 
 // Reply pictures: for any thread, shared or not, once the backend takes them.
-function setupReplyImages(opts: { backend?: number; uploadFails?: () => Error | undefined; pastedPictures?: boolean; home?: string } = {}) {
+function setupReplyImages(opts: { backend?: number; uploadFails?: () => Error | undefined; pastedPictures?: boolean; home?: string; notice?: (level: string, message: string) => void } = {}) {
   const h = makeHarness();
   const dir = tmpDir();
   const png = path.join(dir, 'guide.png');
@@ -3076,6 +3448,7 @@ function setupReplyImages(opts: { backend?: number; uploadFails?: () => Error | 
       clock: h.clock,
       log: nullLogger,
       ...(opts.home ? { home: opts.home } : {}),
+      ...(opts.notice ? { notice: opts.notice } : {}),
       post: async (kind, fn, args) => {
         calls.push({ kind, fn, args });
         if (fn === 'sync:heartbeat') return { apiVersion: opts.backend ?? REPLY_IMAGES_API_VERSION };
@@ -3571,6 +3944,105 @@ test('a picture over the upload allowance waits and goes once the window has pas
   await sync.stop();
 });
 
+test("a picture waiting as this computer's storage in Convex is full says so once, until it goes", async () => {
+  const { convexUploader, retryLater } = await import('../../src/sync.ts');
+  const MB = 1024 * 1024;
+  const refusal = (body: string) => convexUploader((async () => new Response(body, { status: 429 })) as unknown as typeof fetch)('https://x', new Uint8Array(1), 'image/png').then(() => undefined, (e: unknown) => e as Error);
+  const full = await refusal(JSON.stringify({ error: 'full', full: { held: 149 * MB, limit: 150 * MB } }));
+  const hour = await refusal('{"error":"later"}');
+  assert.equal(retryLater(full), true, 'kept, as before');
+  // A backend that says something else there is only taken as "later".
+  for (const odd of ['{"full":true}', '{"full":{"held":"1","limit":2}}', '{"full":null}', 'null', 'nope']) assert.deepEqual((await refusal(odd) as unknown as { data: object }).data, (hour as unknown as { data: object }).data, odd);
+  let refused = full;
+  const notices: string[] = [];
+  const { h, fresh, added, png, thread, settle } = setupReplyImages({ uploadFails: () => refused, notice: (_l, m) => void notices.push(m) });
+  const { t } = thread(`Here: ![Back](${png})`);
+  await tick();
+  const sync = fresh();
+  sync.start();
+  await settle(sync);
+  assert.deepEqual(sync.status().storageFull, { held: 149 * MB, limit: 150 * MB });
+  assert.notEqual(sync.status().state, 'error', 'the rest goes on');
+  // Till then it isn't flushed over and over, its file read each time.
+  const flushes = () => (sync as unknown as { flushRuns: number }).flushRuns;
+  const before = flushes();
+  for (let i = 0; i < 30; i++) {
+    h.clock.advance(2_000);
+    await tick(5);
+  }
+  assert.ok(flushes() - before <= 2, `${flushes() - before} flushes in a minute with nothing to do`);
+  for (let i = 0; i < 3; i++) {
+    h.clock.advance(11 * 60_000);
+    await settle(sync);
+  }
+  assert.equal(notices.length, 1, 'once, not at each try');
+  assert.match(notices[0]!, /the 150 MB it may keep in your Convex is full.*tb runner pictures 500M on your main Mac/);
+  // The hour's allowance in the way too: it still hasn't had room.
+  refused = hour;
+  h.clock.advance(11 * 60_000);
+  await settle(sync);
+  assert.deepEqual(added(), []);
+  assert.ok(sync.status().storageFull);
+  refused = undefined;
+  h.clock.advance(11 * 60_000);
+  await settle(sync);
+  assert.deepEqual(added().map((a) => a.threadId), [t.id]);
+  assert.equal(sync.status().storageFull, undefined);
+  assert.equal(notices.length, 1);
+  await sync.stop();
+});
+
+test("this computer's storage being full is over once no picture waits, its thread deleted", async () => {
+  const full = Object.assign(new Error('full'), { data: { kind: 'retryLater', full: { held: 600 * 1024 * 1024, limit: 150 * 1024 * 1024 } } });
+  const notices: string[] = [];
+  const { h, fresh, png, thread, settle } = setupReplyImages({ uploadFails: () => full, notice: (_l, m) => void notices.push(m) });
+  const { t } = thread(`Here: ![Back](${png})`);
+  await tick();
+  const sync = fresh();
+  sync.start();
+  await settle(sync);
+  assert.match(notices[0]!, /tb runner pictures 1G/, 'over what it keeps, not only the limit');
+  h.runner.delete(t.id);
+  await settle(sync);
+  assert.ok(sync.status().storageFull, 'the pause goes on');
+  // Nothing else is waiting to go up, so only the pause's own timer can say so.
+  h.clock.advance(11 * 60_000);
+  assert.equal(sync.status().storageFull, undefined);
+  await sync.stop();
+});
+
+test('the main Mac says which other computers have no room for pictures, once each', async () => {
+  const MB = 1024 * 1024;
+  const notices: { level: string; message: string }[] = [];
+  let full: unknown = [{ runnerId: 'm', name: 'mac-mini\u001b[2J', held: 1024 * MB, limit: 1024 * MB }, { runnerId: 'n', name: 5, held: 1, limit: 1 }, { runnerId: 'c', name: 'cloud', held: 'x', limit: 1 }];
+  const { h, sync } = setup({ answer: (fn) => (fn === 'sync:heartbeat' ? { apiVersion: BACKEND_API_VERSION, storageFull: full } : null), extra: { notice: (level, message) => void notices.push({ level, message }) } });
+  const minute = async () => {
+    h.clock.advance(60_000);
+    await tick(10);
+  };
+  sync.start();
+  await tick(10);
+  await minute();
+  await minute();
+  assert.deepEqual(sync.status().othersFull, [{ runnerId: 'm', name: 'mac-mini [2J', held: 1024 * MB, limit: 1024 * MB }]);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0]!.message, /New pictures from mac-mini.*the 1 GB it may keep.*tb runner pictures 2G here/);
+  // Renamed: the same computer.
+  full = [{ runnerId: 'm', name: 'studio', held: 1024 * MB, limit: 1024 * MB }];
+  await minute();
+  assert.equal(sync.status().othersFull?.[0]?.name, 'studio');
+  assert.equal(notices.length, 1);
+  // Gone and back the same day: in tb status, not said again.
+  full = undefined;
+  await minute();
+  assert.equal(sync.status().othersFull, undefined);
+  full = [{ runnerId: 'm', name: 'mac-mini\u001b[2J', held: 1024 * MB, limit: 1024 * MB }];
+  await minute();
+  assert.equal(sync.status().othersFull?.length, 1);
+  assert.equal(notices.length, 1);
+  await sync.stop();
+});
+
 test("messages the backend leaves out aren't counted as sent, so they go again", async () => {
   let refuse = true;
   const f = setup({ answer: () => null });
@@ -3711,10 +4183,26 @@ test('a phone answer in scrubbed words reaches the CLI in the real ones', async 
   const comma = `Key ${FAKE_KEY}, prod`;
   internals.pending.set('c', { approvalId: 'b', kind: 'question', questions: [{ question: 'Which?', multiSelect: true, options: [{ label: comma }, { label: 'No' }] }] });
   assert.deepEqual(internals.realAnswers('c', 'b', { 'Which?': 'Key [REDACTED], prod, No' }), { 'Which?': `${comma}, No` });
+  // By number: a phone sends one Convex can't take as a field name that way.
+  internals.pending.set('n', { approvalId: 'd', kind: 'question', questions: [{ question: 'Plain?', multiSelect: false, options: [{ label: 'Yes' }] }, { question: `Line one\nLine two?`, multiSelect: false, options: [{ label }, { label: 'No' }] }] });
+  assert.deepEqual(internals.realAnswers('n', 'd', { 'Plain?': 'Yes', 1: 'The key [REDACTED]' }), { 'Plain?': 'Yes', 'Line one\nLine two?': label });
+  internals.pending.set('d', { approvalId: 'e', kind: 'question', questions: [{ question: '1', multiSelect: false, options: [] }, { question: 'One\nTwo?', multiSelect: false, options: [] }] });
+  assert.deepEqual(internals.realAnswers('d', 'e', { 1: 'first' }), { 1: 'first' }, "a question's own text comes before another's number");
+  internals.pending.set('two', { approvalId: 'f', kind: 'question', questions: ['1', '0', '02'].map((question) => ({ question, multiSelect: false, options: [] })) });
+  for (const sent of [{ 0: 'zero', 1: 'one' }, { '02': 'Skip' }] as Record<string, string>[]) assert.deepEqual(internals.realAnswers('two', 'f', sent), sent);
   // Asked while another card came and took the row (Codex review).
   internals.cardsBehind.set('t', [internals.pending.get('t')]);
   internals.pending.set('t', { approvalId: 'newer', kind: 'approval', title: 'x', options: [] });
   assert.deepEqual(internals.realAnswers('t', 'a', { 'Use [REDACTED] here?': 'The key [REDACTED]', 'Plain?': 'Yes' }), { [q]: label, 'Plain?': 'Yes' });
+});
+
+test("an answer sent for one question is never given to another by its number or header", () => {
+  const ask = (...qs: [string, string?][]) => qs.map(([question, header]) => ({ question, ...(header ? { header } : {}), multiSelect: false, options: [] }));
+  const through = (qs: ReturnType<typeof ask>, picks: Record<string, string>) => matchAnswers(qs, wireAnswers(qs, picks));
+  assert.deepEqual(through(ask(['One\nTwo?'], ['Café?']), { 'One\nTwo?': 'A', 'Café?': 'B' }), { 'One\nTwo?': 'A', 'Café?': 'B' });
+  assert.deepEqual(through(ask(['One\nTwo?'], ['0']), { 'One\nTwo?': 'Yes', 0: 'No' }), { 0: 'No' });
+  assert.deepEqual(matchAnswers(ask(['Café?'], ['Deploy?', 'Café?']), { 'Café?': 'Yes' }), { 'Café?': 'Yes' });
+  assert.deepEqual(matchAnswers(ask(['Deploy?', 'Ship']), { Ship: 'Yes' }), { 'Deploy?': 'Yes' });
 });
 
 test("an archived thread's folder is looked at for its history", async () => {
@@ -3946,8 +4434,7 @@ test("a call's answer is still JSON after scrubbing, whatever a file is called",
 // status, the app's notice, one error in the log), and once tb runner add
 // has put a new key in secrets/convex-key it restarts onto it by itself.
 test('a key the backend turns down is said once, plainly, and a new key on disk restarts the runner onto it', async () => {
-  const rejected = () => Object.assign(new Error('[Request ID: x] Server Error\nUncaught ConvexError: {"kind":"auth","message":"bad runner key"}'), { data: { kind: 'auth', message: 'bad runner key' } });
-  let bad = true;
+  const rejected = () => Object.assign(new Error('[Request ID: x] Server Error\nUncaught ConvexError: {"kind":"auth","message":"bad runner key"}'), { data: { kind: 'auth', message: 'bad runner key' } });  let bad = false;
   let onDisk = 'k';
   const notices: { level: string; message: string }[] = [];
   const restarts: string[] = [];
@@ -3957,9 +4444,10 @@ test('a key the backend turns down is said once, plainly, and a new key on disk 
     fail: () => (bad ? rejected() : undefined),
     answer: (fn) => (fn === 'sync:heartbeat' ? { apiVersion: BACKEND_API_VERSION } : null),
     extra: { log, notice: (level, message) => void notices.push({ level, message }), restart: (reason) => void restarts.push(reason), readKey: () => onDisk },
-  });
-  sync.start();
+  });  sync.start();
   await tick();
+  assert.equal(typeof sync.archiveText(), 'object');
+  bad = true;
   h.clock.advance(HEARTBEAT_MS);
   await tick();
   h.clock.advance(HEARTBEAT_MS);
@@ -3967,6 +4455,7 @@ test('a key the backend turns down is said once, plainly, and a new key on disk 
   const s = sync.status();
   assert.equal(s.state, 'error');
   assert.equal(s.keyRejected, true);
+  assert.equal(sync.archiveText(), undefined, "nothing more is asked of Convex for the archive with it");
   assert.match(s.lastError ?? '', /turned down this runner's key/);
   assert.match(s.lastError ?? '', /tb runner add/);
   assert.equal(notices.length, 1, 'said once, not every minute');
@@ -3983,9 +4472,27 @@ test('a key the backend turns down is said once, plainly, and a new key on disk 
   // The key working again clears it.
   bad = false;
   h.clock.advance(HEARTBEAT_MS);
-  await tick();
-  assert.equal(sync.status().keyRejected, undefined);
+  await tick();  assert.equal(sync.status().keyRejected, undefined);
+  assert.equal(typeof sync.archiveText(), 'object');
   await sync.stop();
+});
+
+test("on a key of its own the archive is told which key, never the key, and why Convex would take nothing: its user's to start, Convex too old, or about to", async () => {
+  for (const [key, byUser, apiVersion, want] of [
+    ['tbr_one', false, BACKEND_API_VERSION, 'notChosen'],
+    ['tbr_one', false, 194, 'notChosen'],
+    ['tbr_one', true, 194, 'tooOld'],
+    ['tbr_two', true, 195, 'soon'],
+    ['k', true, 195, undefined],
+  ] as const) {
+    const { sync } = setup({ answer: (fn) => (fn === 'sync:heartbeat' ? { apiVersion } : null), extra: { key, threadSearch: { here: () => 'shared', byUser: () => byUser } } });
+    sync.start();
+    await tick();
+    const b = sync.archiveText();
+    assert.ok(b && b !== 'tooOld');
+    assert.deepEqual([b.untaken, b.keyId], [want, key === 'k' ? undefined : crypto.createHash('sha256').update(key).digest('hex').slice(0, 16)]);
+    await sync.stop();
+  }
 });
 
 // Moving a runner onto its own key while the main key still works (as
@@ -4315,7 +4822,7 @@ test("commands: a create relayed for another Mac's thread is that thread's, with
   const base = { cwd: h.cfg.defaults.cwd, accountId: 'claude-3', from: 'mac' };
   push([
     { commandId: 'b1', kind: 'create', args: { ...base, text: '[Sent by the agent in the thread abc123 on the main Mac]\n\nPush the tag', permissionMode: 'ask', by: 'agent', starter: 'abc123' }, createdAt: 1 },
-    { commandId: 'b2', kind: 'create', args: { ...base, text: started + 'Rotate keys', permissionMode: 'auto', by: 'agent', starter: 'abc123', outside: 'email' }, createdAt: 2 },
+    { commandId: 'b2', kind: 'create', args: { ...base, text: started + 'Rotate keys', permissionMode: 'auto', by: 'agent', starter: 'abc123', outside: 'email', passedBack: true }, createdAt: 2 },
     { commandId: 'b3', kind: 'create', args: { ...base, text: 'My own words', permissionMode: 'ask' }, createdAt: 3 },
     { commandId: 'b4', kind: 'create', args: { ...base, text: askedHeader({ threadId: 'abc123', runnerName: 'cloud' }) + 'Deploy it', permissionMode: 'auto', by: 'agent', starter: 'abc123' }, createdAt: 4 },
     // His own, pasted with such a first line (the phone's has no `from`),
@@ -4334,11 +4841,18 @@ test("commands: a create relayed for another Mac's thread is that thread's, with
   for (const words of ['Push the tag', 'Rotate keys', 'Deploy it']) {
     const rec = h.store.load(of(words).id)!;
     assert.deepEqual({ kind: rec.startedBy?.kind, threadId: rec.startedBy?.threadId, label: rec.startedBy?.label }, { kind: 'thread', threadId: 'abc123', label: 'Agent' }, words);
-    // Nothing here says its result reaches its starter, so it's never put
-    // away as a finished helper (quiet-inbox.ts).
+    // Its own row in the sidebar, as its starter isn't on this runner.
     assert.equal(rec.detached, true, words);
-    assert.equal(h.runner.helperNobodyTouched(h.runner.threads.get(rec.id)!), false, words);
     assert.equal(first(rec.id).notOwner, true, words);
+  }
+  // Only the one whose replies the main Mac passes back (far-reports.ts,
+  // `passedBack`) is put away as a finished helper (quiet-inbox.ts): the
+  // others' results reach nobody but the user.
+  assert.equal(h.store.load(of('Rotate keys').id)!.startedBy?.passedBack, true);
+  assert.equal(h.runner.helperNobodyTouched(h.runner.threads.get(of('Rotate keys').id)!), true);
+  for (const words of ['Push the tag', 'Deploy it']) {
+    assert.equal(h.store.load(of(words).id)!.startedBy?.passedBack, undefined, words);
+    assert.equal(h.runner.helperNobodyTouched(h.runner.threads.get(of(words).id)!), false, words);
   }
   assert.equal(h.store.load(of('Rotate keys').id)!.outside?.source, 'email', "its starter's hold came with it");
   assert.equal(threads.filter((t) => h.store.load(t.id)!.outside).length, 1);
@@ -4530,6 +5044,34 @@ test('commands: an update with snooze.said hibernates the thread in those words 
   assert.equal(finished[0]!.ok, true);
 });
 
+test('commands: "Not it, keep waiting" from another Mac puts the thread back, or says why it can\'t', async () => {
+  const { h, sync, calls, push, applied } = setupFull();
+  sync.start();
+  await sync.flushNow();
+  const t = h.runner.create({ text: 'hello', cwd: h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+  const s = session(h, t.id);
+  s.init();
+  s.result('completed');
+  await tick();
+  const until = new Date(h.clock.now() + 86_400_000).toISOString();
+  const said = 'until Priya sends the test files';
+  h.runner.update({ threadId: t.id, snoozedUntil: until, noted: true }, { thenPark: [{ kind: 'wordsAsked', said }, { kind: 'wordsAnswered', said, until, person: 'Priya to send the test files' }] });
+  assert.ok(h.runner.wakeForMail(t.id, 'Lunch?', 'Slack', { from: 'Priya', app: 'Slack', text: 'Lunch?' }));
+  const wake = h.runner.get(t.id).keepWaiting!.id;
+  const press = (commandId: string) => push([{ commandId, kind: 'update', threadId: t.id, args: { keepWaiting: wake, from: 'mac' }, createdAt: 1 }]);
+  press('k1');
+  await tick(10);
+  assert.deepEqual(applied, [`keepWaiting ${t.id} ${wake}`]);
+  assert.equal(h.runner.get(t.id).snoozedUntil, until);
+  assert.equal(h.runner.get(t.id).wakeWhen?.person, 'Priya to send the test files');
+  press('k2');
+  await tick(10);
+  const finished = calls.filter((c) => c.fn === 'sync:finishCommand').map((c) => c.args);
+  assert.deepEqual(finished.map((f) => f.ok), [true, false]);
+  assert.match(String(finished[1]!.note), /That message isn't the one that woke this thread any more/);
+  await sync.stop();
+});
+
 test('the phone asks for a thread\'s slash commands: the list goes back as the command\'s result', async () => {
   const { h, sync, calls, push, applied } = setupFull({ apiVersion: BACKEND_API_VERSION });
   h.adapter.commands = async () => [{ name: 'compact', source: 'cli' }, { name: 'deslop', source: 'skill', description: 'Clean up' }];
@@ -4652,6 +5194,13 @@ test("loose ends go up on a done thread's row for the phone's done card, and not
   ]);
   // Nothing left still goes, so the phone knows it checked.
   assert.deepEqual(toThreadDoc({ ...base, looseEnds: { ...base.looseEnds, ends: [] } }, 'r', now).looseEnds, []);
+  // The check on the work it's waiting for goes only while its line says that:
+  // a job of the CLI's own has the line, and one with no words yet has none.
+  const uploading = { ...base, waitState: 'job' as const, waitingForWork: { what: 'the upload', line: 'Checked every 5 minutes.' },
+    looseEnds: { ...base.looseEnds, ends: [{ kind: 'scheduled' as const, text: 'Upload over', at: '2026-11-13T01:30:00Z', work: true as const }] } };
+  const job = (description: string) => toThreadDoc({ ...uploading, background: [{ id: 'a', kind: 'agent' as const, description, startedAt: base.updatedAt }] } as never, 'r', now);
+  assert.deepEqual([toThreadDoc(uploading, 'r', now)].map((d) => [d.working, d.looseEnds?.length]), [['Waiting for the upload', 0]]);
+  assert.deepEqual([job('Mine the repo'), job('')].map((d) => [d.working, d.looseEnds?.length]), [['Mine the repo', 1], ['Waiting for the upload', 0]]);
   // Only on the done card it was checked for.
   assert.equal(toThreadDoc({ ...base, status: 'running' }, 'r', now).looseEnds, undefined);
   assert.equal(toThreadDoc({ ...base, archivedAt: '2026-11-11T09:40:00.000Z' }, 'r', now).looseEnds, undefined);
@@ -4784,6 +5333,34 @@ test("commands: a thread's command whose take failed still goes before the threa
   h.clock.advance(HEARTBEAT_MS);
   await tick(20);
   assert.deepEqual(applied.filter((a) => a.startsWith(`send ${t.id}`)).map((a) => a.split(' ')[2]), ['one', 'two']);
+  await sync.stop();
+});
+
+// Finished as failed ("Thread not found"), a message sent from the phone
+// while its thread was on neither runner was lost (the review of S7b).
+test('commands: one for a thread between two runners is left untaken till the thread is here, in order, and nothing else waits', async () => {
+  const moving = new Set<string>();
+  const { h, sync, push, applied, calls } = setupFull({ apiVersion: BACKEND_API_VERSION, arrivingSoon: (id) => moving.has(id) });
+  sync.start();
+  await sync.flushNow();
+  const create = (text: string) => h.runner.create({ text, cwd: h.cfg.defaults.cwd, accountId: 'claude-3' }).thread.id;
+  const [a, b] = [create('hello'), create('other')];
+  await tick();
+  moving.add(a);
+  const send = (commandId: string, threadId: string, createdAt: number) => ({ commandId, kind: 'send', threadId, args: { text: commandId }, createdAt });
+  push([send('one', a, 1), send('two', a, 2), send('three', b, 3)]);
+  await tick(10);
+  const said = () => applied.filter((x) => x.startsWith('send')).map((x) => x.split(' ')[2]);
+  const taken = () => calls.filter((c) => c.fn === 'sync:takeCommand').map((c) => c.args.commandId);
+  assert.deepEqual([said(), taken()], [['three'], ['three']]);
+  h.clock.advance(ARRIVING_RETRY_MS);
+  await tick(10);
+  assert.deepEqual(taken(), ['three'], 'looked at again, still moving');
+  moving.clear();
+  h.clock.advance(ARRIVING_RETRY_MS);
+  await tick(20);
+  assert.deepEqual(said(), ['three', 'one', 'two'], 'soon after, not at the next heartbeat');
+  assert.deepEqual(taken(), ['three', 'one', 'two']);
   await sync.stop();
 });
 
@@ -4958,7 +5535,120 @@ test("a runner's message row goes with its wakeReason only from API 98", async (
   }
 });
 
-// Year-long token… from the Mac's Runners panel (year-token-maker.ts): only
+test("a note row goes with its card only from API 149, read from the words as they went", async () => {
+  for (const [backend, says] of [[NOTE_CARD_API_VERSION, true], [NOTE_CARD_API_VERSION - 1, false]] as const) {
+    const f = setupFull({ apiVersion: backend });
+    const rows = () => f.calls.filter((c) => c.fn === 'sync:appendMessages').flatMap((c) => c.args.messages as MessageDoc[]);
+    f.sync.start();
+    await f.sync.flushNow();
+    const t = f.h.runner.create({ text: 'go', cwd: f.h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+    f.h.adapter.last.init();
+    f.h.adapter.last.result();
+    f.h.runner.moveLogin(f.h.runner.threads.get(t.id)!, { id: 'claude-1', title: 'alex@example.org', provider: 'claude' } as never, 'alex@example.net hit its 5-hour limit, back at 11:30 am');
+    f.h.clock.advance(SYNC_COALESCE_MS);
+    await tick();
+    const note = rows().find((m) => m.threadId === t.id && m.role === 'note')!;
+    assert.ok(note, `backend ${backend}: the note went`);
+    assert.deepEqual(note.noteCard, says ? noteCard(note.text) : undefined, `backend ${backend}`);
+    if (says) assert.equal(note.noteCard!.kind, 'login');
+    await f.sync.stop();
+  }
+});
+
+test("a follow-up's note names the thread it was started in only from API 167", async () => {
+  for (const [backend, says] of [[STARTED_THREAD_API_VERSION, true], [STARTED_THREAD_API_VERSION - 1, false]] as const) {
+    const f = setupFull({ apiVersion: backend });
+    const rows = () => f.calls.filter((c) => c.fn === 'sync:appendMessages').flatMap((c) => c.args.messages as MessageDoc[]);
+    f.sync.start();
+    await f.sync.flushNow();
+    const t = f.h.runner.create({ text: 'go', cwd: f.h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+    f.h.adapter.last.init();
+    f.h.adapter.last.result();
+    f.h.runner.emit(f.h.runner.threads.get(t.id)!, { type: 'system.note', text: 'Started a new thread from a follow-up: "Run it".', startedThreadId: 'th_new' });
+    f.h.clock.advance(SYNC_COALESCE_MS);
+    await tick();
+    const note = rows().find((m) => m.threadId === t.id && m.role === 'note')!;
+    assert.ok(note, `backend ${backend}: the note went`);
+    assert.equal(note.startedThreadId, says ? 'th_new' : undefined, `backend ${backend}`);
+    await f.sync.stop();
+  }
+});
+
+test("whom a thread waits for isn't in its row for another Mac when its folder is private", async () => {
+  for (const isPrivate of [false, true]) {
+    const f = setupFull({ apiVersion: KEEP_WAITING_API_VERSION, threadIsPrivate: () => isPrivate });
+    f.sync.start();
+    await f.sync.flushNow();
+    const t = f.h.runner.create({ text: 'go', cwd: f.h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+    f.h.adapter.last.init();
+    f.h.adapter.last.result();
+    await tick();
+    const until = new Date(f.h.clock.now() + 86_400_000).toISOString();
+    const said = 'until Priya sends the test files';
+    f.h.runner.update({ threadId: t.id, snoozedUntil: until, noted: true }, { thenPark: [{ kind: 'wordsAsked', said }, { kind: 'wordsAnswered', said, until, person: 'Priya to send the test files' }] });
+    await f.sync.flushNow();
+    const row = f.calls.filter((c) => c.fn === 'sync:upsertThreads').flatMap((c) => c.args.threads as { threadId: string; snoozedUntil?: string; wakeWhen?: unknown }[]).filter((r) => r.threadId === t.id).at(-1)!;
+    assert.equal(row.snoozedUntil, until);
+    assert.deepEqual(row.wakeWhen, isPrivate ? undefined : { said, person: 'Priya to send the test files' });
+    await f.sync.stop();
+  }
+});
+
+test('the reply that woke a thread goes on its message, or a Codex thread\'s note, only from API 173, and scrubbed', async () => {
+  const reply = { id: 'm1', from: 'Priya', app: 'Slack', text: 'The key is sk-ant-api03-notreal', url: 'https://example.slack.com/archives/C1/p1' };
+  const scrub = (t: string) => t.replace(/sk-ant-\S+/g, '[hidden]');
+  const at = '2026-11-03T03:59:00.000Z';
+  const message = { type: 'user.message', seq: 5, ts: at, turnId: 't1', text: 'Threadbear woke it.', images: [], origin: 'runner', reply } as never;
+  assert.deepEqual(toMessageDoc('A', message, scrub)?.reply, { ...reply, text: 'The key is [hidden]' });
+  // Only the runner's own message has one, whatever an event says.
+  assert.equal(toMessageDoc('A', { ...(message as object), origin: 'phone' } as never)?.reply, undefined);
+  for (const [backend, says] of [[KEEP_WAITING_API_VERSION, true], [KEEP_WAITING_API_VERSION - 1, false]] as const) {
+    const f = setupFull({ apiVersion: backend });
+    const rows = () => f.calls.filter((c) => c.fn === 'sync:appendMessages').flatMap((c) => c.args.messages as MessageDoc[]);
+    f.sync.start();
+    await f.sync.flushNow();
+    const t = f.h.runner.create({ text: 'go', cwd: f.h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+    f.h.adapter.last.init();
+    f.h.adapter.last.result();
+    f.h.runner.emit(f.h.runner.threads.get(t.id)!, { type: 'system.note', text: 'A Slack message came in that looks like what this thread was waiting for.', reply: { id: 'm1', from: 'Priya', app: 'Slack' } });
+    f.h.clock.advance(SYNC_COALESCE_MS);
+    await tick();
+    const note = rows().find((m) => m.threadId === t.id && m.role === 'note')!;
+    assert.ok(note, `backend ${backend}: the note went`);
+    assert.deepEqual(note.reply, says ? { id: 'm1', from: 'Priya', app: 'Slack' } : undefined, `backend ${backend}`);
+    await f.sync.stop();
+  }
+});
+
+test("a usage limit's note goes with its box words (full), and a model note as kind model, only from API 165", async () => {
+  for (const [backend, full] of [[NOTE_CARD_FULL_API_VERSION, true], [NOTE_CARD_FULL_API_VERSION - 1, false]] as const) {
+    const f = setupFull({ apiVersion: backend });
+    const rows = () => f.calls.filter((c) => c.fn === 'sync:appendMessages').flatMap((c) => c.args.messages as MessageDoc[]);
+    f.sync.start();
+    await f.sync.flushNow();
+    const t = f.h.runner.create({ text: 'go', cwd: f.h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+    f.h.adapter.last.init();
+    f.h.adapter.last.result();
+    f.h.runner.moveLogin(f.h.runner.threads.get(t.id)!, { id: 'claude-1', title: 'alex@example.org', provider: 'claude' } as never, 'alex@example.net hit its 5-hour limit', { what: 'room', said: 'alex@example.net hit its 5-hour limit.' });
+    f.h.clock.advance(SYNC_COALESCE_MS);
+    await tick();
+    const note = rows().find((m) => m.threadId === t.id && m.role === 'note')!;
+    assert.match(note.text, /^Out of room: now on alex@example\.org\./, `backend ${backend}`);
+    const card = noteCard(note.text);
+    assert.equal(card.full, 'alex@example.net hit its 5-hour limit. The pool carried on with alex@example.org.');
+    const { full: _full, ...older } = card;
+    assert.deepEqual(note.noteCard, full ? card : older, `backend ${backend}`);
+    assert.equal(note.noteCard!.warning, true);
+    f.h.runner.update({ threadId: t.id, model: 'sonnet', byAgent: true, agentThreadId: t.id });
+    f.h.clock.advance(SYNC_COALESCE_MS);
+    await tick();
+    const changed = rows().find((m) => m.threadId === t.id && m.role === 'note' && m.text.startsWith('Model changed'))!;
+    assert.equal(changed.noteCard!.kind, full ? 'model' : 'other', `an older backend has no kind model (${backend})`);
+    await f.sync.stop();
+  }
+});
+
+// Year-long token… from the Mac's Settings > Runners (year-token-maker.ts): only
 // a command the main Mac queued (from: "mac") reaches the maker; the phone's
 // can't, and the answer goes back as the call's result.
 // Use a reset for a login only this runner has (rpc.ts useResetElsewhere):
@@ -5033,10 +5723,12 @@ test("logins.sealKey and logins.share calls: only the main Mac's reach them, and
 // the next heartbeat asks for #3 again with the same attempt, which the
 // backend answers yes. It ran then and put the logins back, with the main
 // Mac never sending again. Through the real applyShared, made-up tokens.
-test('logins.share: a lost take that runs after a later share landed is refused, and puts no login back', async () => {
+test('logins.share: a lost take that runs after a later share landed is refused, and puts no login back', async (t) => {
+  t.after(() => useYearTokenHome(undefined));
   for (const [label, fourth, left] of [['switched off', [], []], ['one removed, left on', ['b@example.com'], ['b@example.com']]] as const) {
     const dir = tmpDir();
     const layout = { accountsDir: path.join(dir, 'accounts'), claudeMainDir: path.join(dir, '.claude'), claudeMainJson: path.join(dir, '.claude.json') };
+    useYearTokenHome({ home: dir, ...layout });
     const takenBy = new Map<string, unknown>();
     let lose = 's3';
     const { sync, push, calls, h } = setupFull({
@@ -5345,4 +6037,262 @@ test('histories backfills via ids() and skips list() and summary lookups for fil
   assert.deepEqual(peekIds, []);
   assert.deepEqual(getIds, []);
   await sync.stop();
+});
+
+test('cloud idle waits for a take and its receipt, rechecks pending work and fences callbacks on shutdown', async () => {
+  const take = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  let pending = true;
+  let changing = true;
+  let waiting: unknown[] = [];
+  const { h, sync, calls, push, applied } = setupFull({
+    cloudMachineId: 'fly-1',
+    answer: fn => {
+      if (fn === 'sync:heartbeat') return { apiVersion: BACKEND_API_VERSION, cloudIdle: { machineId: 'fly-1', seconds: 15, ...(changing ? { changing } : {}) } };
+      if (fn === 'sync:pendingCommands') return calls.some(c => c.fn === 'sync:finishCommand') ? (pending ? [{}] : []) : waiting;
+      return undefined;
+    },
+    hold: fn => fn === 'sync:takeCommand' ? take.promise : fn === 'sync:finishCommand' ? finish.promise : undefined,
+  });
+  sync.start();
+  await tick(5);
+  const create = { commandId: 'one', kind: 'create', args: { text: 'one', cwd: h.cfg.defaults.cwd, accountId: 'claude-3' }, createdAt: 1 };
+  assert.equal(sync.cloudQuiet()?.delay, 15_000);
+  // Changing release, it's given an empty list, whatever is waiting.
+  push([]);
+  await tick(5);
+  assert.equal(sync.caughtUp(), false, "it hasn't been told what's waiting yet");
+  assert.equal(calls.filter(c => c.fn === 'sync:pendingCommands').length, 0);
+  changing = false;
+  waiting = [create];
+  h.clock.advance(HEARTBEAT_MS);
+  await tick(8);
+  assert.deepEqual([sync.cloudQuiet(), sync.caughtUp()], [null, false]);
+  assert.equal(applied.length, 0);
+  take.resolve();
+  await tick(8);
+  assert.equal(applied.length, 1);
+  assert.equal(sync.cloudQuiet(), null);
+  finish.resolve();
+  await tick(8);
+  assert.equal(sync.cloudQuiet()?.generation, 1);
+  assert.equal(sync.caughtUp(), true);
+  assert.equal(await sync.prepareCloudSleep(), false);
+  pending = false;
+  assert.equal(await sync.prepareCloudSleep(), true);
+  const closing = sync.stop({ bye: true });
+  push([{ ...create, commandId: 'two' }]);
+  await closing;
+  assert.equal(sync.cloudQuiet(), null);
+  assert.equal(calls.filter(c => c.fn === 'sync:takeCommand').length, 1);
+});
+
+// The backend shows an update over Cloud's rows until Cloud says they have it
+// (docs/cloud-runner.md, "Tidying while it's asleep").
+test("on Cloud, both of a thread's rows as an update left it go up before it's said to be done, whatever was on its way", async () => {
+  let api = BACKEND_API_VERSION;
+  let offline = false;
+  let hold: { fn: string; gate: PromiseWithResolvers<void> } | undefined;
+  const { h, sync, calls, push, landed } = setupFull({
+    cloudMachineId: 'fly-1',
+    answer: (fn) => {
+      if (fn === 'sync:heartbeat') return { apiVersion: api, cloudIdle: { machineId: 'fly-1', seconds: 15 } };
+      if (fn === 'sync:pendingCommands') return [];
+      if (fn === 'sync:upsertThreads' && offline) throw new Error('offline');
+      return undefined;
+    },
+    hold: (fn) => {
+      if (hold?.fn !== fn) return undefined;
+      const { gate } = hold;
+      hold = undefined;
+      return gate.promise;
+    },
+  });
+  sync.start();
+  await tick(5);
+  const t = h.runner.create({ text: 'one', cwd: h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+  const s = session(h, t.id);
+  s.init();
+  s.text('i1', 'Done');
+  s.result('completed');
+  h.clock.advance(SYNC_COALESCE_MS);
+  await tick(8);
+  let n = 0;
+  const ask = async (args: Record<string, unknown>) => {
+    landed.length = 0;
+    push([{ commandId: `u${++n}`, kind: 'update', threadId: t.id, args, createdAt: h.clock.now() + n }]);
+    await tick(12);
+  };
+  // What had gone up by the time it was said to be done.
+  const said = (commandId = `u${n}`) => {
+    const at = landed.findIndex((c) => c.fn === 'sync:finishCommand' && c.args.commandId === commandId);
+    const rows = (fn: string, key: string) => landed.slice(0, at).filter((c) => c.fn === fn).flatMap((c) => c.args[key] as Record<string, unknown>[]).filter((r) => r.threadId === t.id).at(-1);
+    return at < 0 ? undefined : { finish: landed[at]!.args, row: rows('sync:upsertThreads', 'threads'), index: rows('sync:setThreadIndex', 'rows') };
+  };
+
+  await ask({ title: 'Renamed' });
+  assert.deepEqual([said()?.finish.rowsSent, said()?.row?.title, said()?.index?.title], [true, 'Renamed', 'Renamed']);
+  assert.ok(!('rowsOf' in said()!.finish));
+  // One that changes only whether it's unread, which otherwise waits a while.
+  await ask({ markSeen: true });
+  assert.deepEqual([said()?.finish.rowsSent, said()?.row?.unread, said()?.index?.unread], [true, false, false]);
+
+  // An older write of either row still on its way.
+  for (const fn of ['sync:upsertThreads', 'sync:setThreadIndex']) {
+    const gate = Promise.withResolvers<void>();
+    hold = { fn, gate };
+    h.runner.update({ threadId: t.id, title: `Before ${fn}` });
+    h.clock.advance(SYNC_COALESCE_MS);
+    await tick(5);
+    assert.equal(hold, undefined, 'the older write is on its way');
+    await ask({ title: `After ${fn}` });
+    assert.equal(said(), undefined, 'not while it is');
+    gate.resolve();
+    await tick(12);
+    assert.deepEqual([said()?.finish.rowsSent, said()?.row?.title, said()?.index?.title], [true, `After ${fn}`, `After ${fn}`]);
+  }
+
+  // Its row not going up, or its record not on disk, it isn't said to be done
+  // until it has, and what's asked next waits: seconds, twice as long each time.
+  const save = h.runner.store.save.bind(h.runner.store);
+  for (const [why, change] of [['row', { star: true }], ['disk', { star: false }]] as const) {
+    if (why === 'row') offline = true;
+    else h.runner.store.save = () => { throw new Error('disk full'); };
+    await ask(change);
+    push([{ commandId: `after ${why}`, kind: 'update', threadId: t.id, args: { title: `after ${why}` }, createdAt: h.clock.now() + ++n }]);
+    await tick(12);
+    const next = () => calls.some((c) => c.fn === 'sync:takeCommand' && c.args.commandId === `after ${why}`);
+    const first = `u${n - 1}`;
+    for (const ms of [1_900, 100, 3_900]) {
+      h.clock.advance(ms);
+      await tick(12);
+      assert.deepEqual([said(first), next()], [undefined, false], why);
+    }
+    h.runner.store.save = save;
+    offline = false;
+    h.clock.advance(100);
+    await tick(20);
+    assert.deepEqual([said(first)?.finish.rowsSent, Boolean(said(first)?.row?.starredAt), next()], [true, why === 'row', true], why);
+  }
+
+  // Seen when it was asked, not when Cloud got to it.
+  const asked = h.clock.now();
+  h.clock.advance(1000);
+  h.runner.send(t.id, 'and?');
+  session(h, t.id).result('completed');
+  push([{ commandId: 'seen', kind: 'update', threadId: t.id, args: { markSeen: true }, createdAt: asked }]);
+  await tick(12);
+  assert.deepEqual([said('seen')?.finish.rowsSent, said('seen')?.row?.unread], [true, true]);
+  // Nor a note for its user since, whose time its row has for the backend.
+  h.runner.markSeen(t.id, h.runner.get(t.id).lastSeq);
+  h.runner.withhold(h.runner.threads.get(t.id)!, 'why', 'Read it.');
+  const noted = h.runner.newsAt(t.id);
+  h.clock.advance(1000);
+  push([{ commandId: 'seen before the note', kind: 'update', threadId: t.id, args: { markSeen: true }, createdAt: h.clock.now() - 1500 }]);
+  await tick(12);
+  assert.ok(noted);
+  assert.deepEqual([said('seen before the note')?.row?.needsYou, said('seen before the note')?.row?.newsAt], [true, noted]);
+  // Archived, its hibernation ran out, then it was brought back: that says nothing.
+  h.runner.markSeen(t.id, h.runner.get(t.id).lastSeq);
+  h.runner.holdSnoozes = true;
+  h.runner.update({ threadId: t.id, snoozedUntil: new Date(h.clock.now() + 1000).toISOString(), archived: true });
+  h.clock.advance(5000);
+  push([{ commandId: 'back', kind: 'update', threadId: t.id, args: { unarchive: true }, createdAt: h.clock.now() }]);
+  await tick(12);
+  h.runner.letSnoozesEnd();
+  const back = h.runner.get(t.id);
+  assert.deepEqual([back.archivedAt, back.snoozedUntil, back.woke, back.needsYou], [undefined, undefined, undefined, false]);
+
+  // An older backend isn't told.
+  api = TIDY_API_VERSION - 1;
+  h.clock.advance(HEARTBEAT_MS);
+  await tick(8);
+  await ask({ title: 'Last' });
+  assert.equal(said()?.finish.ok, true);
+  assert.equal(forBackend({ threadId: t.id, newsAt: noted } as ThreadDoc, api, h.clock.now()).newsAt, undefined);
+  assert.ok(!('rowsSent' in said()!.finish) && !('rowsOf' in said()!.finish));
+  await sync.stop();
+});
+
+test("another computer's runner says nothing of its rows, and Cloud says when one was left out, as too big, and sends it again", async () => {
+  for (const [cloudMachineId, table] of [[undefined, 'none'], ['fly-1', 'sync:upsertThreads'], ['fly-1', 'sync:setThreadIndex'], ['fly-1', 'gone']] as const) {
+    let refuse = false;
+    const { h, sync, calls, push } = setupFull({
+      cloudMachineId,
+      answer: (fn, args) => {
+        if (fn === 'sync:heartbeat') return { apiVersion: BACKEND_API_VERSION };
+        if (fn === table && refuse) return { skipped: ((args.threads ?? args.rows) as { threadId: string }[]).map((x) => x.threadId) };
+        return undefined;
+      },
+    });
+    sync.start();
+    await tick(5);
+    const t = h.runner.create({ text: 'one', cwd: h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+    session(h, t.id).init();
+    session(h, t.id).result('completed');
+    h.clock.advance(SYNC_COALESCE_MS);
+    await tick(8);
+    refuse = true;
+    if (table === 'gone') h.runner.onNotification((n) => { if (n.method === 'thread.updated' && n.params.thread.title === 'Renamed') queueMicrotask(() => void h.runner.delete(t.id)); });
+    push([{ commandId: 'u1', kind: 'update', threadId: t.id, args: { title: 'Renamed' }, createdAt: 1 }]);
+    await tick(12);
+    const finish = calls.find((c) => c.fn === 'sync:finishCommand')?.args;
+    assert.equal(finish?.ok, true, table);
+    assert.equal(finish!.rowsSent, cloudMachineId ? false : undefined, table);
+    refuse = false;
+    if (table === 'sync:setThreadIndex') {
+      calls.length = 0;
+      h.runner.update({ threadId: t.id, title: 'Renamed' });
+      h.clock.advance(SYNC_COALESCE_MS * 2);
+      await tick(12);
+      assert.equal((calls.find((c) => c.fn === table)?.args.rows as { title: string }[] | undefined)?.at(-1)?.title, 'Renamed', "it isn't taken to have gone");
+    }
+    await sync.stop();
+  }
+});
+
+test("the user's access change from the main Mac is applied; an agent's, the phone's, Plan first and Full access over an outside hold aren't", async () => {
+  const base = makeHarness();
+  let slow = 0;
+  const { h, sync, push, calls } = setupFull({ hold: (fn) => {
+    if (fn === 'sync:takeCommand' && slow) base.clock.advance(slow);
+    return undefined;
+  } }, base);
+  sync.start();
+  await sync.flushNow();
+  const t = h.runner.create({ text: 'one', cwd: h.cfg.defaults.cwd, accountId: 'claude-main', permissionMode: 'ask' }).thread;
+  const s = session(h, t.id);
+  s.init();
+  s.result('completed');
+  await tick();
+  let n = 0;
+  const send = async (args: Record<string, unknown>) => {
+    const commandId = `access${++n}`;
+    push([{ commandId, kind: 'update', threadId: t.id, args, createdAt: n }]);
+    await tick(20);
+    return calls.filter((c) => c.fn === 'sync:finishCommand').map((c) => c.args).find((f) => f.commandId === commandId);
+  };
+  const mode = () => h.runner.get(t.id).permissionMode;
+  for (const args of [{}, { from: 'phone' }, { from: 'mac', by: 'agent' }, { from: 'mac', by: 'runner' }]) {
+    assert.equal((await send({ permissionMode: 'full', ...args }))?.ok, false, JSON.stringify(args));
+  }
+  for (const permissionMode of ['plan', 'root', null]) assert.equal((await send({ permissionMode, from: 'mac' }))?.ok, false, String(permissionMode));
+  assert.equal(mode(), 'ask');
+  const raised = await send({ permissionMode: 'full', from: 'mac' });
+  assert.deepEqual([raised?.ok, JSON.parse(String(raised?.result)), mode()], [true, { permissionMode: 'full' }, 'full']);
+  assert.equal((await send({ permissionMode: 'auto', from: 'mac' }))?.ok, true);
+  assert.equal(mode(), 'auto');
+  // Taken in time, but told so after the main Mac may have given up.
+  slow = 5_001;
+  assert.match(String((await send({ permissionMode: 'full', from: 'mac' }))?.note), /too slow/);
+  assert.equal(mode(), 'auto');
+  slow = 0;
+  h.runner.threads.get(t.id)!.rec.outside = { source: 'email', since: '2026-12-25T00:00:00.000Z' } as never;
+  const held = await send({ permissionMode: 'full', from: 'mac' });
+  assert.equal(held?.ok, false);
+  assert.match(String(held?.note), /holding this thread back/);
+  assert.equal(mode(), 'auto');
+  assert.ok(h.runner.get(t.id).outside, 'the hold stays');
+  assert.equal((await send({ permissionMode: 'ask', from: 'mac' }))?.ok, true, 'less access is fine');
+  assert.ok(h.runner.get(t.id).outside);
 });

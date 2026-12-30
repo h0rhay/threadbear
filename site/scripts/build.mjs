@@ -69,9 +69,9 @@ const MAC = {
     size: 'width="2200" height="1454"',
     alt: "The Threadbear Mac app. On the left, the inbox: threads with a project tile each, some marked Needs you, and two running at the bottom. In the middle, a thread about making uploads resume after a crash, with a bar chart, the agent's reply and a card asking to run rm -rf .build DerivedData with Allow, Always allow and Deny. On the right, the thread's highlights: a file it wrote, a link and three files changed.",
   },
-  "mac-patches": {
+  "mac-buttons": {
     size: 'width="940" height="550"',
-    alt: "Part of a Threadbear thread while the agent is still writing, with Bear with me and 8 seconds so far under the reply, and a row of buttons from the project's patches above the message box: Typecheck, Open logs and Deploy to prod.",
+    alt: "Part of a Threadbear thread while the agent is still writing, with Bear with me and 8 seconds so far under the reply, and a row of buttons from the project's plugins above the message box: Typecheck, Open logs and Deploy to prod.",
   },
   "mac-accounts": {
     size: 'width="700" height="602"',
@@ -112,9 +112,9 @@ const SLIDES = [
   ["phone", "device-mobile", "On your phone",
     "It all syncs through your own Convex deployment, so your phone keeps working when your laptop's asleep.",
     "Threadbear on an iPhone: a thread about taking the pedals off a kid's bike, scrolling down to the diagram the agent made, then opening it full screen."],
-  ["patches", "bandaids", "Patches",
-    "A patch is a little TypeScript file that adds panels and buttons, and your agent can write one for you.",
-    "A Threadbear thread with patch panels beside it: the built-in Convex dashboard, then a project's own stats panel, then one of its buttons run from above the message box."],
+  ["plugins", "puzzle-piece", "Plugins",
+    "A plugin adds panels and buttons to your threads, and your agent can write one for you.",
+    "A Threadbear thread with panels beside it: the built-in Convex dashboard, then a project's own stats panel from a plugin, then one of its buttons run from above the message box."],
   ["fork", "git-fork", "Your own fork",
     "You fork the code, so you can change anything. My changes come as a daily release and a thread brings them in.",
     "Threadbear's Updates panel showing a new release from Mike with six changes, then Bring Them In starting a thread that merges it and checks it before asking to land."],
@@ -273,25 +273,26 @@ const FAQ = [
   // what Mike's real deployment used, not measured on anyone else's.
   ["What does it cost?",
     "Threadbear is free. You need Claude Code or Codex, so a Claude or ChatGPT plan, which you're probably paying for already, and a Convex account for your deployment. With one Mac and a few threads a day that should fit on Convex's <a href=\"https://www.convex.dev/pricing\">free plan</a> very comfortably. If you use it as much as I do you'll go over, but on Starter that only comes to about US$1.50 a month."],
-  // The GPUI app (desktop/README.md) is one app for all three since Mike's 17 Nov switch. Windows'
-  // runner isn't native yet (docs/gpui-port/runner-windows.md), and INSTALL.md is still written for
-  // a Mac, hence the second answer. Taylor's fork isn't Mike's and he hasn't run it; he asked for
+  // The GPUI app (desktop/README.md) is one app for all three since Mike's 17 Nov switch. Since
+  // 24 Dec setup works from nothing on Windows and Linux and downloads the app (INSTALL.md, "On
+  // Windows" and "On Linux"); it doesn't update itself there yet, hence the second answer. Taylor's fork isn't Mike's and he hasn't run it; he asked for
   // the link on 6 Nov 2026.
   ["What does it run on?",
     "Macs with Apple silicon on macOS 26 or later, Windows and Linux. It's one app for all three now, built on <a href=\"https://gpui.rs\">GPUI</a> (the same thing Zed is built on)."],
   ["How well does it work on Windows and Linux?",
-    "It's early days to be honest. I use it on my Mac all day, but I've only just started trying it on Windows myself. The install guide is mostly written for a Mac, so on Windows or Linux your agent will have to work a few bits out for itself. The runner (the little process that drives your agents) now runs on Windows itself, no WSL needed, but for now a project's hooks and setup scripts only run when you click its buttons. If something's off then get your agent to fix it, that's kinda the whole point. A Linux server also makes a nice always-on second machine (<a href=\"https://github.com/mikecann/threadbear/blob/main/INSTALL.md#6-a-runner-on-linux-optional\">section 6 of INSTALL.md</a> has how), and Taylor Rupe got Threadbear going on Windows through WSL in <a href=\"https://github.com/t-rupe/threadbear/blob/main/wsl/README.md\">their own fork</a> before any of this, so that's worth a look too."],
+    "It's early days to be honest. I use it on my Mac all day, but I've only just started trying it on Windows myself. You don't need a Mac for any of it now though: the same prompt sets it up on Windows 10 or 11, or on Linux (Ubuntu 24.04 is the one that's been tried), and downloads the app ready-made. The app doesn't update itself there yet, so ask your agent to get you the newest one. The runner (the little process that drives your agents) runs on Windows itself, no WSL needed, but for now a project's hooks don't run there. Its buttons work when you click them, and your agent runs the setup script for a new worktree. If something's off then get your agent to fix it, that's kinda the whole point. A Linux server also makes a nice always-on second machine (<a href=\"https://github.com/mikecann/threadbear/blob/main/INSTALL.md#6-a-linux-server-as-well-optional\">section 6 of INSTALL.md</a> has how), and Taylor Rupe got Threadbear going on Windows through WSL in <a href=\"https://github.com/t-rupe/threadbear/blob/main/wsl/README.md\">their own fork</a> before any of this, so that's worth a look too."],
   // The 5-hour meter and the Agent SDK: docs/guide.md, "Accounts, pools and Usage".
   ["Does it use my subscription or an API key?",
     "Your subscription. Threadbear runs the official <code>claude</code> and <code>codex</code> command line tools, logged in as you, and it never reads or copies your login tokens. Claude threads go through Claude Code's Agent SDK though, and Anthropic's 5-hour limit seems to charge that more per token than typing into a terminal (people have measured anywhere from about 1.6 to 2.9x, while weekly limits look about the same). <a href=\"/docs/accounts\">The docs on accounts</a> have more."],
   // docs/guide.md, "Accounts, pools and Usage".
   ["Can I use more than one Claude or Codex account?",
     "Yes, I've got a few myself. <a href=\"/docs/accounts\">Sign each login in to a folder of its own</a> and Threadbear groups them into pools. A new thread starts on the login whose weekly limit resets soonest, so you use up what would otherwise go to waste. When that login gets close to its limit the thread moves to another one with room and carries on from where it was, and if they're all full it waits and carries on by itself once a limit resets."],
-  // The Mac sleeps as its settings say unless the keepAwake experiment is on (runner/src/
-  // keep-awake.ts, off by default). If that goes on for everyone, this answer has to change.
+  // While a thread works the Mac stays awake (runner/src/keep-awake.ts, on unless
+  // runner.json's keepAwake is false, Settings > General > Sleep; docs/guide.md,
+  // "Keeping the Mac awake"). Once it's asleep nothing runs.
   // A new thread from the phone waits for the first Mac unless you pick another (docs/guide.md).
   ["What happens when my Mac's asleep?",
-    "You can still read all your threads on your phone and the website, because they're synced to your Convex deployment. The agents run on your Mac though, so they can't do anything while it's asleep (Threadbear won't keep it awake unless you turn on <a href=\"/docs/experiments\">that experiment</a>), and anything you send from your phone waits for it to wake up. If you want work to keep going, a second Mac, a Linux server or a Windows PC can be an always-on machine, and you can pick it when you start a thread from your phone."],
+    "You can still read all your threads on your phone and the website, because they're synced to your Convex deployment. The agents run on your Mac though, so they can't do anything while it's asleep, and anything you send from your phone waits for it to wake up. Threadbear does <a href=\"/docs/changing-threadbear#keeping-the-mac-awake\">keep it awake while a thread is working</a>, so a long turn isn't cut off halfway. If you want work to keep going, a second Mac, a Linux server or a Windows PC can be an always-on machine, and you can pick it when you start a thread from your phone."],
   ["Do I need the phone app?",
     "No, the desktop app does everything on its own. The iPhone and Android apps and the browser links are for when you're away from your desk."],
   // runner/src/sync.ts mirrors this; docs/on-your-mac.md has the full list. Full sync starts off
@@ -303,8 +304,8 @@ const FAQ = [
   // works, since it talks to the runner (docs/protocol/moves.md, "Sync").
   ["Do I have to use Convex?",
     "Pretty much, yes (and by the way I work at Convex, so I'm a bit biased). Setup makes a deployment in your own Convex account, and that's how your phone, the website and your other machines see your threads. You can turn the syncing off with <code>\"sync\": { \"enabled\": false }</code> in <code>runner.json</code> and the Mac app carries on by itself, but you'd lose all of that. If you'd rather keep it all on your own machine, <a href=\"https://docs.convex.dev/self-hosting\">Convex's backend is open source</a> and setup can run it for you in Docker, though you lose phone notifications (<a href=\"/docs/self-hosting\">the self-hosting docs</a> have the rest)."],
-  ["What can a patch do?",
-    "Add buttons above the message box that run a command or send a prompt, add panels beside the thread (a web page, or a list Threadbear draws itself), and run a command after each turn, like a typecheck, telling the agent when it fails. A patch is a plain file in your repo, so it gets reviewed and committed like anything else."],
+  ["What can a plugin do?",
+    "Add buttons above the message box that run a command or send a prompt, add panels beside the thread (a web page, or a list Threadbear draws itself), and run a command after each turn, like a typecheck, telling the agent when it fails. Turning one on shows you everything it can do first. One for your repo is a plain folder in it, so it gets reviewed and committed like anything else."],
   ["Why would I want my own copy of the code?",
     "So you can change anything you like. Threadbear is the app I wanted, and yours probably wants to be a bit different. Your agents can work on it like any other project, and you never have to wait for me to add something."],
   ["Will you add a feature for me?",
@@ -327,7 +328,7 @@ const DOC_SEO_TITLES = {
   accounts: "Pool Multiple Claude Code & Codex Accounts & Limits · Threadbear Docs",
   "phone-and-browser": "Approve Claude Code & Codex from iPhone, Android & Web · Threadbear Docs",
   "self-hosting": "Self-Host Threadbear with Open-Source Convex · Threadbear Docs",
-  patches: "Custom Panels & Buttons with TypeScript Patches · Threadbear Docs",
+  plugins: "Custom Panels & Buttons with Plugins · Threadbear Docs",
   schedules: "Schedule Recurring Claude Code & Codex Runs · Threadbear Docs",
   privacy: "Privacy & Local-First Sync in Threadbear · Threadbear Docs",
   projects: "Organise Coding Agent Threads into Projects · Threadbear Docs",
@@ -373,7 +374,7 @@ function structuredDataFor(name, page, lastmod) {
       "@context": "https://schema.org",
       "@type": "SoftwareApplication",
       name: "Threadbear",
-      description: "An open-source desktop app for Mac, Windows and Linux for running Claude Code, Codex, Grok, Cursor, OpenCode and Gemini threads on your own subscriptions, with iPhone and Android apps, a link per thread and TypeScript patches your agents can write.",
+      description: "An open-source desktop app for Mac, Windows and Linux for running Claude Code, Codex, Grok, Cursor, OpenCode and Gemini threads on your own subscriptions, with iPhone and Android apps, a link per thread and plugins your agents can write.",
       operatingSystem: "macOS 26 or later (Apple silicon), Windows, Linux",
       applicationCategory: "DeveloperApplication",
       license: "https://opensource.org/licenses/MIT",
@@ -592,7 +593,7 @@ ${items.join("\n")}
 }
 writePage("docs", {
   title: "Threadbear Docs | Desktop App Guide for Claude Code, Codex & More",
-  description: "How to use Threadbear on Mac, Windows, Linux, iPhone and Android: threads, account pools, Highlights, patches, schedules and self-hosting.",
+  description: "How to use Threadbear on Mac, Windows, Linux, iPhone and Android: threads, account pools, Highlights, plugins, schedules and self-hosting.",
   path: "/docs",
   lastmod: docsLastmod,
 }, `    <div class="docs">

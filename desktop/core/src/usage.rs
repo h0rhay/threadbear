@@ -11,7 +11,7 @@
 // tests can pin one.
 use crate::inbox::parse_ms;
 use crate::logins::{provider_title, Account, Pool};
-use crate::new_thread::{clock, day_name, login_name, percent, pool_providers};
+use crate::new_thread::{clock, day_name, login_name, percent, pool_providers, reset_day_words};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, TimeZone, Timelike, Weekday};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -566,7 +566,7 @@ pub fn by_day<Tz: TimeZone>(
     merge(bars)
 }
 
-/// One bar per login per slot, for the 30 and 90 days' charts: `slots` are
+/// One bar per login per slot, for the charts of 30 days and longer: `slots` are
 /// (start, length), in order and not overlapping.
 pub fn by_slot(stats: &Stats, accounts: &[impl AsRef<str>], slots: &[(i64, i64)]) -> Vec<Bar> {
     let mut bars = Vec::new();
@@ -889,7 +889,7 @@ fn runs_out<Tz: TimeZone>(
 /// whole days count: from the day after its first hour with tokens (the
 /// history may begin part way through it) to yesterday, and no more than the
 /// last `WEEKEND_DAYS_BACK` of them, so the verdict doesn't change when the
-/// chart's 30 or 90 days bring in a longer history.
+/// chart's longer ranges bring in a longer history.
 pub fn quiet_weekends<Tz: TimeZone>(hours: &[Hour], now: i64, zone: &Tz) -> Option<f64> {
     let first = hours
         .iter()
@@ -952,8 +952,11 @@ pub struct Verdict {
     pub tone: Tone,
 }
 
-/// `LimitPace.verdict`: used up, runs out early, will go unused, on track, or
-/// when it resets.
+/// `LimitPace.verdict`: used up, runs out early, unused, on track, or when it
+/// resets. Option B of Mike's 11 Dec 2026 review: crisp one-liners for
+/// forecasts ("Runs out 5 days early", "About 99% unused, resets Wed", "On
+/// track, lasts till Sat"); exact clocks stay on "Used up, back …" and on
+/// hover.
 pub fn verdict<Tz: TimeZone>(
     window: &Window,
     pace: Option<&Pace>,
@@ -973,13 +976,15 @@ pub fn verdict<Tz: TimeZone>(
     // Old numbers can't say how fast it's going now.
     if let (Some(pace), false) = (pace, stale) {
         if let Some(runs_out) = pace.runs_out_at {
-            let mut text = format!("Runs out {}", reset_words(runs_out, now, zone));
-            if let Some(resets_at) = window.resets_at {
-                text.push_str(&format!(
-                    ", {} before it resets",
-                    gap((resets_at - runs_out) as f64 / 1000.)
-                ));
-            }
+            let text = match window.resets_at {
+                Some(resets_at) => {
+                    format!(
+                        "Runs out {} early",
+                        gap((resets_at - runs_out) as f64 / 1000.)
+                    )
+                }
+                None => format!("Runs out {}", reset_day_words(runs_out, now, zone)),
+            };
             return Some(Verdict {
                 text,
                 tone: Tone::Short,
@@ -987,17 +992,20 @@ pub fn verdict<Tz: TimeZone>(
         }
         // Only the week: a 5-hour window nearly always has room left over,
         // so saying so would be on every row and mean nothing.
-        if let (true, Some(left), Some(reset)) =
-            (window.kind == "weekly", pace.left_at_reset, &reset)
-        {
+        if let (true, Some(left), Some(resets_at)) = (
+            window.kind == "weekly",
+            pace.left_at_reset,
+            window.resets_at,
+        ) {
+            let day = reset_day_words(resets_at, now, zone);
             if left >= SPARE_WORTH_SAYING {
                 return Some(Verdict {
-                    text: format!("About {} will go unused, resets {reset}", percent(left)),
+                    text: format!("About {} unused, resets {day}", percent(left)),
                     tone: Tone::Spare,
                 });
             }
             return Some(Verdict {
-                text: format!("On track, lasts till {reset}"),
+                text: format!("On track, lasts till {day}"),
                 tone: Tone::Fine,
             });
         }
@@ -1778,7 +1786,7 @@ pub struct Tile {
 }
 
 /// Today's tokens, the last hour's and the chart's range's (`SpendSection`):
-/// the week's, or 30 or 90 days' when the chart shows those (Mike's pick, 9
+/// the week's, or a longer one's when the chart shows that (Mike's pick, 9
 /// Dec). One short line under each number, the sentence in its tip: two
 /// lines of "Usually 120M by n..." in the docked panel read as clutter (Mike,
 /// 2 Nov).
@@ -1793,7 +1801,17 @@ pub fn tiles<Tz: TimeZone>(
     let today_sum = today(stats, &ids, now, zone);
     let last = last_hour(stats, &ids, now, zone);
     let usual = usual_by_now(stats, &ids, now, 7, zone);
-    let days = range.days();
+    // A day's share over the days there are, for the ranges that reach back
+    // further than most Macs have numbers for.
+    let days = match range {
+        Range::Year | Range::All => {
+            let first = first_day(stats, &ids, zone).unwrap_or(now);
+            (1..range.days())
+                .find(|d| day_start_after(now, 1 - d, zone) <= first)
+                .unwrap_or(range.days())
+        }
+        _ => range.days(),
+    };
     let span = total(
         stats,
         &ids,
@@ -1820,8 +1838,9 @@ pub fn tiles<Tz: TimeZone>(
 }
 
 /// Which the chart shows: today by the hour, the last 7 or 30 days by the
-/// day, or the last 13 weeks by the week (90 days, as daily bars there turn
-/// into slivers). Remembered as the Swift app's `usage.chartRange` is.
+/// day, the last 13 or 52 weeks by the week (90 or 365 days, as daily bars
+/// there turn into slivers), or everything the runner has, by the week for a
+/// year and by the month after that. Remembered as the Swift app's `usage.chartRange` is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Range {
     #[default]
@@ -1829,10 +1848,19 @@ pub enum Range {
     Week,
     Month,
     Quarter,
+    Year,
+    All,
 }
 
 impl Range {
-    pub const ALL: [Range; 4] = [Range::Today, Range::Week, Range::Month, Range::Quarter];
+    pub const ALL: [Range; 6] = [
+        Range::Today,
+        Range::Week,
+        Range::Month,
+        Range::Quarter,
+        Range::Year,
+        Range::All,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -1840,6 +1868,8 @@ impl Range {
             Range::Week => "week",
             Range::Month => "month",
             Range::Quarter => "quarter",
+            Range::Year => "year",
+            Range::All => "all",
         }
     }
 
@@ -1861,32 +1891,57 @@ impl Range {
             Range::Today | Range::Week => "7 days",
             Range::Month => "30 days",
             Range::Quarter => "90 days",
+            Range::Year => "365 days",
+            Range::All => "All time",
         }
     }
 
-    /// The days the third tile adds up.
+    /// The days the third tile adds up, at most.
     pub fn days(self) -> i64 {
         match self {
             Range::Today | Range::Week => 7,
             Range::Month => 30,
             Range::Quarter => 90,
+            Range::Year => 365,
+            Range::All => 36_500,
         }
     }
 
     /// The days of `usage.stats` the panel asks for: two weeks at least
     /// (`quiet_weekends`), or enough for the chart's first whole day; 13
-    /// weeks for 90 days.
+    /// weeks for 90 days, 52 for 365.
     pub fn stats_days(self) -> i64 {
         match self {
             Range::Today | Range::Week => 14,
             Range::Month => 31,
             Range::Quarter => 92,
+            Range::Year => 367,
+            Range::All => 36_500,
         }
     }
 }
 
 /// How many weeks the 90 days' chart has.
 const QUARTER_WEEKS: i64 = 13;
+/// And the 365 days', which is also as far as All time goes by the week.
+const YEAR_WEEKS: i64 = 52;
+
+/// The start of the first day any of these logins spent something.
+fn first_day<Tz: TimeZone>(stats: &Stats, accounts: &[&str], zone: &Tz) -> Option<i64> {
+    accounts
+        .iter()
+        .flat_map(|id| stats.hours(id))
+        .filter(|h| h.total() > 0)
+        .map(|h| h.start)
+        .min()
+        .map(|at| start_of_day(at, zone))
+}
+
+/// The start of the month the day `ms` is in.
+fn start_of_month<Tz: TimeZone>(ms: i64, zone: &Tz) -> i64 {
+    let day = local(ms, zone).map_or(1, |d| i64::from(d.day()));
+    day_start_after(ms, 1 - day, zone)
+}
 
 /// The chart over the cards (`TokensChart`): tokens by the hour today or by
 /// the day for the last week, stacked by login.
@@ -1947,9 +2002,21 @@ impl Chart {
             Range::Week => day_label(slot, now, zone),
             Range::Month if same_day(slot, now, zone) => "Today".to_owned(),
             Range::Month => format!("{} {}", weekday(slot, zone), date_words(slot, zone)),
-            Range::Quarter => format!("Week from {}", date_words(slot, zone)),
+            _ if self.title == BY_MONTH => month_words(slot, zone),
+            Range::Quarter | Range::Year | Range::All => {
+                format!("Week from {}", date_words(slot, zone))
+            }
         }
     }
+}
+
+const BY_MONTH: &str = "Tokens by month";
+
+/// "Nov 2026".
+fn month_words<Tz: TimeZone>(at: i64, zone: &Tz) -> String {
+    local(at, zone).map_or_else(String::new, |d| {
+        format!("{} {}", MONTHS[d.month0() as usize], d.year())
+    })
 }
 
 /// "24 Nov".
@@ -1978,14 +2045,35 @@ pub fn chart<Tz: TimeZone>(
     let ids: Vec<&str> = accounts.iter().map(|a| a.id.as_str()).collect();
     let midnight = start_of_day(now, zone);
     let end = day_start_after(midnight, 1, zone);
+    // The weeks the bars go back, counting to the end of today; none by the month.
+    let weeks = match range {
+        Range::Quarter => Some(QUARTER_WEEKS),
+        Range::Year => Some(YEAR_WEEKS),
+        Range::All => {
+            let first = first_day(stats, &ids, zone).unwrap_or(midnight);
+            (1..=YEAR_WEEKS).find(|w| day_start_after(midnight, 1 - 7 * w, zone) <= first)
+        }
+        _ => None,
+    };
+    let months: Vec<i64> = if range == Range::All && weeks.is_none() {
+        let first = first_day(stats, &ids, zone).unwrap_or(midnight);
+        let mut out = vec![start_of_month(midnight, zone)];
+        while let Some(&at) = out.last().filter(|at| **at > first) {
+            out.push(start_of_month(day_start_after(at, -1, zone), zone));
+        }
+        out.reverse();
+        out
+    } else {
+        Vec::new()
+    };
     let (title, start) = match range {
         Range::Today => ("Tokens by hour", midnight),
         Range::Week => ("Tokens by day", day_start_after(midnight, -6, zone)),
         Range::Month => ("Tokens by day", day_start_after(midnight, -29, zone)),
-        Range::Quarter => (
-            "Tokens by week",
-            day_start_after(midnight, 1 - 7 * QUARTER_WEEKS, zone),
-        ),
+        Range::Quarter | Range::Year | Range::All => match weeks {
+            Some(w) => ("Tokens by week", day_start_after(midnight, 1 - 7 * w, zone)),
+            None => (BY_MONTH, months.first().copied().unwrap_or(midnight)),
+        },
     };
     let slots: Vec<(i64, i64)> = match range {
         Range::Today => (0..)
@@ -2005,10 +2093,18 @@ pub fn chart<Tz: TimeZone>(
             .map(|d| day_start_after(start, d, zone))
             .map(|s| (s, day_start_after(s, 1, zone) - s))
             .collect(),
-        Range::Quarter => (0..QUARTER_WEEKS)
-            .map(|w| day_start_after(start, 7 * w, zone))
-            .map(|s| (s, day_start_after(s, 7, zone) - s))
-            .collect(),
+        Range::Quarter | Range::Year | Range::All => match weeks {
+            Some(n) => (0..n)
+                .map(|w| day_start_after(start, 7 * w, zone))
+                .map(|s| (s, day_start_after(s, 7, zone) - s))
+                .collect(),
+            // This month's runs to the end of today.
+            None => months
+                .iter()
+                .zip(months.iter().skip(1).chain([&end]))
+                .map(|(s, next)| (*s, next - s))
+                .collect(),
+        },
     };
     let bars = match range {
         Range::Today => today_by_hour(stats, &ids, now, zone),
@@ -2026,15 +2122,27 @@ pub fn chart<Tz: TimeZone>(
             .iter()
             .map(|(s, _)| (*s, day_label(*s, now, zone)))
             .collect(),
-        // A date every week, or every four, from the first slot: none near
-        // the right edge, where its words wouldn't fit.
-        Range::Month | Range::Quarter => {
-            let every = if range == Range::Month { 7 } else { 4 };
+        // A date every week, every four, or four or five over anything longer,
+        // from the first slot: none near the right edge, where its words
+        // wouldn't fit.
+        Range::Month | Range::Quarter | Range::Year | Range::All => {
+            let every = match range {
+                Range::Month => 7,
+                Range::Quarter => 4,
+                _ => slots.len().div_ceil(5),
+            };
             slots
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| i % every == 0 && i + 3 <= slots.len())
-                .map(|(_, (s, _))| (*s, date_words(*s, zone)))
+                .map(|(_, (s, _))| {
+                    let words = if title == BY_MONTH {
+                        month_words(*s, zone)
+                    } else {
+                        date_words(*s, zone)
+                    };
+                    (*s, words)
+                })
                 .collect()
         }
     };
@@ -2289,6 +2397,9 @@ pub struct LoginRow {
     /// The one line under its name: "Used up, back 8 am" in red rather than
     /// "Limit reached" over it (Mike, 17 Nov), else the week's verdict.
     pub headline: Option<Verdict>,
+    /// The tooltip for `headline`: the exact pace and clock times from the
+    /// meter that produced it.
+    pub headline_tip: Option<String>,
     /// The 5-hour window, as a chip at the card's foot.
     pub five_hour: Option<Chip>,
     /// No reading: why, in place of "Nothing known yet".
@@ -2763,24 +2874,31 @@ pub fn unknown_reason(provider: &str, provider_name: &str) -> Unknown {
     Unknown { text, tip }
 }
 
-/// The card's one line: signed out or ended first, then the most pressing
-/// main window's verdict (used up, runs out early), then a block with no
-/// reset to name, then the week's verdict (or the only window's).
-fn headline(status: Option<LoginStatus>, meters: &[Meter]) -> Option<Verdict> {
+/// The card's one line and the meter tooltip behind it: signed out or ended
+/// first, then the most pressing main window's verdict (used up, runs out
+/// early), then a block with no reset to name, then the week's verdict (or the
+/// only window's).
+fn headline(status: Option<LoginStatus>, meters: &[Meter]) -> (Option<Verdict>, Option<String>) {
     match status {
         Some(LoginStatus::PlanEnded) => {
-            return Some(Verdict {
-                text: LoginStatus::PlanEnded.words().to_owned(),
-                tone: Tone::Fine,
-            })
+            return (
+                Some(Verdict {
+                    text: LoginStatus::PlanEnded.words().to_owned(),
+                    tone: Tone::Fine,
+                }),
+                None,
+            );
         }
         Some(LoginStatus::SignedOut) => {
-            return Some(Verdict {
-                text: LoginStatus::SignedOut.words().to_owned(),
-                tone: Tone::Out,
-            })
+            return (
+                Some(Verdict {
+                    text: LoginStatus::SignedOut.words().to_owned(),
+                    tone: Tone::Out,
+                }),
+                None,
+            );
         }
-        Some(LoginStatus::NothingKnown) => return None,
+        Some(LoginStatus::NothingKnown) => return (None, None),
         _ => {}
     }
     let main: Vec<&Meter> = meters
@@ -2788,24 +2906,26 @@ fn headline(status: Option<LoginStatus>, meters: &[Meter]) -> Option<Verdict> {
         .filter(|m| m.kind == "five_hour" || m.kind == "weekly")
         .collect();
     for tone in [Tone::Out, Tone::Short] {
-        if let Some(v) = main
+        if let Some(m) = main
             .iter()
-            .filter_map(|m| m.verdict.as_ref())
-            .find(|v| v.tone == tone)
+            .find(|m| m.verdict.as_ref().is_some_and(|v| v.tone == tone))
         {
-            return Some(v.clone());
+            return (m.verdict.clone(), Some(m.tip.clone()));
         }
     }
     if status == Some(LoginStatus::LimitReached) {
-        return Some(Verdict {
-            text: LoginStatus::LimitReached.words().to_owned(),
-            tone: Tone::Out,
-        });
+        return (
+            Some(Verdict {
+                text: LoginStatus::LimitReached.words().to_owned(),
+                tone: Tone::Out,
+            }),
+            None,
+        );
     }
-    main.iter()
-        .find(|m| m.kind == "weekly")
-        .or(main.first())
-        .and_then(|m| m.verdict.clone())
+    match main.iter().find(|m| m.kind == "weekly").or(main.first()) {
+        Some(m) => (m.verdict.clone(), m.verdict.as_ref().map(|_| m.tip.clone())),
+        None => (None, None),
+    }
 }
 
 fn ring(meters: &[Meter]) -> Option<f64> {
@@ -2875,7 +2995,7 @@ pub const SIGN_IN_WARN_MS: i64 = 3 * DAY;
 pub const YEAR_MS: i64 = 365 * DAY;
 
 /// "Year-long token until 17 Nov 2027" for a login on one, None otherwise:
-/// its Usage row and, for another runner's, the Runners panel.
+/// its Usage row and, for another runner's, Settings > Runners.
 pub fn year_token_words<Tz: TimeZone>(account: &Account, zone: &Tz) -> Option<String> {
     account
         .year_token
@@ -2967,6 +3087,47 @@ pub struct Card {
     pub symbol: String,
     pub today: Option<(String, String)>,
     pub sections: Vec<CardSection>,
+}
+
+/// Which card has Add a Claude account at its foot. Only one does, however
+/// many pools there are with Claude logins in them: the `claude` one, else the
+/// first with nothing but Claude's, else the first with any. With none
+/// anywhere it's a card of its own, called `title`, added to the end.
+pub fn add_account_card(cards: &mut Vec<Card>, title: &str) -> String {
+    let providers = |c: &Card| {
+        let all = c.sections.iter().flat_map(|s| &s.logins);
+        let claude = all.clone().filter(|l| l.provider == "claude").count();
+        (claude, all.count())
+    };
+    let has_any = |c: &&Card| providers(c).0 > 0;
+    let only_claude = |c: &&Card| providers(c).0 == providers(c).1;
+    let place = cards
+        .iter()
+        .filter(has_any)
+        .find(|c| c.id == "claude")
+        .or_else(|| cards.iter().filter(has_any).find(only_claude))
+        .or_else(|| cards.iter().find(has_any))
+        .map(|c| c.id.clone());
+    place.unwrap_or_else(|| {
+        let id = "threadbear.add-claude".to_owned();
+        cards.push(Card {
+            id: id.clone(),
+            title: title.to_owned(),
+            symbol: "sparkle".to_owned(),
+            today: None,
+            sections: Vec::new(),
+        });
+        id
+    })
+}
+
+/// Add a Claude account's tooltip: where threads find the new login.
+pub fn add_account_tip(own_pools: bool) -> &'static str {
+    if own_pools {
+        "Sign in to another Claude account in Terminal, for a year. Then add it to a pool in Settings > Pools"
+    } else {
+        "Sign in to another Claude account in Terminal, for a year. Threads move to it when one runs low"
+    }
 }
 
 fn spent_today<Tz: TimeZone>(
@@ -3127,6 +3288,7 @@ fn login_row<Tz: TimeZone>(
         Some(q) => q.name.clone(),
         None => account.name(),
     };
+    let (headline, headline_tip) = headline(status, &meters);
     let row = LoginRow {
         id: account.id.clone(),
         part: quota.map(|q| q.name.clone()),
@@ -3156,7 +3318,8 @@ fn login_row<Tz: TimeZone>(
         year_token: year_token_words(account, zone),
         provider: account.provider.clone(),
         ring: ring(&meters),
-        headline: headline(status, &meters),
+        headline,
+        headline_tip,
         five_hour: five_hour_chip(&meters),
         unknown: (status == Some(LoginStatus::NothingKnown) && spend.is_none())
             .then(|| unknown_reason(&account.provider, provider_name)),
@@ -4316,8 +4479,19 @@ mod tests {
         let v = verdict(&w, Pace::of(&w, &[], now).as_ref(), false, now, &zone()).unwrap();
         assert_eq!(
             (v.tone, v.text.as_str()),
-            (Tone::Short, "Runs out Sat 12 am, 2 days before it resets")
+            (Tone::Short, "Runs out 2 days early")
         );
+
+        // Without a reset timestamp, fall back to the run-out day without minutes.
+        let no_reset = window("weekly", "Weekly", 30., None);
+        let pace = Pace {
+            rate: 20.,
+            runs_out_at: Some(now + 36 * HOUR),
+            left_at_reset: None,
+            weekends: None,
+        };
+        let v = verdict(&no_reset, Some(&pace), false, now, &zone()).unwrap();
+        assert_eq!((v.tone, v.text.as_str()), (Tone::Short, "Runs out Sat"));
     }
 
     #[test]
@@ -4327,7 +4501,7 @@ mod tests {
         let v = verdict(&w, Pace::of(&w, &[], now).as_ref(), false, now, &zone()).unwrap();
         assert_eq!(
             (v.tone, v.text.as_str()),
-            (Tone::Spare, "About 30% will go unused, resets Tue 12 pm")
+            (Tone::Spare, "About 30% unused, resets Tue")
         );
     }
 
@@ -4339,7 +4513,7 @@ mod tests {
         let v = verdict(&w, Pace::of(&w, &[], now).as_ref(), false, now, &zone()).unwrap();
         assert_eq!(
             (v.tone, v.text.as_str()),
-            (Tone::Fine, "On track, lasts till Sat 12 pm")
+            (Tone::Fine, "On track, lasts till Sat")
         );
     }
 
@@ -4469,6 +4643,53 @@ mod tests {
     }
 
     // ---- Ported from the Swift app's UsageGroupsTests and AccountUsageTests ----
+
+    #[test]
+    fn one_card_offers_another_claude_account() {
+        let accounts = [
+            login("c1", "claude", Some(90.), 80., false, None),
+            login("c2", "claude", Some(90.), 80., false, None),
+            login("x1", "codex", None, 70., false, None),
+        ];
+        let offered = |pools: &[Pool], accounts: &[Account]| {
+            let mut cards = cards(pools, accounts, None, true, 0, &chrono::Utc);
+            let before = cards.len();
+            let id = add_account_card(&mut cards, "Claude");
+            let card = cards.iter().find(|c| c.id == id).unwrap();
+            (card.title.clone(), cards.len() - before)
+        };
+        let codex = pool("codex", "Codex", &["x1"]);
+        let mixed = pool("mixed", "Mixed", &["x1", "c1"]);
+        let mine = pool("mine", "Mine", &["c1"]);
+        let claude = pool("claude", "Main", &["x1", "c2"]);
+        let on = |title: &str| (title.to_owned(), 0);
+        assert_eq!(
+            offered(&[mixed.clone(), mine.clone(), claude], &accounts),
+            on("Main"),
+            "the claude pool, wherever it is and whatever it's called"
+        );
+        assert_eq!(
+            offered(&[codex.clone(), mixed.clone(), mine], &accounts),
+            on("Mine"),
+            "several: the first with only Claude's"
+        );
+        assert_eq!(
+            offered(&[codex.clone(), mixed.clone()], &accounts),
+            on("Not in a pool"),
+            "one in no pool: where the new login goes too"
+        );
+        let pooled = [accounts[0].clone(), accounts[2].clone()];
+        assert_eq!(offered(&[codex.clone(), mixed], &pooled), on("Mixed"));
+        assert_eq!(
+            offered(&[pool("claude", "Claude", &["x1"])], &accounts),
+            on("Not in a pool"),
+            "a pool called claude with none of Claude's in it"
+        );
+        assert_eq!(offered(&[], &accounts), on("Claude"), "no pools");
+        let own_card = ("Claude".to_owned(), 1);
+        assert_eq!(offered(&[codex], &accounts[2..]), own_card, "no Claude");
+        assert_eq!(offered(&[], &[]), own_card, "no logins at all");
+    }
 
     #[test]
     fn groups_by_pool_then_provider_in_the_pools_order() {
@@ -5079,7 +5300,7 @@ mod tests {
             now,
         );
         row.headline = Some(Verdict {
-            text: "About 46% will go unused, resets Mon 11:07 am".into(),
+            text: "About 46% unused, resets Mon".into(),
             tone: Tone::Spare,
         });
         assert!(can_find_work(&row));
@@ -5110,7 +5331,7 @@ mod tests {
         );
         assert!(fine.unknown.is_none());
         // At its limit on the 5-hour: one red line saying when it's back, not
-        // "Limit reached" over "Used up".
+        // "Limit reached" over "Used up", with the 5-hour window's tooltip.
         let out = row_for(login("c2", "claude", Some(0.), 50., true, Some(back)), now);
         assert_eq!(
             out.headline,
@@ -5119,6 +5340,15 @@ mod tests {
                 tone: Tone::Out
             })
         );
+        assert_eq!(
+            out.headline_tip.as_deref(),
+            Some(out.meters[0].tip.as_str()),
+            "headline tip comes from the 5-hour meter that produced the verdict"
+        );
+        assert!(out
+            .headline_tip
+            .as_deref()
+            .is_some_and(|t| t.starts_with("0% left, resets 3:40 pm")));
         assert_eq!(out.ring, Some(50.), "the ring stays the week's");
         assert_eq!(out.five_hour.as_ref().map(|c| c.tone), Some(Tone::Out));
         // Blocked with nothing saying when it's back.
@@ -5130,6 +5360,7 @@ mod tests {
                 tone: Tone::Out
             })
         );
+        assert_eq!(blocked.headline_tip, None);
         // A week used up rings red at 0.
         let mut week_out = login("c4", "codex", None, 0., true, None);
         week_out.usage = Some(
@@ -5320,6 +5551,12 @@ mod tests {
         let month = tiles(&s, &l.accounts, Range::Month, now, &z);
         assert_eq!(month[2].value, "9.5M");
         assert_eq!(month[2].detail.as_deref(), Some("317k a day"));
+        // Over the four days there are, not a year of them.
+        for (range, title) in [(Range::Year, "365 days"), (Range::All, "All time")] {
+            let long = &tiles(&s, &l.accounts, range, now, &z)[2];
+            assert_eq!((long.title, long.value.as_str()), (title, "9.5M"));
+            assert_eq!(long.detail.as_deref(), Some("2.4M a day"));
+        }
         assert_eq!(
             t[1].tip,
             "Tokens in the last 60 minutes, across every login. Today has averaged 172k an hour."
@@ -5430,6 +5667,50 @@ mod tests {
             "two weeks for quiet weekends"
         );
         assert!(Range::Quarter.stats_days() * DAY >= now - quarter.start);
+        let year = chart(&s, &l.accounts, Range::Year, now, &z);
+        assert_eq!((year.title, year.slots.len()), ("Tokens by week", 52));
+        assert_eq!(year.slots[51], quarter.slots[12]);
+        assert_eq!(year.ticks.len(), 5);
+        assert!(Range::Year.stats_days() * DAY >= now - year.start);
+    }
+
+    #[test]
+    fn all_time_goes_by_the_week_for_a_year_then_by_the_month() {
+        let z = zone();
+        let now = at(14, 30);
+        let l = logins();
+        let all = |first: i64| {
+            let s = stats(vec![(
+                "claude-main",
+                vec![hour_of(first, 5), hour_of(at(9, 0), 7)],
+            )]);
+            let c = chart(&s, &l.accounts, Range::All, now, &z);
+            // Every token is in some bar, and the slots leave no gaps.
+            assert_eq!(c.bars.iter().map(|b| b.tokens).sum::<i64>(), 12);
+            assert!(c.slots.windows(2).all(|w| w[0].0 + w[0].1 == w[1].0));
+            assert_eq!(c.slots.last().map(|(s, len)| s + len), Some(c.end));
+            assert_eq!(c.start, c.slots[0].0);
+            c
+        };
+        assert_eq!(all(at(8, 0)).slots.len(), 1);
+        assert_eq!(all(at(9, 0) - 10 * DAY).slots.len(), 2);
+        let year = all(at(0, 0) - 363 * DAY);
+        assert_eq!((year.title, year.slots.len()), ("Tokens by week", 52));
+        // 29 October 2026, back to 30 October 2025.
+        let months = all(at(0, 0) - 364 * DAY);
+        assert_eq!((months.title, months.slots.len()), ("Tokens by month", 13));
+        assert_eq!(months.slot_words(months.start, now, &z), "Oct 2025");
+        assert_eq!(
+            months
+                .ticks
+                .iter()
+                .map(|(_, w)| w.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Oct 2025", "Jan 2026", "Apr 2026", "Jul 2026"]
+        );
+        assert!(all(at(0, 0) - 2000 * DAY).ticks.len() <= 5);
+        let none = chart(&Stats::default(), &l.accounts, Range::All, now, &z);
+        assert_eq!((none.slots.len(), none.bars.len()), (1, 0));
     }
 
     #[test]
@@ -5451,7 +5732,7 @@ mod tests {
         let meter = Meter::new(&w, &last_week, None, false, now, &z);
         assert_eq!(
             meter.verdict.as_ref().map(|v| v.text.as_str()),
-            Some("Runs out Sun 12 pm, 1 day before it resets")
+            Some("Runs out 1 day early")
         );
         assert_eq!(
             meter.tip,

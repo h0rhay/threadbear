@@ -85,15 +85,6 @@ Feature: Highlights, what a thread has made and shared
     When I press the control "Show Threadbear"
     Then the "Threadbear" project brief in Highlights is expanded
 
-  @highlights.projects @coordinators @project-tasks-off
-  Scenario: A coordinated project's inline brief jumps straight to its tasks and coordinator
-    When I open the project "Threadbear"
-    And the coordinator publishes a task board
-    When I open the thread "Rename the Settings tabs"
-    Then the project brief for "Threadbear" lists the open question "Reconfirm pickup with Barry"
-    When I click the project brief item "Reconfirm pickup with Barry"
-    Then the coordinator's "Tasks" tab is open
-
   @highlights.subagents
   Scenario: Sub-agents are listed with the ones still running first
     When I open the thread "Why is the build slow on CI?"
@@ -134,3 +125,19 @@ Feature: Highlights, what a thread has made and shared
     When I open the thread "Rebuild the three landing pages"
     And I choose "Remove" from the menu of the highlight "copy-review.md"
     Then Highlights doesn't list "copy-review.md"
+
+  @highlights.panel
+  Scenario: Open in Panel keeps a web link beside its thread
+    When I open the thread "Rebuild the three landing pages"
+    And I choose "Open in Panel" from the menu of the highlight "localhost:4321"
+    Then the pane previews the web link "http://localhost:4321/"
+    And nothing was opened in the browser
+    When I press Back in the pane
+    Then the pane shows Highlights
+
+  @pane.prs
+  Scenario: Open in Panel on a pinned pull request uses the PR tab
+    When I open the thread "Make uploads resume after a crash"
+    And the agent pins the link "https://github.com/acme/app/pull/72" as "Review this"
+    And I choose "Open in Panel" from the menu of the highlight "Review this"
+    Then the pane shows the PR "Fewer approvals when a fork brings in a release"

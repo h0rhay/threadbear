@@ -1,4 +1,4 @@
-// Web panels beside a thread (panel.web, panel.bar, panel.convex): a patch's
+// Web panels beside a thread (panel.web, panel.bar, panel.convex): a plugin's
 // url panel and the Convex panel, ports of the Swift app's WebPanel,
 // WebPanelPool, DockPaneButtons, ConvexPanel and ConvexWebPage
 // (PanelsView.swift), drawn through the web runtime (web_runtime.rs).
@@ -55,7 +55,7 @@ pub(crate) fn frame_now() -> u64 {
 
 /// A page in the pool.
 struct Kept {
-    /// A patch's url, or "convex:<deployment>".
+    /// A plugin panel's url, or "convex:<deployment>".
     key: String,
     page: Rc<PanelPage>,
     /// The frame it was last placed in, and where.
@@ -76,6 +76,9 @@ struct ConvexState {
     key: Option<Key>,
     /// The deployment a key is being asked for.
     fetching: Option<String>,
+    /// How many times a key has been asked for: only the latest answer
+    /// counts (a Reload while the one before is still on its way).
+    asked: u64,
     /// Why there's no key: the runner's words and its error code.
     failure: Option<(String, i64)>,
     sign_in: Option<Login>,
@@ -226,6 +229,16 @@ fn edit_key(keystroke: &Keystroke, cx: &App) -> bool {
     true
 }
 
+/// The middle of the page that has the keyboard, if one does. A press in a
+/// page goes to its own view, so the dock never hears of it.
+pub(crate) fn page_with_keyboard_at(cx: &App) -> Option<Point<Pixels>> {
+    let pages = &panels(cx)?.read(cx).pages;
+    pages
+        .iter()
+        .find(|k| !k.page.hidden() && k.page.has_keyboard())
+        .map(|k| k.drawn.get().1.center())
+}
+
 fn record_edit(command: &str) {
     EDITS.with(|e| {
         let mut e = e.borrow_mut();
@@ -246,14 +259,19 @@ thread_local! {
 /// after everything else in it: counts the frame, then once the panels are
 /// laid out shows the pages placed in it, where they were placed. `menu_at`
 /// is where one of the app's menus is open, if one is; `popover` is the share
-/// popover being up.
-pub(crate) fn sweeper(menu_at: Option<Point<Pixels>>, popover: bool) -> AnyElement {
+/// popover being up. `left_bar` is how far in from the left the hidden left
+/// bar covers the panels while it's out (left_bar.rs).
+pub(crate) fn sweeper(
+    menu_at: Option<Point<Pixels>>,
+    popover: bool,
+    left_bar: Pixels,
+) -> AnyElement {
     let frame = FRAME.with(|f| {
         f.set(f.get() + 1);
         f.get()
     });
     canvas(
-        move |_, window, cx| sweep(frame, menu_at, popover, window, cx),
+        move |_, window, cx| sweep(frame, menu_at, popover, left_bar, window, cx),
         |_, _, window, _| {
             // A press anywhere GPUI draws is one outside every page (a page's
             // own view takes the presses over it), so the keyboard comes back
@@ -379,6 +397,7 @@ fn sweep(
     frame: u64,
     menu_at: Option<Point<Pixels>>,
     popover: bool,
+    left_bar: Pixels,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -400,7 +419,7 @@ fn sweep(
                         && m.origin.x + m.size.width > b.origin.x)
             });
             under_kit_menu.set(under_kit_menu.get() || kit_over);
-            modal || menu_over || kit_over
+            modal || menu_over || kit_over || b.origin.x < left_bar
         };
         crate::review_window::sweep_review_panes(frame, &covered, window, cx);
         if under_kit_menu.get() {
@@ -425,7 +444,7 @@ fn sweep(
                 || (m.origin.x < b.origin.x + b.size.width
                     && m.origin.x + m.size.width > b.origin.x)
         });
-        let covered = modal || menu_over || kit_over;
+        let covered = modal || menu_over || kit_over || b.origin.x < left_bar;
         let was_hidden = kept.page.hidden();
         covered_any |= covered && stamp == frame;
         kit_covered |= kit_over && stamp == frame;
@@ -575,6 +594,24 @@ impl WebPanels {
                 }
                 crate::open_gate::open_web(&url, cx);
             }
+            // Never for a page kept out of sight (its scripts still run), or
+            // once they've gone on to something else.
+            PanelEvent::Ask(url) => {
+                if self
+                    .page(key)
+                    .is_some_and(|p| !p.hidden() && p.last_input_was_click())
+                {
+                    crate::open_gate::open_from_page(&url, cx);
+                }
+            }
+            PanelEvent::LinkRedirected => {
+                self.forget(key);
+                self.failed.insert(
+                    key.to_owned(),
+                    "This link redirects to a different site. Open it in your browser to continue."
+                        .to_owned(),
+                );
+            }
             PanelEvent::Changed => {
                 // A move to another story changes the box's chip (story_chip.rs).
                 if let Some(page) = self.page(key) {
@@ -677,7 +714,17 @@ pub(crate) fn reload_requested(thread: &ThreadSummary, panel_id: &str, cx: &mut 
     };
     let Some(panels) = panels(cx) else { return };
     let key = match &panel.convex {
-        Some(configured) => format!("convex:{}", panels.read(cx).selected(configured)),
+        Some(configured) => {
+            let selected = panels.read(cx).selected(configured);
+            let key = convex_page_key(configured, &selected);
+            // A local deployment's is asked for again, as its bar's Reload
+            // does: it may have been stopped, or started since.
+            if shows_local(configured, &selected) {
+                panels.update(cx, |p, cx| p.renew(&selected, &key, cx));
+                return;
+            }
+            key
+        }
         None => match panel.url.clone().filter(|u| !u.trim().is_empty()) {
             Some(url) => url,
             None => return,
@@ -688,6 +735,26 @@ pub(crate) fn reload_requested(thread: &ThreadSummary, panel_id: &str, cx: &mut 
         if let Some(page) = panels.read(cx).page(&key).cloned() {
             page.reload();
         }
+    }
+}
+
+/// Whether the deployment a panel shows is a local one, on this Mac: its key
+/// is the Convex CLI's own, so there's none to make. Only ever the panel's
+/// configured one: the others the runner lists are the project's cloud ones.
+fn shows_local(configured: &Deployment, selected: &str) -> bool {
+    configured.deployment == selected && convex::is_local(&configured.deployment_url)
+}
+
+/// What a Convex dashboard's page is kept under: its deployment's name, and
+/// for a local one its address too. Two checkouts of one project have local
+/// deployments of the same name, each on a port of its own with a key of its
+/// own, and a page keeps the key and address it was made with (Gemini
+/// review, 11 Dec 2026).
+fn convex_page_key(configured: &Deployment, selected: &str) -> String {
+    if shows_local(configured, selected) {
+        format!("convex:{selected}@{}", configured.deployment_url)
+    } else {
+        format!("convex:{selected}")
     }
 }
 
@@ -762,9 +829,25 @@ pub(crate) fn local_page(
 ) -> AnyElement {
     sealed_page(
         &preview_key(real, scripts_for, live_digest.is_some(), opened),
-        real,
-        scripts_for,
-        live_digest,
+        || {
+            // The file may have moved while the web runtime was installing.
+            if !std::path::Path::new(real).is_file() {
+                return None;
+            }
+            match live_digest {
+                Some(digest) => threadbear_core::local_preview::Site::page_only(
+                    std::path::Path::new(real),
+                    digest.to_owned(),
+                ),
+                None => threadbear_core::local_preview::Site::new(
+                    std::path::Path::new(real),
+                    scripts_for.map(str::to_owned),
+                ),
+            }
+            .map(Arc::new)
+        },
+        scripts_for.is_some(),
+        live_digest.is_some(),
         main,
         window,
         cx,
@@ -794,6 +877,16 @@ fn preview_file(key: &str) -> Option<&str> {
     key.strip_prefix("preview:")?.splitn(3, ':').nth(2)
 }
 
+/// The Live pages viewer can use a saved copy if the local site failed to start.
+pub(crate) fn local_page_failed(real: &str, cx: &App) -> bool {
+    panels(cx).is_some_and(|p| {
+        p.read(cx)
+            .failed
+            .keys()
+            .any(|key| preview_file(key) == Some(real))
+    })
+}
+
 /// Closes every opening of the local page `real` (its file panel closed):
 /// none waits in the pool, holding its share of the app's picture budget
 /// (Gemini's third review, Daybreak 238).
@@ -802,6 +895,7 @@ pub(crate) fn close_local_pages(real: &str, cx: &mut App) {
     panels.update(cx, |p, _| {
         // One asked for this frame isn't made after all.
         p.making.retain(|k| preview_file(k) != Some(real));
+        p.failed.retain(|k, _| preview_file(k) != Some(real));
         let gone: Vec<String> = p
             .pages
             .iter()
@@ -829,11 +923,31 @@ fn placed(drawn: Rc<Cell<(u64, Bounds<Pixels>)>>) -> AnyElement {
     .into_any_element()
 }
 
+/// A saved copy uses the same sealed runtime and script policy as a local live page.
+pub(crate) fn saved_page(
+    key: &str,
+    site: Arc<threadbear_core::local_preview::Site>,
+    main: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let scripts = web_runtime::pages_may_run();
+    sealed_page(
+        &preview_key(key, scripts.then_some("saved"), true, 0),
+        || Some(site),
+        scripts,
+        true,
+        main,
+        window,
+        cx,
+    )
+}
+
 fn sealed_page(
     key: &str,
-    real: &str,
-    scripts_for: Option<&str>,
-    live_digest: Option<&str>,
+    make_site: impl FnOnce() -> Option<Arc<threadbear_core::local_preview::Site>>,
+    scripts: bool,
+    live: bool,
     main: bool,
     window: &mut Window,
     cx: &mut App,
@@ -858,23 +972,12 @@ fn sealed_page(
     }
     if panels.update(cx, |p, _| p.making.insert(key.clone())) {
         // A live page gets its own bytes and nothing beside it.
-        let site = match live_digest {
-            Some(digest) => threadbear_core::local_preview::Site::page_only(
-                std::path::Path::new(real),
-                digest.to_owned(),
-            ),
-            None => threadbear_core::local_preview::Site::new(
-                std::path::Path::new(real),
-                scripts_for.map(str::to_owned),
-            ),
-        };
-        match site {
+        match make_site() {
             Some(site) => {
-                let site = Arc::new(site);
-                let preview = if live_digest.is_some() && scripts_for.is_some() {
+                let preview = if live && scripts {
                     threadbear_web::PreviewSite::live(site)
                 } else {
-                    threadbear_web::PreviewSite::new(site, scripts_for.is_some())
+                    threadbear_web::PreviewSite::new(site, scripts)
                 };
                 let (panels, url) = (panels.clone(), preview.page_url());
                 // After this frame, as a panel's page is made.
@@ -900,7 +1003,8 @@ fn sealed_page(
             None => {
                 panels.update(cx, |p, cx| {
                     p.making.remove(&key);
-                    p.failed.insert(key, "its folder couldn't be read".into());
+                    p.failed
+                        .insert(key, "the file or its folder couldn't be read".into());
                     cx.notify();
                 });
             }
@@ -957,7 +1061,54 @@ pub(crate) fn section(
     )
 }
 
-/// What a patch's url panel can be: a web page, or one of the app's own
+/// The page of a panel that's in no thread (app_panels.rs), by the panel as
+/// well as its address: a thread's at the same one is a page of its own.
+fn app_page_key(panel: &str, url: &str) -> String {
+    format!("app:{panel} {url}")
+}
+
+pub(crate) fn app_page(
+    app: &Threadbear,
+    panel: &str,
+    url: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let Some(panels) = panels(cx) else {
+        return note("There's no web runtime here.", cx);
+    };
+    let main = window.window_handle() == app.main_window;
+    let id = format!("web-panel-{panel}");
+    let body = render_page(
+        &panels,
+        &id,
+        (app_page_key(panel, url), PanelKind::Thread),
+        url.to_owned(),
+        main,
+        window,
+        cx,
+    );
+    div()
+        .id(SharedString::from(id))
+        .size_full()
+        .child(body)
+        .into_any_element()
+}
+
+/// `reload_requested`, for one that's in no thread.
+pub(crate) fn reload_app_page(panel: &str, url: &str, cx: &App) {
+    let page = panels(cx).and_then(|p| p.read(cx).page(&app_page_key(panel, url)).cloned());
+    if let Some(page) = page {
+        page.reload();
+    }
+}
+
+/// Its buttons, at the end of its bar.
+pub(crate) fn app_page_buttons(panel: &str, url: &str, cx: &App) -> Div {
+    render_page_buttons(url.to_owned(), app_page_key(panel, url), None, cx)
+}
+
+/// What a thread's url panel can be: a web page, or one of the app's own
 /// data: pages (the mock runner's stand-ins). A file or any other scheme
 /// isn't loaded in a panel, which keeps its sign-ins: it opens elsewhere.
 fn loads_in_panel(url: &str) -> bool {
@@ -975,6 +1126,91 @@ fn page_view(
     let Some(url) = panel.url.clone().filter(|u| !u.trim().is_empty()) else {
         return note("This panel has no page to show.", cx);
     };
+    render_page(
+        panels,
+        &format!("web-panel-{}", panel.id),
+        (page_key(url.clone(), pinned), PanelKind::Thread),
+        url,
+        main,
+        window,
+        cx,
+    )
+}
+
+fn web_link_key(opened: u64) -> String {
+    format!("link:{opened}")
+}
+
+/// A redirect can land on a different site. Show Chromium's current origin,
+/// without the query string or any credentials from the link.
+pub(crate) fn web_link_origin(url: &str, opened: u64, cx: &App) -> String {
+    let address = panels(cx)
+        .and_then(|pool| {
+            pool.read(cx)
+                .page(&web_link_key(opened))
+                .map(|page| page.address())
+        })
+        .filter(|address| !address.is_empty());
+    threadbear_web::site(address.as_deref().unwrap_or(url)).unwrap_or_else(|| "Web page".to_owned())
+}
+
+/// A link has no tab to come back to once its preview is dismissed. Don't
+/// let a closed page keep running or evict another panel from the pool.
+pub(crate) fn close_web_link(opened: u64, cx: &mut App) {
+    if let Some(pool) = panels(cx) {
+        let key = web_link_key(opened);
+        pool.update(cx, |pool, _| {
+            pool.making.remove(&key);
+            pool.forget(&key);
+        });
+    }
+}
+
+/// A link opened over a pane section gets a separate view from a panel
+/// at the same URL. The two can be on screen side by side.
+pub(crate) fn render_web_link(
+    url: &str,
+    opened: u64,
+    main: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let Some(panels) = panels(cx) else {
+        return note("There's no web runtime here.", cx);
+    };
+    // A newly installed runtime enters the sandbox at the next app update.
+    if !web_runtime::pages_may_run()
+        && web_runtime::runtime(cx).is_some_and(|r| r.read(cx).state == State::Ready)
+    {
+        return away(
+            web_runtime::not_sealed_words(),
+            Some(Opener {
+                url: url.to_owned(),
+                tip: "Open in browser".into(),
+            }),
+            cx,
+        );
+    }
+    render_page(
+        &panels,
+        "web-link",
+        (web_link_key(opened), PanelKind::Link),
+        url.to_owned(),
+        main,
+        window,
+        cx,
+    )
+}
+
+fn render_page(
+    panels: &Entity<WebPanels>,
+    id: &str,
+    (key, kind): (String, PanelKind),
+    url: String,
+    main: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
     let open = Some(Opener {
         url: url.clone(),
         tip: "Open in browser".into(),
@@ -986,23 +1222,13 @@ fn page_view(
             cx,
         );
     }
-    match running(
-        &format!("web-panel-{}", panel.id),
-        "this panel's page",
-        main,
-        open.clone(),
-        window,
-        cx,
-    ) {
-        Ok(parent) => slot(
-            panels,
-            &page_key(url.clone(), pinned),
-            &url,
-            || PanelKind::Patch,
-            parent,
-            open,
-            cx,
-        ),
+    let wants = if matches!(kind, PanelKind::Link) && !web_runtime::pages_may_run() {
+        "web links here after Threadbear's next update"
+    } else {
+        "this panel's page"
+    };
+    match running(id, wants, main, open.clone(), window, cx) {
+        Ok(parent) => slot(panels, &key, &url, || kind, parent, open, cx),
         Err(instead) => instead,
     }
 }
@@ -1159,31 +1385,42 @@ pub(crate) fn bar_buttons(app: &Threadbear, panel_id: &str, cx: &mut App) -> Opt
     let mut row = h_flex().flex_none().items_center().pr(px(4.));
     if let Some(configured) = &panel.convex {
         let selected = panels.read(cx).selected(configured);
-        let key = page_key(format!("convex:{selected}"), pinned);
+        let kept_as = convex_page_key(configured, &selected);
+        let key = page_key(kept_as.clone(), pinned);
         let page = panels.read(cx).page(&key).cloned();
         // A key and a reload only mean something with the dashboard here.
         let here = web_runtime::runtime(cx).is_some_and(|r| r.read(cx).engine == Engine::Running);
+        // A local deployment's key is the Convex CLI's own: none to make.
+        // Its Reload asks the runner again instead, which looks at whether
+        // it's running and reads its key afresh.
+        let local = shows_local(configured, &selected);
         if here {
             let (renew, reload) = (panels, page.clone());
             let deployment = selected.clone();
-            row = row.child(bar_button(
-                "web-bar-key",
-                "key",
-                format!("Make a new deploy key for {selected}, if the old one was revoked"),
-                false,
-                p,
-                move |cx| {
-                    renew.update(cx, |p, cx| p.renew(&deployment, cx));
-                },
-            ));
+            if !local {
+                let (renew, deployment, kept_as) =
+                    (renew.clone(), deployment.clone(), kept_as.clone());
+                row = row.child(bar_button(
+                    "web-bar-key",
+                    "key",
+                    format!("Make a new deploy key for {selected}, if the old one was revoked"),
+                    false,
+                    p,
+                    move |cx| {
+                        renew.update(cx, |p, cx| p.renew(&deployment, &kept_as, cx));
+                    },
+                ));
+            }
             row = row.child(bar_button(
                 "web-bar-reload",
                 "arrow.clockwise",
                 "Reload panel".into(),
                 page.as_ref().is_some_and(|pg| pg.loading()),
                 p,
-                move |_| {
-                    if let Some(page) = &reload {
+                move |cx| {
+                    if local {
+                        renew.update(cx, |p, cx| p.renew(&deployment, &kept_as, cx));
+                    } else if let Some(page) = &reload {
                         page.reload();
                     }
                 },
@@ -1204,10 +1441,34 @@ pub(crate) fn bar_buttons(app: &Threadbear, panel_id: &str, cx: &mut App) -> Opt
         return Some(row.into_any_element());
     }
     let url = panel.url.filter(|u| !u.trim().is_empty())?;
-    let page = panels
-        .read(cx)
-        .page(&page_key(url.clone(), pinned))
-        .cloned();
+    Some(
+        render_page_buttons(
+            url.clone(),
+            page_key(url, pinned),
+            app.composers.get(&thread.id),
+            cx,
+        )
+        .into_any_element(),
+    )
+}
+
+pub(crate) fn link_buttons(url: &str, opened: u64, cx: &App) -> Div {
+    let key = web_link_key(opened);
+    let current = panels(cx)
+        .and_then(|pool| pool.read(cx).page(&key).map(|page| page.address()))
+        .filter(|address| threadbear_web::site(address).is_some());
+    render_page_buttons(current.unwrap_or_else(|| url.to_owned()), key, None, cx)
+}
+
+fn render_page_buttons(
+    url: String,
+    key: String,
+    composer: Option<&Entity<crate::composer::Composer>>,
+    cx: &App,
+) -> Div {
+    let page = panels(cx).and_then(|panels| panels.read(cx).page(&key).cloned());
+    let p = palette(cx);
+    let mut row = h_flex().flex_none().items_center().pr(px(4.));
     // Its own page moved on to another (a same-site link, a script's
     // window.open): back a page at a time.
     if let Some(page) = page.clone().filter(|pg| pg.can_go_back()) {
@@ -1221,8 +1482,7 @@ pub(crate) fn bar_buttons(app: &Threadbear, panel_id: &str, cx: &mut App) -> Opt
         ));
     }
     // Pin notes on the page for the thread's box (panel_pins.rs).
-    if let (Some(page), Some(composer)) = (page.clone(), app.composers.get(&thread.id)) {
-        let key = page_key(url.clone(), pinned);
+    if let (Some(page), Some(composer)) = (page.clone(), composer) {
         let on = crate::panel_pins::active(&key);
         let composer = composer.downgrade();
         row = row.child(bar_button(
@@ -1256,7 +1516,7 @@ pub(crate) fn bar_buttons(app: &Threadbear, panel_id: &str, cx: &mut App) -> Opt
         false,
         p,
         move |cx| {
-            // The panel's page is the patch's to say: a web page opens, anything
+            // The panel's page is the plugin's to say: a web page opens, anything
             // else goes through the gate's rules as any link does.
             if loads_in_panel(&url) && !url.starts_with("data:") {
                 crate::files::open_web(&url, cx);
@@ -1265,13 +1525,13 @@ pub(crate) fn bar_buttons(app: &Threadbear, panel_id: &str, cx: &mut App) -> Opt
             }
         },
     ));
-    Some(row.into_any_element())
+    row
 }
 
 /// `PaneHeaderButton`: a 26-point square with its symbol, grey until the
 /// pointer's on it. `busy` shows a spinner in its place while what it
 /// started is under way (a reload), and still takes a click.
-fn bar_button(
+pub(crate) fn bar_button(
     id: &'static str,
     symbol: &str,
     tip: String,
@@ -1345,6 +1605,22 @@ impl WebPanels {
         keys: bool,
         cx: &mut Context<Self>,
     ) {
+        // The project's env file changed under an open panel (another
+        // deployment, or a local one back on another port): what's held is
+        // the old one's, and so is its page, with its key and address in it.
+        if let Some(old) = self
+            .convex
+            .get(state_key)
+            .filter(|s| s.configured != *configured)
+            .map(|s| s.configured.clone())
+        {
+            self.convex.remove(state_key);
+            for of in [&old, configured] {
+                let key = convex_page_key(of, &of.deployment);
+                self.forget(&pinned_key(&key));
+                self.forget(&key);
+            }
+        }
         if !self.convex.contains_key(state_key) {
             self.convex.insert(
                 state_key.to_owned(),
@@ -1379,12 +1655,19 @@ impl WebPanels {
         state.loading_choices = true;
         let params =
             json!({ "threadId": state.thread, "panelId": state.panel, "refresh": refresh });
+        let asked_for = state.configured.clone();
         let state_key = state_key.to_owned();
         cx.spawn(async move |this, cx| {
             let answer = crate::call(client, "panels.convexDeployments", params).await;
             this.update(cx, |p, cx| {
                 let selected = p.convex.get(&state_key).map(|s| p.selected(&s.configured));
-                let Some(state) = p.convex.get_mut(&state_key) else {
+                // The panel's deployment changed while this was on its way
+                // (ensure_convex): it's the old one's answer.
+                let Some(state) = p
+                    .convex
+                    .get_mut(&state_key)
+                    .filter(|s| s.configured == asked_for)
+                else {
                     return;
                 };
                 match answer
@@ -1434,13 +1717,21 @@ impl WebPanels {
         }
         state.failure = None;
         state.fetching = Some(target.clone());
+        state.asked += 1;
+        let asked = state.asked;
         let params = json!({ "threadId": state.thread, "panelId": state.panel, "deployment": target, "renew": renew });
         let state_key = state_key.to_owned();
         cx.spawn(async move |this, cx| {
             let answer = crate::call(client, "panels.convexKey", params).await;
             this.update(cx, |p, cx| {
                 let now = p.convex.get(&state_key).map(|s| p.selected(&s.configured));
-                let Some(state) = p.convex.get_mut(&state_key) else {
+                // As load_choices: not an answer for a deployment the panel
+                // has since moved off, or the same one at its old address.
+                let Some(state) = p
+                    .convex
+                    .get_mut(&state_key)
+                    .filter(|s| s.configured == configured && s.asked == asked)
+                else {
                     return;
                 };
                 // A newer choice was made while this was on its way.
@@ -1471,15 +1762,20 @@ impl WebPanels {
         cx.notify();
     }
 
-    /// New deploy key: drops the page with the old key and asks for a fresh one.
-    fn renew(&mut self, deployment: &str, cx: &mut Context<Self>) {
-        self.forget(&format!("convex:{deployment}"));
-        self.forget(&pinned_key(&format!("convex:{deployment}")));
+    /// New deploy key (or a local deployment's Reload): drops the page kept
+    /// as `kept_as`, with the old key in it, and asks the runner again for
+    /// every panel showing that page.
+    fn renew(&mut self, deployment: &str, kept_as: &str, cx: &mut Context<Self>) {
+        self.forget(&pinned_key(kept_as));
+        self.forget(kept_as);
         self.renewing.insert(deployment.to_owned());
         let states: Vec<String> = self
             .convex
             .iter()
-            .filter(|(_, s)| self.selected(&s.configured) == deployment)
+            .filter(|(_, s)| {
+                self.selected(&s.configured) == deployment
+                    && convex_page_key(&s.configured, deployment) == kept_as
+            })
             .map(|(k, _)| k.clone())
             .collect();
         for key in states {
@@ -1850,10 +2146,15 @@ fn convex_body(
         let origin = convex::origin_of(&url);
         let script = move || PanelKind::Convex {
             credentials_script: convex::credentials_script(&key, &origin),
+            local: convex::is_local(&key.deployment_url),
         };
+        let kept_as = panels.read(cx).convex.get(state_key).map_or_else(
+            || format!("convex:{selected}"),
+            |s| convex_page_key(&s.configured, selected),
+        );
         return slot(
             panels,
-            &page_key(format!("convex:{selected}"), pinned),
+            &page_key(kept_as, pinned),
             &url,
             script,
             parent,
@@ -2027,6 +2328,8 @@ fn save_selections(selections: &HashMap<String, String>) {
 /// the Convex dashboard's as the embedded page.
 fn dumped_url(key: &str) -> String {
     let key = key.strip_prefix("pin:").unwrap_or(key);
+    let key =
+        (key.strip_prefix("app:").and_then(|k| k.split_once(' '))).map_or(key, |(_, url)| url);
     key.strip_prefix("convex:")
         .map_or(key.to_owned(), |_| embedded())
 }
@@ -2044,6 +2347,7 @@ fn page_dump(key: &str, kept: Option<&Kept>, frame: u64) -> Value {
                 "title": k.page.title(),
                 "loading": k.page.loading(),
                 "loads": k.page.loads(),
+                "reachesThisMac": k.page.reaches_this_mac(),
                 "canGoBack": k.page.can_go_back(),
                 "hidden": k.page.hidden(),
                 "muted": k.page.muted(),
@@ -2120,7 +2424,7 @@ pub(crate) fn fill_pane_dump(
     let mut buttons: Vec<String> = Vec::new();
     if let Some(configured) = &panel.convex {
         let selected = p.selected(configured);
-        page_key = format!("convex:{selected}");
+        page_key = convex_page_key(configured, &selected);
         let state = p.convex.get(&format!("{}/{}", thread.id, panel.id));
         let choices = state.map(|s| s.choices.clone()).unwrap_or_default();
         let shows = match (blocked.as_ref(), state) {
@@ -2156,9 +2460,11 @@ pub(crate) fn fill_pane_dump(
             }),
         );
         if ready {
-            buttons.push(format!(
-                "Make a new deploy key for {selected}, if the old one was revoked"
-            ));
+            if !shows_local(configured, &selected) {
+                buttons.push(format!(
+                    "Make a new deploy key for {selected}, if the old one was revoked"
+                ));
+            }
             buttons.push("Reload panel".into());
         }
         if convex::browser_url(&selected).is_some() {

@@ -41,6 +41,8 @@ export const quietInboxPart = {
     const seq = this.looseEndsCard(st);
     if (seq === undefined) return;
     if (turnVisualOrPinWhy(this, st, seq, '')) return;
+    // One of Mike's tasks was finished here: his to tick off.
+    if (this.taskWaitWhy?.(rec.id)) return;
     let ends: LooseEnd[];
     try {
       // The done card's own check of this card, if it's going (looseEnds).
@@ -52,7 +54,7 @@ export const quietInboxPart = {
     }
     // Git took a moment. Anything since (a message, a new turn, Mike or a
     // schedule putting it away, the runner stopping) decides instead.
-    if (rt.deleted || this.stopping || rt.turn || rec.queue.length || this.looseEndsCard(st) !== seq || this.bucket(rec) !== 'inbox') return;
+    if (rt.deleted || this.stopping || rt.turn || rec.queue.length || this.looseEndsCard(st) !== seq || this.bucket(rec) !== 'inbox' || this.taskWaitWhy?.(rec.id)) return;
     // Anything left open, or a check-in it booked (that brings it back by
     // itself), keeps it in the inbox.
     delete rt.quietOnceChildrenDone;
@@ -80,7 +82,12 @@ export const quietInboxPart = {
   // spinach lookup was archived before he saw where to buy it.
   helperNobodyTouched(this: Runner, st: ThreadState): boolean {
     const { rec } = st;
-    if (rec.startedBy?.kind !== 'thread' || rec.detached || rec.starredAt || rec.keptOut || rec.reviewOf) return false;
+    // One the main Mac started here, whose replies go back to its starter
+    // there (passedBack), is detached only as its starter isn't here: its
+    // result reaches that thread as a nested helper's does (13 Dec 2026).
+    // Moved to its starter's runner, nothing passes them back any more.
+    const far = Boolean(rec.startedBy?.passedBack && rec.startedBy.threadId && !this.threads.has(rec.startedBy.threadId));
+    if (rec.startedBy?.kind !== 'thread' || (rec.detached && !far) || rec.starredAt || rec.keptOut || rec.reviewOf) return false;
     // Its first message is its starter's brief, whatever it looks like (`tb
     // new` from an agent's shell has no "Sent by the agent" line, so
     // rec.asked can't be trusted for it). Anything of Mike's after that

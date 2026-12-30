@@ -15,6 +15,14 @@ Feature: The Updates panel
     And the Updates panel lists "Codex 0.165.0 is held back because the app-server protocol changed (automatic) [Update anyway] [Go back to 0.163.0]"
     And the Updates panel lists "  Missing: thread/backgroundTerminals/list"
 
+  # It said "The runner is up to date" for up to 6 hours while no check host
+  # could take main's checks, before 21 Dec 2026.
+  @updates.panel
+  Scenario: It says when the runner is waiting for a test machine, naming them
+    When the runner is waiting for cloud and tinker-desk to check main at "301f865"
+    And I open the Updates panel
+    Then the Updates panel lists "The runner hasn't moved to main at 301f865 yet: cloud and tinker-desk haven't been free to check it since 9:12 am. It keeps trying until 3:12 pm, then says the update failed."
+
   @updates.panel
   Scenario: Update installs a CLI's new version, saying so while it runs
     When I open the Updates panel
@@ -71,7 +79,9 @@ Feature: The Updates panel
     Then the Updates panel lists "You changed the old app in 1 place that isn't in this one yet. Port it to rebuild it here, or dismiss it."
     When I press "Start a thread that rebuilds this change in the new app" in the Updates panel
     Then a thread called 'Rebuild "Orange dock badge" in the new app' opens
-    And the Updates panel lists '  > Being rebuilt in Rebuild "Orange dock badge" in the new app'
+    And the Updates panel lists '  > Being rebuilt in Rebuild "Orange dock badge" in the new app [Dismiss]'
+    When I press "Leave this change out of the new app" in the Updates panel
+    Then the Updates panel has no old app changes left
 
   # The app's own update is made up (`updates` with `preview`): a scripted
   # app never follows main, as only the installed one does.
@@ -239,6 +249,55 @@ Feature: The Updates panel
     Then a restart onto it waits for the Terminal
 
   @system.selfupdate
+  Scenario: Checking a busy terminal cancels Restart to Update and focuses the original shell
+    Given the thread "Rename the Settings tabs" works in a folder of its own
+    When the app's next version, def5678, is ready
+    And I open the thread "Rename the Settings tabs"
+    And I press ⌘J
+    And I type "echo half" in the Terminal without pressing Return
+    And I press ⌘J
+    And I open the thread "Morning brief"
+    And I open the Updates panel
+    And I press "Quit and reopen on the new version" in the Updates panel
+    And I press "Cancel the restart and keep working" in the Updates panel
+    Then the Terminal is put away
+    When I press "Quit and reopen on the new version" in the Updates panel
+    And I press Escape
+    Then the Terminal is put away
+    When I press "Quit and reopen on the new version" in the Updates panel
+    # A scripted update exercises confirmation without quitting the test app.
+    And I press "Stop terminal sessions and restart Threadbear" in the Updates panel
+    And I press "Quit and reopen on the new version" in the Updates panel
+    And I press "Check the terminal for Rename the Settings tabs" in the Updates panel
+    Then the open thread is "Rename the Settings tabs"
+    And the Terminal is showing a shell in the thread's folder
+    And the Terminal has the keyboard
+    And the Terminal's prompt has "echo half" on it
+    And a restart onto it waits for the Terminal
+
+  @system.selfupdate @windows-pending
+  Scenario: Restart to Update finds a running program in a different thread
+    Given the thread "Rename the Settings tabs" works in a folder of its own
+    And the thread "Morning brief" works in a folder of its own
+    When the app's next version, def5678, is ready
+    And I open the thread "Rename the Settings tabs"
+    And I press ⌘J
+    Then a restart onto it waits for nothing
+    When I type "sleep 30" and press Return in the Terminal
+    Then a restart onto it waits for the Terminal
+    When I press ⌘J
+    And I open the thread "Morning brief"
+    And I press ⌘J
+    And I type "echo pending" in the Terminal without pressing Return
+    And I open the Updates panel
+    And I press "Quit and reopen on the new version" in the Updates panel
+    And I press "Check the terminal for Rename the Settings tabs" in the Updates panel
+    Then the open thread is "Rename the Settings tabs"
+    And the Terminal is showing a shell in the thread's folder
+    And the Terminal has the keyboard
+    And a restart onto it waits for the Terminal
+
+  @system.selfupdate
   Scenario: Back from restarting onto the next version, the list and the thread are as they were
     When the app comes back from restarting onto its next version on the Scheduled list with "Morning brief" open
     Then the sidebar shows the Scheduled list with "Morning brief" open
@@ -254,6 +313,15 @@ Feature: The Updates panel
     And I open the thread "Add dark mode to the dashboard"
     And the app comes back from restarting onto its next version with "A very long thread" open
     Then the view isn't at the bottom
+    And what I was reading is still on screen
+
+  @system.selfupdate @long-thread
+  Scenario: Back from restarting onto the next version, work I'd opened and was reading is open again
+    When I open the thread "A very long thread"
+    And I open the work around call "c230" and read from there
+    And I open the thread "Add dark mode to the dashboard"
+    And the app comes back from restarting onto its next version with "A very long thread" open
+    Then nothing older has been read
     And what I was reading is still on screen
 
   # The new build starts under the old window, shows the same thread in the
@@ -296,3 +364,29 @@ Feature: The Updates panel
     When the web runtime is behind but waiting on cef-rs
     And I open the Updates panel
     Then the Updates panel lists "Web runtime: CEF is over two weeks behind stable. Waiting on cef-rs to support it. Chromium's sandbox is off."
+
+  @updates.panel
+  Scenario: A running release offers its highlights once and keeps them in Updates
+    When my running copy has two highlights from 14 Dec
+    Then the release tour says "2 highlights from 14 Dec"
+    When I press "View the highlights" on the release tour
+    Then the release tour says "1 of 2 · Persistent mode for Codex"
+    When I press "Next highlight" on the release tour
+    Then the release tour says "2 of 2 · Your pool can switch models"
+    When I press "Finish the tour" on the release tour
+    And my running copy has two highlights from 14 Dec
+    And I open the Updates panel
+    Then the Updates panel lists "What’s new · 14 Dec"
+    And the release invitation has gone
+    When I press "Replay the highlights" in the Updates panel
+    Then the release tour says "1 of 2 · Persistent mode for Codex"
+
+  @updates.panel
+  Scenario: I can dismiss the invitation without opening a highlight
+    When my running copy has two highlights from 14 Dec
+    Then the release tour says "2 highlights from 14 Dec"
+    When I press "Dismiss this invitation" on the release tour
+    Then the release invitation has gone
+    When I open the Updates panel
+    And I press "Replay the highlights" in the Updates panel
+    Then the release tour says "1 of 2 · Persistent mode for Codex"

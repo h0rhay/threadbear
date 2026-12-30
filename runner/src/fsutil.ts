@@ -3,6 +3,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { IS_WINDOWS } from './platform.ts';
+import { withSpareRoom } from './spare-room.ts';
 
 // Windows won't rename over a file another program has open without allowing
 // that (antivirus, the indexer, a backup, a viewer): the rename fails with
@@ -13,7 +14,7 @@ const RENAME_RETRY_MS = [10, 25, 50, 100, 200, 400, 800, 1600];
 const RENAME_BUSY = new Set(['EPERM', 'EBUSY', 'EACCES']);
 
 // A pause that holds this thread, as the writes it serves are synchronous.
-function sleepSync(ms: number): void {
+export function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
@@ -31,8 +32,14 @@ export function renameWithRetry(from: string, to: string, retryMs: number[] = RE
 
 // Write to a temp file in the same folder, fsync, then rename, so a crash
 // never leaves a half-written thread.json behind. On Windows the rename is
-// tried again if another program has the file open.
+// tried again if another program has the file open, and on a full disk it
+// uses the spare room.
 export function atomicWriteFileSync(file: string, data: string | Buffer, mode?: number): void {
+  const bytes = typeof data === 'string' ? Buffer.from(data) : data;
+  withSpareRoom(path.dirname(file), bytes.length, () => atomicWriteOnce(file, bytes, mode));
+}
+
+function atomicWriteOnce(file: string, bytes: Buffer, mode?: number): void {
   const dir = path.dirname(file);
   fs.mkdirSync(dir, { recursive: true });
   const tmp = path.join(dir, `.${path.basename(file)}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
@@ -42,7 +49,6 @@ export function atomicWriteFileSync(file: string, data: string | Buffer, mode?: 
       // A write can take only part of it and say so in the count, as a nearly
       // full disk does (THREADBEAR-1R). Keep going, so the next one gets the
       // ENOSPC, or the rename below would put a cut-off file over a good one.
-      const bytes = typeof data === 'string' ? Buffer.from(data) : data;
       for (let done = 0; done < bytes.length; ) {
         const wrote = fs.writeSync(fd, bytes, done, bytes.length - done);
         if (wrote <= 0) throw new Error(`could not write ${file}: no progress at byte ${done}`);
@@ -147,7 +153,7 @@ export async function removeTempFilesAsync(...dirs: string[]): Promise<number> {
   return removed;
 }
 
-function pidAlive(pid: number): boolean {
+export function pidAlive(pid: number): boolean {
   // 0 or less would ask about a process group, which is always there.
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try {
@@ -160,8 +166,8 @@ function pidAlive(pid: number): boolean {
   }
 }
 
-// The runner's own folders (main.ts sets them at start). A sandboxed agent
-// may not read secrets/ but can read what the runner copies for it, and a
+// The runner's own folders (main.ts sets them at start). An agent below
+// Full access may not read secrets/ but can read what the runner copies for it, and a
 // path it names can be swapped for a link after any check on the name: so a
 // copy is refused when the file opened is one of the secrets, however it was
 // reached (R15, Gemini's review).
@@ -191,7 +197,15 @@ export function isRunnerSecret(st: fs.Stats): boolean {
     }
     return false;
   };
-  return guarded.secrets.some((d) => walk(d, 2));
+  return guarded.secrets.some((d) => {
+    // A legacy login token is a single file, not a secrets folder.
+    try {
+      const entry = fs.lstatSync(d, { throwIfNoEntry: false });
+      return entry?.isFile() ? entry.dev === st.dev && entry.ino === st.ino : !!entry && walk(d, 2);
+    } catch {
+      return false;
+    }
+  });
 }
 
 // Whether file (or the nearest folder of it that's there) is in the runner's
@@ -223,6 +237,15 @@ export function inRunnerHome(file: string): boolean {
       if (up === at) return false;
       at = up;
     }
+  }
+}
+
+/** Whether a file is in a folder once every link on the way to both is followed. False for one that isn't there. */
+export function isReallyIn(file: string, dir: string): boolean {
+  try {
+    return fs.realpathSync(file).startsWith(fs.realpathSync(dir) + path.sep);
+  } catch {
+    return false;
   }
 }
 

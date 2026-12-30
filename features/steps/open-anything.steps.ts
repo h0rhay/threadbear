@@ -2,7 +2,7 @@ import { Then, When } from '@cucumber/cucumber';
 import type { ThreadbearWorld } from '../support/world.ts';
 
 // ⌘K's box (desktop/gpui/src/open_anything.rs). The dump's `anything` has
-// each group's entries as their lines read: the title, a panel's count, then
+// each tab's entries (the librarian's too) as their lines read: the title, a panel's count, then
 // " | " and what's on the right ("Inbox | ⌘1").
 
 Then('the Open Anything box is up', async function (this: ThreadbearWorld) {
@@ -29,6 +29,16 @@ Then('the box lists {string} under {string}', async function (this: ThreadbearWo
   await this.until(`"${line}" under ${group}`, (d) => d.anything?.groups.find((g) => g.title === group)?.items.includes(line));
 });
 
+// Settled: the search for what's typed is back, so an early tab isn't it.
+Then("the box's tab is {string}", async function (this: ThreadbearWorld, tab: string) {
+  await this.until(`the ${tab} tab showing in the box`, (d) => d.anything?.tab === tab && d.anything.matched === d.anything.query);
+});
+
+When("I click the box's {string} tab", async function (this: ThreadbearWorld, tab: string) {
+  const count = (await this.app.dump()).anything?.groups.find((g) => g.title === tab)?.items.length ?? 0;
+  await this.app.do({ cmd: 'click', title: `${tab}, ${count}` });
+});
+
 Then("the box's pick is {string}", async function (this: ThreadbearWorld, title: string) {
   await this.until(`${title} picked in the box`, (d) => d.anything?.picked === title);
 });
@@ -41,8 +51,22 @@ Then('the box lists the thread {string}', async function (this: ThreadbearWorld,
   await this.until(`"${title}" under Threads`, (d) => d.anything?.groups.find((g) => g.title === 'Threads')?.items.some((i) => i === title || i.startsWith(`${title} | `)));
 });
 
-// Describing a thread to the librarian (experiment askBox; the rules are
-// desktop/core/src/ask_box.rs). Its group is the box's last, "Librarian":
+// A thread something else started has that symbol where its icon goes (the
+// sidebar's: a clock, a paw, the tool's own), and its row's tip says who.
+Then('the box marks {string} with {string}, saying {string}', async function (this: ThreadbearWorld, title: string, symbol: string, words: string) {
+  await this.until(`"${title}" marked ${symbol}, saying "${words}"`, (d) => d.anything?.startedBy?.some((s) => s.title === title && s.symbol === symbol && s.tip.endsWith(words)));
+});
+
+Then('the box has no mark on {string}', async function (this: ThreadbearWorld, title: string) {
+  await this.until(`"${title}" listed without a mark`, (d) => {
+    const a = d.anything;
+    const listed = a?.groups.some((g) => g.items.some((i) => i === title || i.startsWith(`${title} | `)));
+    return listed && !a?.startedBy?.some((s) => s.title === title);
+  });
+});
+
+// Describing a thread to the librarian (the rules are
+// desktop/core/src/ask_box.rs). Its group is the last under Threads, "Librarian":
 // one row to ask with or saying it's looking, then the threads it found, or
 // a line that can't be picked. The dump's `anything.librarian` has where
 // it's up to and what it found; the mock's `asked` what the runner heard.
@@ -70,12 +94,6 @@ Then('the librarian was never asked which thread', async function (this: Threadb
   if (heard.texts.length) throw new Error(`the runner was asked ${JSON.stringify(heard.texts)}`);
   const d = await this.app.dump();
   if (d.anything?.groups.some((g) => g.title === 'Librarian')) throw new Error('the box has a Librarian group');
-});
-
-// With the experiment off the app doesn't warm the model's process either.
-Then('the runner was never warmed for the librarian', async function (this: ThreadbearWorld) {
-  const heard = await asked(this);
-  if (heard.warms) throw new Error(`the runner was warmed ${heard.warms} times with the experiment off`);
 });
 
 Then("the box's pick is one of its own", async function (this: ThreadbearWorld) {

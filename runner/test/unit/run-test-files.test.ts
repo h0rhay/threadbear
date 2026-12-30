@@ -6,9 +6,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
-import { PATIENCE_MS } from '../helpers/patience.ts';
+import { PATIENCE_MS, patiently } from '../helpers/patience.ts';
 import { NO_SIGNALS_ON_WINDOWS } from '../helpers/platform.ts';
 import { test } from 'node:test';
+import { resolveProgramOnPath } from '../../src/script-trust.ts';
 
 const helpers = path.resolve(import.meta.dirname, '../helpers');
 const DRIVER = path.join(helpers, 'run-test-files.mjs');
@@ -24,14 +25,60 @@ import fs from 'node:fs';
 test(${JSON.stringify(name)}, () => { fs.appendFileSync(${JSON.stringify(path.join(dir, 'log'))}, ${JSON.stringify(`${name}\n`)}); ${body} });
 `);
   }
+  const env: NodeJS.ProcessEnv = {};
   const run = (...args: string[]) => {
     fs.rmSync(path.join(dir, 'log'), { force: true });
-    const r = spawnSync(process.execPath, [DRIVER, '--test-concurrency=1', ...args], { cwd: dir, encoding: 'utf8', timeout: 60_000 });
+    const r = spawnSync(process.execPath, [DRIVER, '--test-concurrency=1', ...args], { cwd: dir, env: { ...process.env, ...env }, encoding: 'utf8', timeout: 60_000 });
     const log = fs.existsSync(path.join(dir, 'log')) ? fs.readFileSync(path.join(dir, 'log'), 'utf8').trim().split('\n') : [];
     return { status: r.status, out: r.stdout + r.stderr, log };
   };
-  return { dir, run };
+  return { dir, env, run };
 }
+
+test('Mac workers use the selected Apple Git directly and leave custom Git first', { skip: process.platform !== 'darwin' }, (t) => {
+  const f = files(t, { probe: `return import('node:child_process').then(({ execFileSync }) => fs.writeFileSync('found', execFileSync('/usr/bin/which', ['git'])))` });
+  const lookup = (search: string, env = {}) => {
+    const result = spawnSync(process.execPath, [DRIVER, '--import=' + path.join(helpers, 'clean-env.ts'), 'test/probe.test.mjs'], {
+      cwd: f.dir, env: { ...process.env, ...env, PATH: search }, encoding: 'utf8', timeout: 30_000,
+    });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    return fs.realpathSync(fs.readFileSync(path.join(f.dir, 'found'), 'utf8').trim());
+  };
+  assert.equal(lookup('/usr/bin:/bin', { DEVELOPER_DIR: path.join(f.dir, 'absent') }), '/usr/bin/git');
+  fs.writeFileSync(path.join(f.dir, 'git'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  assert.equal(lookup(f.dir + ':/usr/bin:/bin'), fs.realpathSync(path.join(f.dir, 'git')));
+  const selected = spawnSync('/usr/bin/xcrun', ['--find', 'git'], { encoding: 'utf8' }).stdout?.trim();
+  if (!selected) return t.skip('no developer tools');
+  const core = path.resolve(path.dirname(selected), '../libexec/git-core/git');
+  if (!fs.existsSync(core) || fs.realpathSync(core) !== fs.realpathSync(selected)) return t.skip('no matching git-core link');
+  const choice = resolveProgramOnPath('git', [path.dirname(core)], { strict: true, top: path.resolve(helpers, '../../..') });
+  const expected = choice.ok && choice.resolved ? fs.realpathSync(selected) : '/usr/bin/git';
+  assert.equal(lookup('/usr/bin/:/bin'), expected);
+});
+
+test('Mac workers skip a Git installation under a temporary directory', { skip: process.platform !== 'darwin' }, (t) => {
+  if (spawnSync('/usr/bin/xcrun', ['--find', 'git']).status !== 0) return t.skip('no Apple Git for the fallback');
+  const f = files(t, { paths: `fs.writeFileSync('paths', process.env.PATH);
+return import('node:child_process').then(({ execFileSync }) => execFileSync('git', ['--version']));` });
+  // Simulate xcrun selecting a developer directory that strict PATH checks reject.
+  const executable = path.join(f.dir, 'bin/git');
+  const core = path.join(f.dir, 'libexec/git-core');
+  fs.mkdirSync(path.dirname(executable));
+  fs.mkdirSync(core, { recursive: true });
+  fs.writeFileSync(executable, '', { mode: 0o755 });
+  fs.symlinkSync(executable, path.join(core, 'git'));
+  const preload = path.join(f.dir, 'developer.mjs');
+  fs.writeFileSync(preload, `import child from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+const original = child.execFileSync;
+child.execFileSync = (file, ...args) => file === '/usr/bin/xcrun' ? ${JSON.stringify(executable)} : original(file, ...args);
+syncBuiltinESMExports();`);
+  const result = spawnSync(process.execPath, ['--import', preload, DRIVER, '--import=' + path.join(helpers, 'clean-env.ts'), 'test/paths.test.mjs'], {
+    cwd: f.dir, env: { ...process.env, PATH: '/usr/bin:/bin' }, encoding: 'utf8', timeout: 30_000,
+  });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(fs.readFileSync(path.join(f.dir, 'paths'), 'utf8'), '/usr/bin:/bin');
+});
 
 test('files run longest first by the times kept, new ones before them all, and each run writes its times', (t) => {
   const f = files(t, { a: '', b: '', c: '', d: '' });
@@ -111,6 +158,52 @@ test('stopped with SIGTERM, it ends the files still running and the reporters st
 // the driver's own, and the Codex adapter tests' socket paths grew past
 // Linux's limit: both files hung (24 Nov 2026). node --test loads it only
 // in the files' processes, and so does this.
+test('a file whose process freezes as it exits is killed and fails by name, and the rest still run', NO_SIGNALS_ON_WINDOWS, (t) => {
+  const f = files(t, { a: "process.on('SIGTERM', () => {}); process.on('exit', () => { for (;;); });", b: '' });
+  const r = f.run('--test-force-exit', '--test-timeout=60000', '--file-limit=4000', 'test/*.test.mjs');
+  assert.equal(r.status, 1, r.out);
+  assert.deepEqual(r.log, ['a', 'b']);
+  assert.match(r.out, /test\/a\.test\.mjs was still running after 4 s, so its process was killed/);
+  // The line deploy-steps.mjs's failedTestFiles reads to run it again alone.
+  assert.match(r.out, /^test at test\/a\.test\.mjs:1:1$/m);
+  assert.doesNotMatch(r.out, /^test at test\/b\.test\.mjs/m);
+});
+
+test('a file whose process takes too much memory is killed and fails by name, saying why, and the rest still run', NO_SIGNALS_ON_WINDOWS, (t) => {
+  const f = files(t, { a: 'return new Promise((r) => setTimeout(r, 50_000));', b: '' });
+  // The real ps, with a's memory made 700 MB. Really holding that much didn't
+  // show on a Mac short of memory: macOS compressed it, ps leaves that out, and
+  // bruce's update failed here with 700 MB held and at most 429 seen (28 Dec 2026).
+  const real = spawnSync('which', ['ps'], { encoding: 'utf8' }).stdout.trim();
+  fs.mkdirSync(path.join(f.dir, 'bin'));
+  fs.writeFileSync(path.join(f.dir, 'bin', 'ps'), `#!/bin/sh\n'${real}' "$@" | awk '/ test\\/a\\.test\\.mjs *$/ { $3 = 700 * 1024 } { print }'\n`, { mode: 0o755 });
+  f.env.PATH = `${path.join(f.dir, 'bin')}:${process.env.PATH}`;
+  const report = path.join(f.dir, 'stopped.json');
+  const r = f.run('--test-force-exit', '--memory-limit=500', 'test/*.test.mjs');
+  assert.equal(r.status, 1, r.out);
+  assert.deepEqual(r.log, ['a', 'b']);
+  assert.match(r.out, /test\/a\.test\.mjs was using 700 MB of memory \(the limit is 500 MB; .*\), so its process was killed/);
+  f.run('--test-force-exit', '--memory-limit=500', `--fail-fast=${report}`, 'test/*.test.mjs');
+  assert.match(fs.readFileSync(report, 'utf8'), /test\/a\.test\.mjs \(the file, naming no test: killed for using \d+ MB of memory/);
+});
+
+test('a ps that hangs neither keeps the run going once its files are done nor has more started behind it', NO_SIGNALS_ON_WINDOWS, async (t) => {
+  const f = files(t, { a: 'return new Promise((r) => setTimeout(r, 1500));' });
+  const looks = path.join(f.dir, 'looks');
+  fs.mkdirSync(path.join(f.dir, 'bin'));
+  fs.writeFileSync(path.join(f.dir, 'bin', 'ps'), `#!/bin/sh\necho $$ >>'${looks}'\nexec sleep 100\n`, { mode: 0o755 });
+  // A look every 50 ms. (Its sleep outlasts the wait below for it to go.)
+  const r = spawnSync(process.execPath, [DRIVER, '--file-limit=1000', 'test/a.test.mjs'], {
+    cwd: f.dir, encoding: 'utf8', timeout: 40_000, env: { ...process.env, PATH: `${path.join(f.dir, 'bin')}:${process.env.PATH}` },
+  });
+  assert.equal(r.status, 0, `${r.signal} ${r.stdout}${r.stderr}`);
+  const pids = fs.readFileSync(looks, 'utf8').trim().split('\n').map(Number);
+  assert.equal(pids.length, 1);
+  const there = () => { try { return process.kill(pids[0], 0); } catch { return false; } };
+  await patiently(() => !there());
+  assert.equal(there(), false, 'and it is gone too');
+});
+
 test('--import is loaded in each file\'s process, and not in the one that runs them', (t) => {
   const f = files(t, { a: '', b: '' });
   const seen = path.join(f.dir, 'imported');
@@ -147,6 +240,15 @@ test('--fail-fast stops at the first failing file and writes which failed, which
   assert.deepEqual(JSON.parse(fs.readFileSync(report, 'utf8')), {
     failed: ['test/b.test.mjs'], tests: ['b'], unfinished: ['test/c.test.mjs', 'test/d.test.mjs'],
   });
+  // A file that fails with no test of its own failing is named itself, with
+  // how its process ended.
+  // Windows has no signals: a killed process there just exits 1.
+  for (const [name, body, how] of [['exits', 'process.exit(3)', 'exit 3'], ['dies', "process.kill(process.pid, 'SIGKILL')", process.platform === 'win32' ? 'exit 1' : 'killed by SIGKILL']] as const) {
+    fs.writeFileSync(path.join(f.dir, 'test', `${name}.test.mjs`), `import { test } from 'node:test';\ntest('fine', () => {});\nprocess.on('beforeExit', () => ${body});\n`);
+    const gone = f.run(`--fail-fast=${report}`, `test/${name}.test.mjs`);
+    assert.equal(gone.status, 1, gone.out);
+    assert.deepEqual(JSON.parse(fs.readFileSync(report, 'utf8')).tests, [`test/${name}.test.mjs (the file, naming no test: ${how})`]);
+  }
   // Nothing failed: no report, and every file ran. A todo that fails isn't
   // a failure, as node --test has it.
   fs.rmSync(report);

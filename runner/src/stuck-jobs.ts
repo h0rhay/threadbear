@@ -15,14 +15,15 @@ import { IS_WINDOWS } from './platform.ts';
 // shell. Every few minutes this looks at idle Claude threads with
 // background work and sends the thread a message about any job that has
 // been going a while, hasn't written output for as long, and (a shell)
-// used next to no CPU since the last look. The agent checks on it and
+// did next to no work since the last look (worked()). The agent checks on it and
 // stops it or carries on; it asks Mike if it can't tell. Once per job.
 //
 // A job that waits on Mike by design is left alone until its own timeout:
 // `browserbear handoff <tab> --wait` sits silent with no CPU until he
 // presses Done (5 Nov: two nudges in a row for one). The shell's command
 // lines show it, so it's told apart from a loop that can never end.
-// So is a `tb land`, which waits its turn in the landing line (isLanding),
+// So is a `tb land`, which waits its turn in the landing line (isLanding), a
+// test run or build waiting its turn on a check host (isHostRun),
 // and anything else of the same thread's while one is going: a loop polling
 // the landing's log can't be tied to it from ps, but is only waiting for it.
 // On 19 Nov a sub-agent's four copies of `until grep … land2.log; do sleep
@@ -49,7 +50,10 @@ export type TaskFile = { startedAt: number; lastOutputAt: number };
 // `processes` are everything under it, with full command lines and when
 // each started, for telling a wait on Mike apart.
 export type BackgroundShell = { taskId?: string; cpuSeconds: number; commands: string[]; processes?: ShellProcess[] };
-type ShellProcess = { command: string; startedAt: number };
+// Only when asked for (`where`, for job-state.ts): the ordinary files its
+// output goes to, whether it goes into a pipe, and its folder.
+export type ShellProcess = { command: string; startedAt: number; pid?: number; cpuSeconds?: number } & Partial<Where>;
+type Where = { files: string[]; piped: boolean; cwd?: string };
 
 // How long past a waiting command's own timeout before it counts as stuck
 // after all: it should have exited by itself by then.
@@ -154,26 +158,67 @@ export function isLanding(commandLine: string, isFile: (path: string) => boolean
   return words.slice(script + 1).find((w) => !w.startsWith('-')) === 'land';
 }
 
-// When the landing running under a shell now started, the earliest if
+// Whether a process is a run on a check host: `bash …/scripts/check-remote.sh`,
+// which ./check.sh starts, or `bash …/desktop/scripts/remote.sh` (GPUI specs
+// and builds). A host takes one at a time, so it can wait there as long as a
+// landing, as silent: its "Waiting for another check" goes in the log or the
+// pipe the agent gave it. On 28 Dec one thread was told twice in two hours
+// that such a run looked stuck. Never a shell whose text only names one.
+export function isHostRun(commandLine: string): boolean {
+  const [shell = '', script = ''] = commandLine.trim().split(/\s+/);
+  return /(^|\/)(ba)?sh$/.test(shell) && /(^|\/)(scripts\/check-remote|desktop\/scripts\/remote)\.sh$/.test(script);
+}
+
+// When the landing or check host run running under a shell now started, the earliest if
 // there are several, or undefined with none. Asked at every look rather
 // than kept like a handoff's deadline: a landing that has ended leaves
 // whatever is still there (a wait loop, say) to be judged as usual, and a
 // handoff earlier in the same shell doesn't cut a landing's time short
 // (Codex's review, 13 Nov).
-function landingStarted(processes: ShellProcess[]): number | undefined {
+export function landingStarted(processes: ShellProcess[]): number | undefined {
   let out: number | undefined;
-  for (const p of processes) if (isLanding(p.command)) out = Math.min(out ?? Infinity, p.startedAt);
+  for (const p of processes) if (isLanding(p.command) || isHostRun(p.command)) out = Math.min(out ?? Infinity, p.startedAt);
   return out;
 }
 
 // The latest a shell's waiting processes said they'd wait until, plus the grace.
-function waitDeadline(processes: ShellProcess[]): number | undefined {
+export function waitDeadline(processes: ShellProcess[]): number | undefined {
   let out: number | undefined;
   for (const p of processes) {
     const wait = waitsOnUserMs(p.command);
     if (wait !== undefined) out = Math.max(out ?? 0, p.startedAt + wait + WAIT_GRACE_MS);
   }
   return out;
+}
+
+// What a shell had used at one look: its total, and each process's own by pid.
+export type CpuLook = { total: number; byPid: Map<number, number> };
+
+export function cpuLook(shell: BackgroundShell): CpuLook {
+  const byPid = new Map<number, number>();
+  for (const p of shell.processes ?? []) if (p.pid !== undefined) byPid.set(p.pid, p.cpuSeconds ?? 0);
+  return { total: shell.cpuSeconds, byPid };
+}
+
+// Whether a shell did real work between two looks. Counted process by
+// process: one that ends takes its CPU out of the total, so a test run with
+// a process per file could seem to use less than nothing while it worked.
+// What those that ended had used is judged too, as the next may have only
+// just started, but by itself: added to the rest, a process would count both
+// when it came and when it went. A wait loop's sleeps come and go as well,
+// but use next to nothing.
+export function worked(before: CpuLook, now: CpuLook): boolean {
+  if (!before.byPid.size || !now.byPid.size) return now.total - before.total >= IDLE_CPU_SECONDS;
+  let used = 0;
+  let ended = 0;
+  for (const [pid, had] of before.byPid) {
+    const cpu = now.byPid.get(pid);
+    // Less than it had: it ended, and the pid went to a new process.
+    if (cpu === undefined || cpu < had) ended += had;
+    if (cpu !== undefined) used += cpu < had ? cpu : cpu - had;
+  }
+  for (const [pid, cpu] of now.byPid) if (!before.byPid.has(pid)) used += cpu;
+  return used >= IDLE_CPU_SECONDS || ended >= IDLE_CPU_SECONDS;
 }
 
 export interface Probe {
@@ -205,8 +250,8 @@ export class StuckJobs {
   private probe: Probe;
   private timer?: TimerHandle;
   private sweeping = false;
-  // CPU seconds each shell had used at the last look, by thread/task.
-  private cpu = new Map<string, number>();
+  // What each shell had used at the last look, by thread/task.
+  private cpu = new Map<string, CpuLook>();
   // When a job waiting on Mike (waitsOnUserMs) stops being left alone, by thread/task.
   private waitDeadline = new Map<string, number>();
   // When the first landing seen under a job started, by thread/task: its
@@ -338,9 +383,10 @@ export class StuckJobs {
             if (now < deadline) continue;
           }
           const before = this.cpu.get(k);
-          this.cpu.set(k, shell.cpuSeconds);
+          const look = cpuLook(shell);
+          this.cpu.set(k, look);
           // Two looks are needed to see how much CPU it's using.
-          if (before === undefined || shell.cpuSeconds - before >= IDLE_CPU_SECONDS) continue;
+          if (before === undefined || worked(before, look)) continue;
           commands = shell.commands;
         }
         const l = stuck.get(thread.threadId) ?? [];
@@ -401,7 +447,10 @@ function message(jobs: Stuck[]): string {
 // The real look at the Mac: output files under /tmp/claude-<uid>, one ps
 // for the process tree and one lsof for the shells' stdout. All async, so
 // a busy Mac never stalls the runner.
-function realProbe(root = path.join('/tmp', `claude-${process.getuid?.() ?? 0}`)): Probe {
+export function realProbe(root = path.join('/tmp', `claude-${process.getuid?.() ?? 0}`)): Omit<Probe, 'shells'> & {
+  taskPath(sessionId: string, taskId: string): string | undefined;
+  shells(sessionIds: string[], opts?: { where?: boolean }): Promise<Map<string, BackgroundShell[]>>;
+} {
   const dirs = new Map<string, string>();
   const sessionDir = (sessionId: string): string | undefined => {
     const known = dirs.get(sessionId);
@@ -421,11 +470,15 @@ function realProbe(root = path.join('/tmp', `claude-${process.getuid?.() ?? 0}`)
     }
     return undefined;
   };
+  const taskPath = (sessionId: string, taskId: string): string | undefined => {
+    const dir = sessionDir(sessionId);
+    return dir && path.join(dir, 'tasks', `${taskId}.output`);
+  };
   return {
+    taskPath,
     async taskFile(sessionId, taskId) {
-      const dir = sessionDir(sessionId);
-      if (!dir) return undefined;
-      const file = path.join(dir, 'tasks', `${taskId}.output`);
+      const file = taskPath(sessionId, taskId);
+      if (!file) return undefined;
       try {
         const own = fs.lstatSync(file);
         // A sub-agent's file links to its transcript, written as it works.
@@ -440,7 +493,7 @@ function realProbe(root = path.join('/tmp', `claude-${process.getuid?.() ?? 0}`)
         return undefined;
       }
     },
-    async shells(sessionIds) {
+    async shells(sessionIds, opts) {
       const out = new Map<string, BackgroundShell[]>();
       const procs = parsePs(await run('ps', ['-axo', 'pid=,ppid=,time=,etime=,command=']));
       const lookedAt = Date.now();
@@ -456,6 +509,8 @@ function realProbe(root = path.join('/tmp', `claude-${process.getuid?.() ?? 0}`)
       const pids = [...roots.values()].flat().map((p) => p.pid);
       // lsof exits 1 when some pid has gone; what it printed still counts.
       const stdout = pids.length ? parseLsof(await run('lsof', ['-a', '-p', pids.join(','), '-d', '1', '-Fpn', '-n', '-P'], true)) : new Map<number, string>();
+      const under = opts?.where ? [...roots.values()].flat().flatMap((s) => subtree(s, kids)).map((p) => p.pid) : [];
+      const where = under.length ? parseWhere(await run('lsof', ['-a', '-p', under.join(','), '-d', 'cwd,1,2', '-Fpftn', '-n', '-P'], true)) : undefined;
       for (const [sessionId, shells] of roots) {
         out.set(
           sessionId,
@@ -466,7 +521,7 @@ function realProbe(root = path.join('/tmp', `claude-${process.getuid?.() ?? 0}`)
               taskId: name?.endsWith('.output') ? path.basename(name, '.output') : undefined,
               cpuSeconds: tree.reduce((sum, p) => sum + p.cpuSeconds, 0),
               commands: tree.map((p) => commandName(p.command)),
-              processes: tree.map((p) => ({ command: p.command, startedAt: lookedAt - p.ageSeconds * 1000 })),
+              processes: tree.map((p) => ({ command: p.command, startedAt: lookedAt - p.ageSeconds * 1000, pid: p.pid, cpuSeconds: p.cpuSeconds, ...where?.get(p.pid) })),
             };
           }),
         );
@@ -510,6 +565,27 @@ export function parseLsof(text: string): Map<number, string> {
   for (const line of text.split('\n')) {
     if (line.startsWith('p')) pid = Number(line.slice(1));
     else if (line.startsWith('n') && pid) out.set(pid, line.slice(1));
+  }
+  return out;
+}
+
+// lsof -Fpftn: each process's p line, then f (cwd, 1, 2), t and n for each file.
+export function parseWhere(text: string): Map<number, Where> {
+  const out = new Map<number, Where>();
+  let at: Where | undefined;
+  let fd = '';
+  let type = '';
+  for (const line of text.split('\n')) {
+    const value = line.slice(1);
+    if (line.startsWith('p')) out.set(Number(value), (at = { files: [], piped: false }));
+    else if (line.startsWith('f')) fd = value;
+    else if (line.startsWith('t')) {
+      type = value;
+      if (at && fd === '1' && (type === 'PIPE' || type === 'FIFO')) at.piped = true;
+    } else if (line.startsWith('n') && at) {
+      if (fd === 'cwd') at.cwd = value;
+      else if (type === 'REG' && !at.files.includes(value)) at.files.push(value);
+    }
   }
   return out;
 }

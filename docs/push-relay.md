@@ -118,13 +118,12 @@ The same, through Firebase Cloud Messaging (API 66):
    relay keeps no tokens, so a send tries each key in turn until one sends it
    or the token's own project gives a verdict on it (`fcmSettled`, `fcmPick`
    in `fcmMessage.ts`): another project's token is a `SENDER_ID_MISMATCH`, so
-   a 404 UNREGISTERED still drops the phone, and a key failing on its own
+   a 404 UNREGISTERED ends the search, and a key failing on its own
    (401, a timeout) just moves on to the next. Unpairing the app deletes its
-   Firebase token, so the backend's next send drops the phone.
+   Firebase token.
 4. The Android app's `FirebaseMessagingService` opens `e` with
    its key and posts the notification; if it can't, it posts "A thread needs
-   you". A token Firebase says is unregistered (404) is dropped like an Apple
-   one.
+   you".
 
 ### Taking a notification down
 
@@ -139,10 +138,18 @@ including giving back its bad-token charge unless the token was to blame
 (Daybreak, 22 Nov: before that, 20 clears that went through stopped every
 push for the rest of the hour). A clear goes only for an alert a phone
 really got, and at most once for it (one held while Mike's at the Mac
-counts once it goes out), and a phone a clear finds gone is dropped, as
-after a send, so a runner flipping a thread back and forth can't use the
-allowance up with silent clears. Apps
-from before it ignore it, as there's no alert and no `threadId`, and a
+counts once it goes out).
+
+A relay can report a phone as gone on a send or a clear. The backend
+keeps the phone registered and pauses both operations through that relay
+for 15 minutes. If ten such failures use half the install's hourly
+allowance, active pauses from that hour last until the later of the
+15 minutes or the next UTC hour. This leaves room for other phones.
+The next alert after the pause tries again. A fresh phone registration
+or a different relay can be used right
+away. Only a direct provider response can remove a stale registration.
+
+Older apps ignore a clear because it has no alert or `threadId`. A
 relay from before it answers 404, which the backend takes as "can't clear"
 and stops there. iOS may hold background pushes back, so the iPhone app
 also tidies up whenever its inbox updates. UnifiedPush phones (the F-Droid
@@ -185,17 +192,22 @@ sized well above real use:
   expire.
 - Every call-back is charged to the relay's own budget before it starts
   (Codex Security, 21 Nov 2026), never to a deployment's registrations or
-  the day's new installs. Deployments without an install at least a week
-  old here get at most 15 at once and 600 an hour, relay-wide.
-  Established ones get 10 at once and 1,200 an hour of their own, which
-  made-up names can't use, and past that hour's 1,200 each still gets its
-  first 5, so draining them by naming some backends can't stop one nobody
-  named. Any one deployment gets one at a time, and none for 30 seconds
-  after it says no. Someone who knows a deployment's name can still hold
-  up its registering again (not its sends) by sending a no for it every 30
-  seconds, for as long as they keep it up (to the end of that hour if they
-  drain the 1,200 as well); made-up names can hold up new installs for the
-  hour.
+  the day's new installs, and whatever it answers, nothing is kept about
+  it (12 Dec 2026: until then any no held a deployment off for 30
+  seconds, which someone sending a no for a backend's name could keep up
+  for as long as they liked, and the budget went by the hour, so made-up
+  names using it up held new backends off until the hour turned).
+  Deployments without an install at least a week old here get at most 30
+  call-backs at once and 30 a minute, relay-wide; established ones 20 at
+  once and 60 a minute of their own, which made-up names can't use. Any
+  one deployment gets two at once, so a call-back someone else started to
+  it never stands in the way of its own. What's left: anyone sending
+  `/register` a request every couple of seconds keeps that lane's
+  registrations (never its sends) waiting while they keep it up and for at
+  most a minute after. Telling a first-time backend from a made-up name,
+  or an established one from someone naming it, before calling it back
+  would take something the caller holds (a key from its last
+  registration), which backends don't send yet.
 - Installs under a week old share 600 sends an hour, and all installs
   together get 6,000. Past either, each install still gets the first 10
   sends of its hour, so no pile of installs can stop a real backend's

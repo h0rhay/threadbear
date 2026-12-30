@@ -35,6 +35,7 @@ export type Highlight = {
   repo?: string; // commit: owner/name, from the push's "To" line, on GitHub
   dir?: string; // commit: the folder the push ran in, when not the thread's
   watched?: true; // pr: its auto-fix wand is on (pr-watch.ts); set on the way out, never kept
+  created?: true; // pr: the thread's `gh pr create` made it, though a pin since took its `how`; the runner's own
   seq: number;
   lastSeq: number;
   at: string;
@@ -76,13 +77,16 @@ export function emptyHighlights(): HighlightState {
   return { seq: 0, items: [], edited: [] };
 }
 
-type Ctx = { cwd: string; home?: string; exists?: (p: string) => boolean };
+// `only`: which files here may be its (Runner.filesOnlyIn); left out, any.
+type Ctx = { cwd: string; home?: string; exists?: (p: string) => boolean; only?: (p: string) => boolean };
 
 // Reads events in order into the state. Returns whether anything changed.
 export function observe(state: HighlightState, events: Iterable<PersistedEvent>, ctx: Ctx): boolean {
   let changed = false;
   const home = ctx.home ?? os.homedir();
-  const isFile = ctx.exists ?? defaultIsFile;
+  const may = ctx.only ?? (() => true);
+  const exists = ctx.exists ?? defaultIsFile;
+  const isFile = (p: string) => may(p) && exists(p);
   const add = (h: Omit<Highlight, 'lastSeq' | 'at'>, e: PersistedEvent) => {
     if (upsert(state, { ...h, lastSeq: e.seq, at: e.ts })) changed = true;
   };
@@ -104,7 +108,7 @@ export function observe(state: HighlightState, events: Iterable<PersistedEvent>,
           for (const f of files) {
             const abs = absolute(f, ctx.cwd, home);
             noteEdited(state, abs);
-            if (REVIEW_EXTENSIONS.has(path.extname(abs).toLowerCase())) add({ id: `file:${abs}`, kind: 'file', title: path.basename(abs), path: abs, how: 'written', seq: e.seq }, e);
+            if (may(abs) && REVIEW_EXTENSIONS.has(path.extname(abs).toLowerCase())) add({ id: `file:${abs}`, kind: 'file', title: path.basename(abs), path: abs, how: 'written', seq: e.seq }, e);
           }
         } else if (e.kind === 'edit' && typeof input.file_path === 'string') {
           noteEdited(state, absolute(input.file_path, ctx.cwd, home));
@@ -193,6 +197,9 @@ export function upsert(state: HighlightState, h: Highlight): boolean {
     return true;
   }
   old.lastSeq = Math.max(old.lastSeq, h.lastSeq);
+  // A pin of a PR it made, either way round, still counts as made by it
+  // (loose-ends.ts, openPrsOf).
+  if (old.kind === 'pr' && (old.how === 'created' || h.how === 'created') && (old.how === 'pinned' || h.how === 'pinned')) old.created = true;
   if (h.how === 'pinned') {
     old.how = 'pinned';
     if (h.note) old.note = h.note;
@@ -211,8 +218,8 @@ export function upsert(state: HighlightState, h: Highlight): boolean {
 export function view(state: HighlightState, brief?: { text: string; at: string }): ThreadHighlights {
   const pins = state.items.filter((h) => h.how === 'pinned').sort((a, b) => b.seq - a.seq);
   const rest = state.items.filter((h) => h.how !== 'pinned').sort((a, b) => b.lastSeq - a.lastSeq);
-  // `dir` is the runner's own, for ci-runs.ts.
-  const out: ThreadHighlights = { highlights: [...pins, ...rest].map(({ dir: _dir, ...h }) => h), edited: [...state.edited] };
+  // `dir` is the runner's own, for ci-runs.ts; `created`, for end_turn.
+  const out: ThreadHighlights = { highlights: [...pins, ...rest].map(({ dir: _dir, created: _created, ...h }) => h), edited: [...state.edited] };
   if (brief) out.brief = brief;
   return out;
 }
@@ -629,7 +636,7 @@ function stripFileUrl(p: string): string {
   return decodeURIComponentSafe(p.slice('file://'.length));
 }
 
-function decodeURIComponentSafe(s: string): string {
+export function decodeURIComponentSafe(s: string): string {
   try {
     return decodeURIComponent(s);
   } catch {

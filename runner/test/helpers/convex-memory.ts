@@ -1,5 +1,7 @@
 import { matchesScheduleAuthority, storedScheduleAuthority } from '../../src/schedule-authority.ts';
 import * as projectTaskLimits from '../../src/project-task-limits.ts';
+import * as taskChanges from '../../src/task-changes.ts';
+import * as taskViewLimits from '../../src/task-view-limits.ts';
 // The backend's functions (convex/*.ts) run against an in-memory database,
 // so a test can call a mutation's handler the way a runner or phone would
 // and look at what it left. Each module is loaded from its source with the
@@ -21,6 +23,13 @@ import { pathToFileURL } from 'node:url';
 import { v } from 'convex/values';
 import * as imageBudget from '../../src/image-budget.ts';
 import * as artifactTables from '../../src/artifact-tables.ts';
+import * as archiveFormat from '../../src/archive-format.ts';
+import * as archiveSegment from '../../src/archive-segment.ts';
+import * as archiveFind from '../../src/archive-find.ts';
+import * as archiveSaid from '../../src/archive-said.ts';
+import * as archiveTexts from '../../src/archive-texts.ts';
+import * as searchLine from '../../src/search-line.ts';
+import * as inWords from '../../src/in-words.ts';
 import { objectProblem, problem } from './convex-validate.ts';
 
 const CONVEX = path.join(import.meta.dirname, '../../../convex');
@@ -60,17 +69,21 @@ const fnRef = (prefix: string[]): unknown =>
 // defineTable keeps each table's indexes, for withIndex's order, and its
 // fields (an object of validators, or one validator), for checking writes.
 type V = Parameters<typeof problem>[0];
-type Def = { __idx: Record<string, string[]>; __fields: unknown; index: (n: string, f: string[]) => Def; searchIndex: () => Def };
+type SearchIndex = { searchField: string; filterFields?: string[] };
+type Def = { __idx: Record<string, string[]>; __search: Record<string, SearchIndex>; __fields: unknown; index: (n: string, f: string[]) => Def; searchIndex: (n: string, o: SearchIndex) => Def };
 const defineTable = (fields: unknown): Def => {
   const def = realServer.defineTable(fields) as Def & Record<string, any>;
   const index = def.index.bind(def);
+  const searchIndex = def.searchIndex.bind(def);
   def.__idx = {};
+  def.__search = {};
   def.__fields = fields;
   def.index = (n: string, f: string[]) => ((def.__idx[n] = f), index(n, f), def);
+  def.searchIndex = (n, o) => ((def.__search[n] = o), searchIndex(n, o), def);
   return def;
 };
 // Per project folder (CONVEX or RELAY): each table's indexes and fields.
-const schemas = new Map<string, { indexes: Record<string, Record<string, string[]>>; tableFields: Record<string, unknown> }>();
+const schemas = new Map<string, { indexes: Record<string, Record<string, string[]>>; searches: Record<string, Record<string, SearchIndex>>; tableFields: Record<string, unknown> }>();
 
 const isValidator = (x: unknown): x is V => Boolean(x && typeof x === 'object' && (x as { isConvexValidator?: unknown }).isConvexValidator);
 
@@ -89,6 +102,15 @@ const fakes: Record<string, Record<string, unknown>> = {
   '../runner/src/artifact-tables.ts': artifactTables,
   '../../../runner/src/artifact-tables': artifactTables,
   '../runner/src/project-task-limits': projectTaskLimits,
+  '../runner/src/task-changes': taskChanges,
+  '../runner/src/task-view-limits': taskViewLimits,
+  '../runner/src/archive-format': archiveFormat,
+  '../runner/src/archive-segment': archiveSegment,
+  '../runner/src/archive-find': archiveFind,
+  '../runner/src/archive-said': archiveSaid,
+  '../runner/src/archive-texts': archiveTexts,
+  '../runner/src/search-line': searchLine,
+  '../runner/src/in-words': inWords,
   'convex/values': { v, ConvexError },
   // An http.ts's router keeps its routes, so a test can call one's handler
   // (relay-clear.test.ts plays the relay's /clear).
@@ -102,6 +124,7 @@ const fakes: Record<string, Record<string, unknown>> = {
   },
   './_generated/server': { env: new Proxy({}, { get: (_, k) => process.env[String(k)] }), mutation: (x: unknown) => x, query: (x: unknown) => x, internalMutation: (x: unknown) => x, internalQuery: (x: unknown) => x, action: (x: unknown) => x, internalAction: (x: unknown) => x, httpAction: (x: unknown) => x },
   './_generated/api': { internal: fnRef(['internal']), api: fnRef(['api']), components: fnRef(['components']) },
+  'htmlparser2': rootRequire('htmlparser2'),
   '@convex-dev/state-machines': stateMachines,
   '@convex-dev/static-hosting': { registerStaticRoutes: () => undefined },
 };
@@ -141,6 +164,7 @@ function loadSchema(root: string) {
   const schema = (load('schema', root).__default as { tables: Record<string, Def> }).tables;
   const out = {
     indexes: Object.fromEntries(Object.entries(schema).map(([t, d]) => [t, d.__idx])),
+    searches: Object.fromEntries(Object.entries(schema).map(([t, d]) => [t, d.__search])),
     tableFields: Object.fromEntries(Object.entries(schema).map(([t, d]) => [t, d.__fields])),
   };
   schemas.set(root, out);
@@ -149,16 +173,25 @@ function loadSchema(root: string) {
 
 type Row = Record<string, any> & { _id: string; _creationTime: number };
 
-export function memoryBackend(root = CONVEX) {
-  const { indexes, tableFields } = loadSchema(root);
+// `keep`: where a component's kept writes go, so a component mutation called
+// from a mutation joins its caller's transaction (undone if the caller throws).
+export function memoryBackend(root = CONVEX, keep?: (undo: (() => void)[]) => void) {
+  const { indexes, searches, tableFields } = loadSchema(root);
   const tables: Record<string, Row[]> = {};
   const files = new Set<string>();
   const fileSizes = new Map<string, number>();
+  const fileTypes = new Map<string, string>();
   const deleted: string[] = [];
   let next = 0;
   const all = (t: string) => (tables[t] ??= []);
   const get = (row: Row, f: string) => f.split('.').reduce<any>((a, k) => a?.[k], row);
-  const cmp = (a: unknown, b: unknown) => (a === b ? 0 : a === undefined ? -1 : b === undefined ? 1 : (a as any) < (b as any) ? -1 : 1);
+  // Convex's order of values: unset, null, then numbers, booleans, strings.
+  const rank = (v: unknown) => (v === undefined ? 0 : v === null ? 1 : typeof v === 'bigint' ? 2 : typeof v === 'number' ? 3 : typeof v === 'boolean' ? 4 : typeof v === 'string' ? 5 : 6);
+  const cmp = (a: unknown, b: unknown) => (a === b ? 0 : rank(a) !== rank(b) ? rank(a) - rank(b) : (a as any) < (b as any) ? -1 : 1);
+  // The writes of the outermost function running, each with its undoing:
+  // a function that throws loses them all, as a Convex mutation does.
+  let undo: (() => void)[] | null = null;
+  const undone = (f: () => void) => undo?.push(f);
 
   // Rows read by queries (what Convex's read limits count), for tests that a
   // function reads only what it should, and their bytes (as JSON, close to
@@ -189,15 +222,23 @@ export function memoryBackend(root = CONVEX) {
       const preds: ((r: Row) => boolean)[] = [];
       let order: string[] = [];
       let desc = false;
+      let found: ((r: Row) => number) | undefined;
+      // In Convex's order of values (cmp): a field not set comes before
+      // every value (then null), so a range below a value takes those rows
+      // too, and one above it doesn't.
       const range = {
         eq: (f: string, x: unknown) => (preds.push((r) => get(r, f) === x), range),
-        gt: (f: string, x: any) => (preds.push((r) => get(r, f) !== undefined && get(r, f) > x), range),
-        gte: (f: string, x: any) => (preds.push((r) => get(r, f) !== undefined && get(r, f) >= x), range),
-        lt: (f: string, x: any) => (preds.push((r) => get(r, f) !== undefined && get(r, f) < x), range),
-        lte: (f: string, x: any) => (preds.push((r) => get(r, f) !== undefined && get(r, f) <= x), range),
+        gt: (f: string, x: any) => (preds.push((r) => cmp(get(r, f), x) > 0), range),
+        gte: (f: string, x: any) => (preds.push((r) => cmp(get(r, f), x) >= 0), range),
+        lt: (f: string, x: any) => (preds.push((r) => cmp(get(r, f), x) < 0), range),
+        lte: (f: string, x: any) => (preds.push((r) => cmp(get(r, f), x) <= 0), range),
       };
       const rows = () => {
         const out = all(table).filter((r) => preds.every((p) => p(r)));
+        if (found) {
+          const score = new Map(out.map((r) => [r, found!(r)]));
+          return out.filter((r) => score.get(r)! > 0).sort((a, b) => score.get(b)! - score.get(a)! || b._creationTime - a._creationTime).slice(0, 1024);
+        }
         if (order.length) out.sort((a, b) => order.reduce((c, f) => c || cmp(get(a, f), get(b, f)), 0) || a._creationTime - b._creationTime);
         return desc ? out.reverse() : out;
       };
@@ -207,6 +248,33 @@ export function memoryBackend(root = CONVEX) {
           if (!fields) throw new Error(`convex-memory: no index ${table}.${name}`);
           order = fields;
           fn?.(range);
+          return q;
+        },
+        // Rows with any of the words, the last one as a prefix, best first, 1,024 at most: as
+        // Convex's full-text search, whose own ranking (BM25) this only follows roughly.
+        withSearchIndex(name: string, fn: (s: { search: (f: string, text: string) => { eq: (f: string, x: unknown) => unknown } }) => unknown) {
+          const index = searches[table]?.[name];
+          if (!index) throw new Error(`convex-memory: no search index ${table}.${name}`);
+          const wordsOf = (x: unknown) => String(x ?? '').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+          const eq = (f: string, x: unknown) => {
+            if (!index.filterFields?.includes(f)) throw new Error(`convex-memory: ${table}.${name} has no filter field ${f}`);
+            preds.push((r) => get(r, f) === x);
+            return { eq };
+          };
+          fn({
+            search: (f, text) => {
+              if (f !== index.searchField) throw new Error(`convex-memory: ${table}.${name} searches ${index.searchField}, not ${f}`);
+              const terms = wordsOf(text).slice(0, 16);
+              found = (r) => {
+                const words = wordsOf(get(r, f));
+                return terms.reduce((sum, t, i) => {
+                  const n = words.filter((w) => w === t || (i === terms.length - 1 && w.startsWith(t))).length;
+                  return sum + (n * 2.2) / (n + 1.2 + words.length / 100);
+                }, 0);
+              };
+              return { eq };
+            },
+          });
           return q;
         },
         filter(fn: (b: any) => (r: Row) => boolean) {
@@ -249,7 +317,9 @@ export function memoryBackend(root = CONVEX) {
         async paginate({ numItems, cursor, maximumBytesRead }: { numItems: number; cursor: string | null; maximumBytesRead?: number }) {
           const keyOf = (r: Row) => [...order.map((f) => get(r, f)), r._creationTime];
           const after = (k: unknown[], c: unknown[]) => k.reduce<number>((acc, x, i) => acc || cmp(x, c[i]), 0) > 0;
-          const last = cursor ? (JSON.parse(cursor) as unknown[]) : undefined;
+          // JSON turns undefined array entries into null. A missing index
+          // field sorts before null, so keep each part in an object instead.
+          const last = cursor ? (JSON.parse(cursor) as { value?: unknown }[]).map((part) => part.value) : undefined;
           const all = rows().filter((r) => !last || after(keyOf(r), last));
           // Convex runs one paginated query a function, no more.
           if (inCall.depth && ++inCall.paginated > 1) throw new Error('convex-memory: a function ran more than one paginated query, which Convex refuses');
@@ -261,7 +331,7 @@ export function memoryBackend(root = CONVEX) {
           }
           page.forEach(read);
           const end = page.at(-1);
-          return { page, isDone: page.length >= all.length, continueCursor: end ? JSON.stringify(keyOf(end)) : (cursor ?? '') };
+          return { page, isDone: page.length >= all.length, continueCursor: end ? JSON.stringify(keyOf(end).map((value) => ({ value }))) : (cursor ?? '') };
         },
         async *[Symbol.asyncIterator]() {
           for (const r of rows()) {
@@ -284,6 +354,7 @@ export function memoryBackend(root = CONVEX) {
       checkRow(table, doc);
       const _id = `${table}:${++next}`;
       all(table).push({ ...doc, _id, _creationTime: next } as Row);
+      undone(() => (tables[table] = all(table).filter((r) => r._id !== _id)));
       return _id;
     },
     // A get counts toward the bytes, not the rows (reads() is queries' rows).
@@ -306,6 +377,8 @@ export function memoryBackend(root = CONVEX) {
         else next[k] = x;
       }
       checkRow(tableOf(id), next);
+      const was = { ...row };
+      undone(() => restore(row, was));
       for (const [k, x] of Object.entries(p)) {
         if (x === undefined) delete row[k];
         else row[k] = x;
@@ -317,19 +390,26 @@ export function memoryBackend(root = CONVEX) {
       const row = find(id);
       if (!row) throw new Error(`convex-memory: no row ${id}`);
       checkRow(tableOf(id), doc);
+      const was = { ...row };
+      undone(() => restore(row, was));
       for (const k of Object.keys(row)) if (k !== '_id' && k !== '_creationTime') delete row[k];
       Object.assign(row, doc);
     },
     async delete(a: string, b?: string) {
       const id = byTable(a, b);
-      for (const t of Object.keys(tables)) tables[t] = tables[t]!.filter((r) => r._id !== id);
+      for (const t of Object.keys(tables)) {
+        const at = tables[t]!.findIndex((r) => r._id === id);
+        if (at < 0) continue;
+        const [row] = tables[t]!.splice(at, 1);
+        undone(() => tables[t]!.splice(at, 0, row!));
+      }
     },
     // (id) for a stored file, or (table, id) as the state machines library asks for its timers' jobs.
     system: {
       get: async (a: string, b?: string) => {
-        if (b === undefined) return files.has(a) ? { _id: a, size: fileSizes.get(a) ?? 1024 } : null;
+        if (b === undefined) return files.has(a) ? { _id: a, size: fileSizes.get(a) ?? 1024, ...(fileTypes.get(a) ? { contentType: fileTypes.get(a) } : {}) } : null;
         if (a === '_scheduled_functions') return jobs.get(b) ?? null;
-        return files.has(b) ? { _id: b, size: fileSizes.get(b) ?? 1024 } : null;
+        return files.has(b) ? { _id: b, size: fileSizes.get(b) ?? 1024, ...(fileTypes.get(b) ? { contentType: fileTypes.get(b) } : {}) } : null;
       },
       query: (table: string) => {
         if (table !== '_scheduled_functions') throw new Error(`convex-memory: no system table ${table}`);
@@ -368,14 +448,20 @@ export function memoryBackend(root = CONVEX) {
       return files.has(id) ? `https://files.example/${id}` : null;
     },
     async delete(id: string) {
+      const had = files.has(id);
       deleted.push(id);
       files.delete(id);
+      undone(() => {
+        deleted.splice(deleted.lastIndexOf(id), 1);
+        if (had) files.add(id);
+      });
     },
     // An HTTP action's store (convex/uploads.ts takeUpload).
     async store(blob: Blob) {
       const id = `stored${++next}`;
       files.add(id);
       fileSizes.set(id, blob.size);
+      fileTypes.set(id, blob.type);
       return id;
     },
   };
@@ -400,7 +486,7 @@ export function memoryBackend(root = CONVEX) {
     const prefix = 'components.artifactData.lib.';
     if (root !== CONVEX || !name.startsWith(prefix)) return null;
     const componentRoot = path.join(CONVEX, 'components', 'artifactData');
-    component ??= memoryBackend(componentRoot);
+    component ??= memoryBackend(componentRoot, (fs) => undo?.push(...fs));
     return { ctx: component.ctx, fn: load('lib', componentRoot)[name.slice(prefix.length)] };
   };
   // The history component's facts (the library's one call to it per step).
@@ -409,21 +495,44 @@ export function memoryBackend(root = CONVEX) {
     db,
     storage,
     scheduler: {
-      runAfter: async (ms: number, fn: unknown, args: unknown) => (scheduled.push({ fn: String(fn), args }), job(fn, args, Date.now() + ms)),
+      runAfter: async (ms: number, fn: unknown, args: unknown) => {
+        const entry = { fn: String(fn), args };
+        // When it's for, there for a test that asks and not in one that compares them whole.
+        Object.defineProperty(entry, 'at', { value: Date.now() + ms });
+        scheduled.push(entry);
+        const id = job(fn, args, Date.now() + ms);
+        undone(() => {
+          scheduled.splice(scheduled.indexOf(entry), 1);
+          jobs.delete(id);
+        });
+        return id;
+      },
       runAt: async (at: number, fn: unknown, args: any) => {
         const id = job(fn, args, at);
-        timers.push({ id, fn: String(fn), args, at });
+        const timer = { id, fn: String(fn), args, at };
+        timers.push(timer);
+        undone(() => {
+          timers.splice(timers.indexOf(timer), 1);
+          jobs.delete(id);
+        });
         return id;
       },
       cancel: async (id: string) => {
         const j = jobs.get(id);
-        if (j && j.state.kind === 'pending') j.state = { kind: 'canceled' };
+        if (!j || j.state.kind !== 'pending') return;
+        const was = j.state;
+        j.state = { kind: 'canceled' };
+        undone(() => (j.state = was));
       },
     },
     runMutation: async (fn: unknown, args: any) => {
       const inComponent = artifactData(fn);
       if (inComponent) return call(inComponent.ctx, inComponent.fn, args);
-      if (String(fn).endsWith('lib.record')) return (history.push(...args.facts.map((f: Record<string, unknown>) => ({ ...f, at: Date.now() }))), null);
+      if (String(fn).endsWith('lib.record')) {
+        const n = history.push(...args.facts.map((f: Record<string, unknown>) => ({ ...f, at: Date.now() })));
+        undone(() => history.splice(n - args.facts.length, args.facts.length));
+        return null;
+      }
       throw new Error(`convex-memory: runMutation(${String(fn)}) isn't faked`);
     },
     runQuery: async (fn: unknown, args: any) => {
@@ -434,8 +543,22 @@ export function memoryBackend(root = CONVEX) {
       return { page: args.order === 'desc' ? page.reverse() : page, isDone: true, continueCursor: '' };
     },
   };
-  // For call: rows written meanwhile are checked.
+  // For call: rows written meanwhile are checked, and undone if it throws.
   Object.defineProperty(ctx, CALLS, { value: inCall });
+  Object.defineProperty(ctx, WRITES, {
+    value: {
+      begin: () => (undo = []),
+      // Undone newest first, back to before the function ran.
+      abort: () => {
+        for (const f of (undo ?? []).reverse()) f();
+        undo = null;
+      },
+      end: () => {
+        if (undo && keep) keep(undo);
+        undo = null;
+      },
+    },
+  });
   return {
     ctx,
     rows: (t: string) => all(t),
@@ -475,6 +598,13 @@ export function memoryBackend(root = CONVEX) {
 }
 
 const CALLS = Symbol('convex-memory calls');
+const WRITES = Symbol('convex-memory writes');
+
+// A row put back as it was before a write.
+function restore(row: Record<string, unknown>, was: Record<string, unknown>) {
+  for (const k of Object.keys(row)) delete row[k];
+  Object.assign(row, was);
+}
 
 // What every thread row a runner sends has (convex/schema.ts threadFields'
 // required ones), for tests that only care about a few: spread it first.
@@ -492,23 +622,33 @@ export async function call(ctx: unknown, fn: { handler: (ctx: any, args: any) =>
   const inCall = (ctx as Record<symbol, { depth: number; paginated: number } | undefined>)[CALLS];
   // Each function its own count of paginated queries, a nested one's too.
   const outer = inCall?.paginated ?? 0;
+  // The outermost function is the transaction: if it throws, none of its
+  // writes stay (a nested one's included), as in Convex.
+  const writes = (ctx as Record<symbol, { begin(): void; abort(): void; end(): void } | undefined>)[WRITES];
+  const top = Boolean(inCall && inCall.depth === 0 && writes);
   if (inCall) {
     inCall.depth++;
     inCall.paginated = 0;
   }
+  if (top) writes!.begin();
   let out: unknown;
   try {
     out = await fn.handler(ctx, args);
+    // Before the writes are kept: a return value its validator refuses fails the call.
+    if (isValidator(fn.returns)) {
+      // Convex returns null for a handler that returned nothing.
+      const p = problem(fn.returns, out === undefined ? null : out, 'the return value');
+      if (p) throw new Error(`convex-memory: a return value its validator doesn't allow, at ${p}`);
+    }
+    if (top) writes!.end();
+  } catch (e) {
+    if (top) writes!.abort();
+    throw e;
   } finally {
     if (inCall) {
       inCall.depth--;
       inCall.paginated = outer;
     }
-  }
-  if (isValidator(fn.returns)) {
-    // Convex returns null for a handler that returned nothing.
-    const p = problem(fn.returns, out === undefined ? null : out, 'the return value');
-    if (p) throw new Error(`convex-memory: a return value its validator doesn't allow, at ${p}`);
   }
   return out;
 }
@@ -532,6 +672,6 @@ export async function outcome(p: Promise<unknown>): Promise<string> {
 /** A ticket's claim and finish, as /runner/upload, /phone/upload or /relay/upload has them, with a file already stored. */
 export async function claimAndFinish(ctx: unknown, claim: any, finish: any, a: { ticket: unknown; storageId: string; bytes: number }): Promise<unknown> {
   const c = await call(ctx, claim, { ticket: a.ticket });
-  if (c === false || c === 'later') return c;
+  if (c === false || c === 'later' || c.full) return c;
   return call(ctx, finish, { ticket: a.ticket, claim: c.claim, storageId: a.storageId, bytes: a.bytes });
 }

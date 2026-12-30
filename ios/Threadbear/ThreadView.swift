@@ -6,9 +6,11 @@ struct ThreadView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     let threadId: String
+    /// What's typed in its message box and not sent, which outlives the page
+    /// beside the list.
+    let draft: MessageDraft<PickedPhoto>
     @State private var detail: ThreadDetail?
     @State private var loaded = false
-    @State private var draft = ""
     /// The last command sent from here, until the runner has taken it.
     @State private var sent: (id: String, status: CommandStatus?)?
     /// From API 57: every message from the phone the runner hasn't applied
@@ -49,9 +51,15 @@ struct ThreadView: View {
     /// may not change the height, so it doesn't wait forever. Not half a
     /// second either: a chunk of long replies took longer than that to lay
     /// out on 8 Nov and left the view at the top. A new message arriving in
-    /// the meantime scrolls to the bottom anyway.
+    /// the meantime ends the wait, or its height would be taken for theirs.
     @State private var prependedUntil: Date?
     @State private var scrollPosition = ScrollPosition()
+    @State private var composerRoom = ComposerRoom()
+    /// New messages scroll the thread to them only while it's at the bottom.
+    @State private var newest = NewestFollower()
+    /// One came while a finger was on the list, which may be starting to
+    /// scroll up: it's scrolled to once the list stops, if that's at the bottom.
+    @State private var followOnceStill = false
     /// Answers picked on the open card of asks (ask index to choice), until
     /// they're sent; the composer sends them along with what's typed.
     @State private var picks: [Int: Int] = [:]
@@ -59,9 +67,19 @@ struct ThreadView: View {
     /// The card of asks' Add details box: sent after the picks, before
     /// anything typed in the composer, and kept if the send's refused.
     @State private var askNote = ""
+    /// What went from that box with the last answer, to put back if it's refused.
+    @State private var sentAskNote = ""
     /// Follow-ups ticked on the done card, and the reply it's under.
     @State private var nextPicks: Set<Int> = []
+    /// Done card rows with Ask what this means on, for the card ticked on (nextPickedFor).
+    @State private var nextExplains: Set<Int> = []
     @State private var nextPickedFor: Int?
+    /// Save as task: the follow-up whose sheet is open, what each row of the
+    /// card saved as (for the card's life, under the reply at `seq`), and a
+    /// short "Saved #N to Backlog" after a save.
+    @State private var followUpToSave: FollowUpToSave?
+    @State private var savedFollowUps: (seq: Int?, rows: [Int: String]) = (nil, [:])
+    @State private var savedToast: String?
     /// A card's answer is on its way to the backend: it spins and can't be
     /// pressed again. Uploading first can take a while.
     @State private var sendingCard = false
@@ -81,11 +99,32 @@ struct ThreadView: View {
     @State private var designReviewShown: DesignReviewTarget?
     @State private var designReviewDrafts: [String: DesignReviewDraft] = [:]
     @Environment(\.pushThread) private var pushThread
+    @Environment(\.isFirstBesideList) private var isFirstBesideList
     @State private var projectShown: ProjectTarget?
+    /// The message it was opened at, from a search: marked for as long as the
+    /// thread's open, and how getting there is going (nil: it's over).
+    @State private var found: FoundPlace?
+    @State private var seek: MessageSeek?
+    @State private var arrival: Arrival?
+    /// New messages that don't go on from the ones shown, as the phone was
+    /// away: read back to them first while Mike's reading, so he keeps his place.
+    @State private var missed: CatchUp?
+    @State private var rows = RowPlaces()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     static let firstPage = 80
-    static let morePerPage = 200
 
-    var body: some View {
+    init(threadId: String, at message: FoundMessage? = nil, draft: MessageDraft<PickedPhoto>) {
+        self.threadId = threadId
+        self.draft = draft
+        guard let message else { return }
+        _found = State(initialValue: FoundPlace(message))
+        _seek = State(initialValue: MessageSeek(seq: message.seq))
+        _arrival = State(initialValue: Arrival())
+    }
+
+    var body: some View { arriving(page) }
+
+    private var page: some View {
         Group {
             if let detail {
                 content(detail)
@@ -98,6 +137,7 @@ struct ThreadView: View {
         }
         .navigationTitle(detail.map { model.title(of: $0.thread) } ?? "")
         .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(isFirstBesideList)
         .toolbar {
             if let thread = detail?.thread {
                 // The Mac's header: the project's icon (or a folder) before the title.
@@ -138,6 +178,27 @@ struct ThreadView: View {
         }
         .hibernateDialog(for: $hibernateTarget, leaving: { dismiss() })
         .renameDialog(for: $renameTarget)
+        .sheet(item: $followUpToSave) { followUp in
+            if let thread = detail?.thread {
+                SaveTaskSheet(thread: thread, followUp: followUp, projects: model.projectList.filter { $0.runnerId == thread.runnerId || $0.runnerId == nil }) { number, project in
+                    markSaved(followUp, number: number, project: project)
+                }
+            }
+        }
+        .overlay(alignment: .top) {
+            if let savedToast {
+                Text(savedToast)
+                    .font(.subheadline)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.regularMaterial, in: Capsule())
+                    // At the top, clear of the card it's about and the composer.
+                    .padding(.top, 8)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    .accessibilityAddTraits(.isStaticText)
+            }
+        }
+        .animation(.easeOut(duration: 0.2), value: savedToast)
         .sheet(item: $projectShown) { target in
             ProjectSheet(target: target) { pushThread($0) }
         }
@@ -154,6 +215,7 @@ struct ThreadView: View {
                     now: model.now,
                     initiallyExpandedLogin: model.expandsLoginAtLaunch,
                     starredModels: model.starredModels,
+                    sending: model.isSendingSettings(thread.threadId),
                     onToggleStar: { provider, id in
                         model.toggleStarredModel(provider: provider, id: id)
                     },
@@ -173,6 +235,8 @@ struct ThreadView: View {
                         }
                     }
                 )
+                // Why one didn't go: the thread's own is behind the sheet.
+                .safeAreaInset(edge: .bottom, spacing: 0) { ConnectionToast() }
             }
         }
         // model.connection in each id: a fresh Convex client after the app
@@ -207,9 +271,60 @@ struct ThreadView: View {
                 model.opensModelPickerAtLaunch = false
                 modelPickerShown = true
             }
+            // For sim-shots.sh: words in the card's Add details box ("asks-note"),
+            // and with -ThreadbearAskSend, sent on their own a few seconds after.
+            let launchArgs = ProcessInfo.processInfo.arguments
+            if model.isFake, let i = launchArgs.firstIndex(of: "-ThreadbearAskNote"), i + 1 < launchArgs.count {
+                for _ in 0..<50 where pickedFor == nil { try? await Task.sleep(for: .milliseconds(100)) }
+                askNote = launchArgs[i + 1]
+                if launchArgs.contains("-ThreadbearAskSend"), let thread = detail?.thread {
+                    try? await Task.sleep(for: .seconds(1))
+                    sendCard(thread, lastSeq: nil)
+                }
+            }
+            // For sim-shots.sh: Save as task on the card's first follow-up,
+            // its sheet open ("savetask"), or saved already ("savedtask").
+            let args = ProcessInfo.processInfo.arguments
+            if model.isFake, args.contains("-ThreadbearSaveTask") || args.contains("-ThreadbearSavedTask") {
+                for _ in 0..<50 where detail == nil { try? await Task.sleep(for: .milliseconds(100)) }
+                // And its messages, which key the card.
+                try? await Task.sleep(for: .seconds(1))
+                if let thread = detail?.thread, let text = thread.next?.first {
+                    let seq = Turns.doneCardSeq(history.live != nil ? history.messages : detail?.messages ?? [])
+                    let followUp = FollowUpToSave(index: 0, seq: seq, text: text)
+                    if args.contains("-ThreadbearSavedTask"), let backend = model.backend,
+                       let made = try? await backend.createTask(runnerId: thread.runnerId, title: FollowUpTask.title(text), projectIds: [],
+                                                                details: FollowUpTask.details(text), threadId: thread.threadId) {
+                        markSaved(followUp, number: made.number, project: nil)
+                    } else {
+                        followUpToSave = followUp
+                    }
+                }
+            }
+            // For sim-shots.sh: the done card's first ⋯ menu open
+            // ("done-menu"), or its rows ticked, asked about and started in
+            // a new thread ("done-states").
+            if model.isFake, args.contains("-ThreadbearDoneMenu") || args.contains("-ThreadbearDoneStates") {
+                for _ in 0..<50 where detail == nil { try? await Task.sleep(for: .milliseconds(100)) }
+                try? await Task.sleep(for: .seconds(1.5))
+                if args.contains("-ThreadbearDoneStates"), let thread = detail?.thread, let next = thread.next, next.count > 2 {
+                    nextPickedFor = Turns.doneCardSeq(history.live != nil ? history.messages : detail?.messages ?? [])
+                    nextPicks = [0, 2]
+                    nextExplains = [1]
+                    carryOn(thread, card: nextPickedFor, index: 2)
+                }
+                #if DEBUG
+                if args.contains("-ThreadbearDoneMenu") {
+                    // With the states, the started row's: once it's made.
+                    let states = args.contains("-ThreadbearDoneStates")
+                    if states { try? await Task.sleep(for: .seconds(3)) }
+                    MenuOpener.open(row: states ? 2 : 0)
+                }
+                #endif
+            }
             // For sim-shots.sh: a reply box with something typed in.
             if let text = model.draftText {
-                draft = text
+                draft.text = text
                 model.draftText = nil
             }
         }
@@ -223,17 +338,66 @@ struct ThreadView: View {
             guard let id = answeredCommand, await model.commands.outcome(.answer(threadId), commandId: id, throughTimeOuts: true).isFailed,
                   answeredCommand == id else { return }
             // Refused, even after the runner took it: its card comes back.
+            restoreNote()
             answeredAsks = nil
             answeredDone = nil
         }
         .task(id: "\(threadId):\(model.canSeeWaiting):\(model.connection)") { await followWaiting() }
     }
 
-    private func content(_ detail: ThreadDetail) -> some View {
-        let thread = detail.thread
-        // From API 2 the page from phone:messages (tool lines included);
-        // until it arrives, and on an older backend, phone:thread's messages.
-        let messages = history.live != nil ? history.messages : detail.messages
+    /// Getting to the message it was opened at, and keeping the place on coming
+    /// back after a while. Apart from `page`, which was too long to compile with it.
+    private func arriving(_ page: some View) -> some View {
+        page
+        .overlay(alignment: .top) {
+            // Only the pill animates: round the whole page, this animated the
+            // list down past all the messages that came with the new note.
+            ZStack {
+                // Not over the page that says the thread's gone.
+                if let note = arrival?.note, detail != nil || (note == .failed && !loaded) {
+                    ArrivalPill(note: note) {
+                        seek?.goOn()
+                        arrival?.again()
+                    } close: {
+                        arrival?.close()
+                        rows.stop()
+                    }
+                }
+            }
+            .animation(.easeOut(duration: 0.2), value: arrival?.note)
+        }
+        // Only once its own page is up, with its messages: before that there's
+        // nothing to scroll, and one that's there looked gone.
+        .task(id: "\(arrival?.starts ?? 0):\(arrival?.isFinding ?? false):\(isUp)") { await arrive() }
+        .onChange(of: isUp) { if isUp, arrival?.note == .failed { arrival?.reconnected() } }
+        .task(id: "\(missed?.starts ?? -1):\(model.connected)") { await catchUp() }
+        .onChange(of: model.connected) { if model.connected { reconnected() } }
+        .onChange(of: model.connection) { if model.connected { reconnected() } }
+        // At the end, by scrolling, sending or Go to latest: the newest page
+        // takes over from what's still being read back.
+        .onChange(of: newest.follows) {
+            guard newest.follows, let live = missed?.newer.live else { return }
+            missed = nil
+            history.takeLive(live)
+        }
+        .onChange(of: draft.text) { acted() }
+        .onChange(of: hasSheet) { acted() }
+        .onDisappear { acted() }
+    }
+
+    /// Something he opened is over the thread.
+    private var hasSheet: Bool {
+        let opened: [Any?] = [designReviewShown, projectShown, workLink, planShown, hibernateTarget, renameTarget, followUpToSave]
+        return shareShown || modelPickerShown || opened.contains { $0 != nil }
+    }
+
+    /// From API 2 the page from phone:messages (tool lines included); until it
+    /// arrives, and on an older backend, phone:thread's messages.
+    private func shownMessages(_ detail: ThreadDetail) -> [PhoneMessage] { history.live != nil ? history.messages : detail.messages }
+
+    /// The rows of the transcript.
+    private func items(of detail: ThreadDetail) -> [ThreadItem] {
+        let thread = detail.thread, messages = shownMessages(detail)
         let keepTurn: String? = switch thread.status {
         case .error, .stopped, .waiting:
             messages.last { $0.role != .note }?.turn
@@ -242,7 +406,14 @@ struct ThreadView: View {
                 ? (thread.cardTurn ?? messages.last { $0.role != .note }?.turn)
                 : nil
         }
-        let items = Turns.fold(messages, busy: thread.isBusy, keepTurn: keepTurn)
+        return Turns.fold(messages, busy: thread.isBusy, keepTurn: keepTurn)
+    }
+
+    private func content(_ detail: ThreadDetail) -> some View {
+        let thread = detail.thread
+        let messages = shownMessages(detail)
+        let items = items(of: detail)
+        rows.items = items
         let pictures = ThreadPictures(history.images)
         let pins = pictures.pinned(in: items)
         let paged = model.hasMessagePages && history.live != nil
@@ -282,18 +453,40 @@ struct ThreadView: View {
                     let reviewAt = thread.review == nil ? nil : LabReviewText.replySeq(in: messages, cardTurn: thread.cardTurn, items: items)
                     ForEach(items) { item in
                         switch item {
-                        case let .message(message) where message.plan: PlanCard(message: message)
+                        case let .message(message) where message.plan: PlanCard(message: message, status: Plans.status(of: message, in: messages)).foundRow(message.seq).rowTop(item.id, in: rows)
                         case let .message(message) where message.seq == reviewAt:
                             if let review = thread.review { ReviewRow(review: review, openThread: { pushThread($0) }) }
-                            MessageView(message: message, pinned: pins.under[message.seq] ?? [], folds: message.folds && message.seq != opening)
+                            MessageView(message: message, pinned: pins.under[message.seq] ?? [], folds: message.folds && message.seq != opening).foundRow(message.seq).rowTop(item.id, in: rows)
                         case let .message(message):
-                            MessageView(message: message, pinned: pins.under[message.seq] ?? [], folds: message.folds && message.seq != opening)
-                        case let .tools(run): ToolRunView(items: run)
-                        case let .worked(worked): WorkedView(worked: worked)
-                        case let .gap(gap): GapView(gap: gap)
-                        case let .note(note): LoginNoteView(text: note.text)
+                            MessageView(message: message, pinned: pins.under[message.seq] ?? [], folds: message.folds && message.seq != opening).foundRow(message.seq).rowTop(item.id, in: rows)
+                        case let .tools(run): ToolRunView(items: run).rowTop(item.id, in: rows)
+                        case let .worked(worked): WorkedView(worked: worked).rowTop(item.id, in: rows)
+                        case let .gap(gap): NoteRow(gap: gap)
+                        case let .reply(message): WokenByRow(message: message, unread: Turns.replyUnread(message, in: messages)).foundRow(message.seq).rowTop(item.id, in: rows)
+                        case let .note(note):
+                            let pill = NotePill(note: note)
+                            NoteRow(note: note,
+                                    buttons: NoteButton.buttons(for: pill, note: note, in: messages, thread: model.shown(thread),
+                                                                now: model.now, canSayShouldHaveShown: model.canSayShouldHaveShown,
+                                                                canMove: model.canChangeThreadSettings)) { button in
+                                // Move to… opens the composer's model picker; a
+                                // pick there moves the thread as the chip's does.
+                                if let change = button.change {
+                                    model.change(thread.threadId, change)
+                                } else if button == .moveTo {
+                                    modelPickerShown = true
+                                }
+                            }
+                            .foundRow(note.seq)
+                            .rowTop(item.id, in: rows)
                         }
                     }
+                    // The transcript can be tapped to put the reply keyboard away.
+                    // Only the reply box answers this: a tap into a live page's
+                    // own field mustn't take the focus from it.
+                    .simultaneousGesture(TapGesture().onEnded {
+                        UIApplication.shared.sendAction(#selector(PastingTextView.putKeyboardAway), to: nil, from: nil, for: nil)
+                    })
                     ForEach(pins.trailing) { PinnedPicture(image: $0) }
                     let offline = model.offlineRunner(of: thread)
                     let shown = WaitingSends.shown(waiting + gone, messages: messages)
@@ -309,7 +502,7 @@ struct ThreadView: View {
                             .id(pending.id)
                             .transition(Juice.cardGoes)
                     } else if thread.isBusy || (thread.working != nil && !asksShowing(thread)) {
-                        WorkingLine(text: thread.working, since: thread.isBusy && history.live != nil ? Turns.liveStart(messages) : nil)
+                        WorkingLine(text: thread.working, since: thread.isBusy ? thread.turnStart() ?? (history.live != nil ? Turns.liveStart(messages) : nil) : nil)
                             .id("working:\(thread.status == .running)")
                     } else if let asks = thread.asks, !asks.isEmpty, showsAsks(thread) {
                         // A finished turn's card shows while its sub-agents
@@ -321,9 +514,17 @@ struct ThreadView: View {
                         }
                         .onChange(of: thread.asksSeq, initial: true) {
                             // A new card starts with nothing picked.
-                            if pickedFor != thread.asksSeq { picks = [:]; askNote = ""; pickedFor = thread.asksSeq }
+                            if pickedFor != thread.asksSeq { picks = [:]; askNote = ""; sentAskNote = ""; pickedFor = thread.asksSeq }
                         }
                         .transition(Juice.cardGoes)
+                    } else if thread.waitingForRoom != nil, thread.archivedAt == nil, !InboxSections.isSnoozed(thread, now: model.now) {
+                        Label(RowStatus.waitingForRoomBanner(thread, now: model.now), systemImage: "clock")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    } else if thread.waitingForNetwork != nil {
+                        Label("Waiting for connection. Carries on by itself once it's back.", systemImage: "wifi.slash")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
                     } else if thread.status == .error {
                         Label("The last turn failed. Send a message to try again.", systemImage: "exclamationmark.triangle")
                             .font(.subheadline)
@@ -332,14 +533,36 @@ struct ThreadView: View {
                         // Ticked follow-ups go from the card's Send on their
                         // own; anything typed stays in the box for later.
                         // Already archived, its button takes it back to the inbox (26 Nov).
-                        DoneCard(next: thread.next ?? [], nextPick: thread.nextPick, nextSuggested: thread.nextSuggestedIndex, looseEnds: thread.looseEnds ?? [], openThread: { pushThread($0) }, picked: $nextPicks, busy: sendingCard, archived: thread.archivedAt != nil) {
-                            sendCard(thread, lastSeq: messages.last?.seq)
+                        DoneCard(next: thread.next ?? [],
+                                 nextPick: thread.nextPick, nextSuggested: thread.nextSuggestedIndex, looseEnds: thread.looseEnds ?? [],
+                                 tasks: DoneTaskRows(strip: thread.doneTasks, pending: model.doneTaskTick(thread.threadId)),
+                                 tasksBusy: model.doneTaskBusy(thread.threadId), tick: { model.tickDoneTask(thread.threadId, $0) },
+                                 openThread: { pushThread($0) }, picked: $nextPicks, busy: sendingCard, archived: thread.archivedAt != nil) {
+                            sendCard(thread, lastSeq: Turns.doneCardSeq(messages))
                         } archive: {
                             if thread.archivedAt != nil { change(.unarchive) } else { archive() }
                         }
-                        .onChange(of: messages.last?.seq, initial: true) {
+                        // A local struct's trailing closures fill send and archive, so these go by name after.
+                        .savingTasks(model.canSaveFollowUps(thread) ? { index in
+                            let next = thread.next ?? []
+                            guard next.indices.contains(index) else { return }
+                            followUpToSave = FollowUpToSave(index: index, seq: Turns.doneCardSeq(messages), text: next[index])
+                        } : nil, savedAs: savedFollowUps.seq == Turns.doneCardSeq(messages) ? savedFollowUps.rows : [:])
+                        .carryingOn(explained: $nextExplains, start: model.canCarryOn(thread) ? { index in
+                            carryOn(thread, card: Turns.doneCardSeq(messages), index: index)
+                        } : nil, state: { index in
+                            let next = thread.next ?? []
+                            guard next.indices.contains(index) else { return .none }
+                            let card = Turns.doneCardSeq(messages)
+                            let state = model.carryOnState(CarryOnRow(threadId: thread.threadId, card: card, index: index, text: next[index]))
+                            // Started from another device, or before the app was
+                            // reopened: its note says which thread it's in.
+                            guard state == .none || state == .started(nil), let made = Turns.startedRows(next, messages: messages, card: card)[index] else { return state }
+                            return .started(made)
+                        })
+                        .onChange(of: Turns.doneCardSeq(messages), initial: true) {
                             // A new reply's card starts with nothing ticked.
-                            if nextPickedFor != messages.last?.seq { nextPicks = []; nextPickedFor = messages.last?.seq }
+                            if nextPickedFor != Turns.doneCardSeq(messages) { nextPicks = []; nextExplains = []; nextPickedFor = Turns.doneCardSeq(messages) }
                         }
                         .transition(Juice.cardGoes)
                     }
@@ -353,15 +576,43 @@ struct ThreadView: View {
                 // A tap opens or closes a row, which changes the height too:
                 // older rows that went in without changing it (folded into a
                 // line already there) mustn't take that for theirs.
-                .simultaneousGesture(TapGesture().onEnded { prependedUntil = nil })
+                .simultaneousGesture(TapGesture().onEnded {
+                    prependedUntil = nil
+                    acted()
+                    newest.tapped()
+                })
                 // Only when the card changes: the rest of what comes in just appears.
                 .animation(Juice.card, value: cardShowing(thread, messages: messages))
+                .coordinateSpace(.named(Transcript.space))
             }
             .defaultScrollAnchor(.bottom)
+            // While he's reading further up, what comes in doesn't move it.
+            .defaultScrollAnchor(newest.follows ? .bottom : nil, for: .sizeChanges)
             .scrollPosition($scrollPosition)
-            .onScrollPhaseChange { _, phase in
+            #if DEBUG
+            // -ThreadbearScrollTop (debug builds): the parity run's second
+            // look (scripts/parity/ios-shots.sh), for words a tall reply and
+            // its card pushed off the top of the screen.
+            .task {
+                guard ProcessInfo.processInfo.arguments.contains("-ThreadbearScrollTop") else { return }
+                // Again each second: a page of history landing late
+                // scrolls back to the newest (the onChange below).
+                for _ in 0..<30 {
+                    try? await Task.sleep(for: .seconds(1))
+                    scrollPosition.scrollTo(edge: .top)
+                }
+            }
+            #endif
+            .onScrollPhaseChange { old, phase in
                 scrolling = phase.isScrolling
+                // A finger on it. Any other scroll of his shows as a move, below.
+                if phase == .tracking || phase == .interacting { acted() }
                 guard !scrolling else { return }
+                if old == .interacting || old == .decelerating { newest.cameToRest() }
+                if followOnceStill {
+                    followOnceStill = false
+                    if newest.follows { proxy.scrollTo("bottom", anchor: .bottom) }
+                }
                 // The chunk first: it was asked for before the rows shown now,
                 // and a page reaching further back would make it too late.
                 if let held = heldChunk { putIn(chunk: held.page, before: held.before) }
@@ -374,11 +625,24 @@ struct ThreadView: View {
             // Only growth: if a turn folds below in the same moment and the
             // list comes out shorter, it stays where it is rather than going up.
             .onScrollGeometryChange(for: ScrollGeometry.self, of: { $0 }) { old, new in
+                if rows.note(new) { keepPlaceResized() }
+                var moved = newest
+                // As a Duo's folded the list jumps about by itself.
+                let byApp = rows.isAsked() || (rows.isResizing && !scrolling)
+                let mover = moved.moved(from: NewestFollower.Place(old), to: NewestFollower.Place(new), byApp: byApp, scrolling: scrolling)
+                if mover == .him { acted() }
+                rows.sawChange(unsure: mover == .unsure, isAtEnd: moved.isAtEnd) {
+                    guard newest.follows, !newest.isAtEnd, !scrolling else { return }
+                    newest.leaveEnd()
+                    acted()
+                }
+                // This runs for every frame of a scroll: only a change redraws.
+                if moved != newest { newest = moved }
                 let grew = new.contentSize.height - old.contentSize.height
                 guard let until = prependedUntil, grew != 0 else { return }
                 prependedUntil = nil
                 guard grew > 0, Date.now < until else { return }
-                scrollPosition.scrollTo(y: new.contentOffset.y + new.contentInsets.top + grew)
+                scroll(to: rows.from + grew)
             }
             // A backend before API 2: older text messages come in through
             // phone:thread, not as a page.
@@ -387,12 +651,20 @@ struct ThreadView: View {
                 prependedUntil = .now + 5
             }
             .scrollDismissesKeyboard(.interactively)
+            .overlay(alignment: .bottom) {
+                ZStack {
+                    if offersLatest { LatestButton { goToLatest() } }
+                }
+                .animation(.easeOut(duration: 0.2), value: offersLatest)
+            }
             // Swipe left for Forward (and right for Back before iOS 26).
             .pageSwipes()
             .environment(\.threadPictures, pictures)
+            .environment(\.found, found)
             .environment(\.picturesWaitUntilSeen, true)
             .environment(\.threadLink) { url, seq in follow(url, from: seq, in: items) }
             .environment(\.buttonThreadId, threadId)
+            .environment(\.prFacts, model.prFacts(threadId))
             .sheet(item: $workLink) { WorkingSheet(link: $0).environment(\.threadPictures, pictures) }
             .environment(\.openPlan) { planShown = $0 }
             .sheet(item: $planShown) { plan in
@@ -406,20 +678,33 @@ struct ThreadView: View {
                 }
                 .environment(\.threadPictures, pictures)
             }
-            .onChange(of: messages.last?.seq) { proxy.scrollTo("bottom", anchor: .bottom) }
+            .onChange(of: [messages.first?.seq, messages.last?.seq]) { old, new in
+                guard old[1] != new[1] else { return }
+                if newest.follows {
+                    if scrolling { followOnceStill = true } else { proxy.scrollTo("bottom", anchor: .bottom) }
+                } else if old[0] == new[0] {
+                    prependedUntil = nil
+                }
+            }
             // The first page takes over from phone:thread's newest text
             // messages, usually at a different height. Stay on the newest.
-            .onChange(of: history.live != nil) { proxy.scrollTo("bottom", anchor: .bottom) }
+            .onChange(of: history.live != nil) {
+                guard newest.follows else { return }
+                if scrolling { followOnceStill = true } else { proxy.scrollTo("bottom", anchor: .bottom) }
+            }
             .safeAreaInset(edge: .bottom) {
                 let shownThread = model.shown(thread)
-                Composer(text: $draft, placeholder: composerPlaceholder(thread), links: thread.links ?? [],
+                Composer(draft: draft, placeholder: composerPlaceholder(thread), links: thread.links ?? [],
                          modelContext: model.modelPickerContext(for: shownThread),
                          modelPending: model.isChangingSettings(thread.threadId),
                          canChangeModel: model.canChangeThreadSettings,
                          onTapModel: { modelPickerShown = true },
                          threadId: thread.id, provider: shownThread.provider,
                          running: thread.isBusy, stopping: model.isStopping(thread.threadId),
-                         onStop: model.canStop ? { model.stop(threadId: thread.threadId) } : nil) { text, photos in
+                         onStop: model.canStop ? { model.stop(threadId: thread.threadId) } : nil,
+                         council: thread.archivedAt == nil ? thread.council : nil,
+                         onCouncil: { await sendCouncil($0, to: thread) },
+                         room: composerRoom) { text, photos in
                     await send(text, photos: photos, to: thread)
                 }
                 // The turn is over (stopped, or finished first): Stop's spinner goes.
@@ -427,6 +712,7 @@ struct ThreadView: View {
                     if !busy { model.stopped(thread.threadId) }
                 }
             }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { composerRoom.height = $0 }
         }
     }
 
@@ -466,6 +752,20 @@ struct ThreadView: View {
         return .handled
     }
 
+    /// A follow-up saved as a task: its row says so for the card's life, and
+    /// a note at the bottom says so for a moment.
+    private func markSaved(_ followUp: FollowUpToSave, number: Int, project: String?) {
+        var rows = savedFollowUps.seq == followUp.seq ? savedFollowUps.rows : [:]
+        rows[followUp.index] = "Saved as #\(number)" + (project.map { " in \($0)" } ?? "")
+        savedFollowUps = (followUp.seq, rows)
+        let note = "Saved #\(number) to Backlog"
+        savedToast = note
+        Task {
+            try? await Task.sleep(for: .seconds(2.5))
+            if savedToast == note { savedToast = nil }
+        }
+    }
+
     /// "Waiting for the Mac" while a command sits in the queue, so a
     /// message sent with the lid shut doesn't look lost. From API 57 the
     /// waiting messages say that themselves, so this is only for a failure.
@@ -499,6 +799,7 @@ struct ThreadView: View {
                 let left = waiting.filter { old in !list.contains { $0.id == old.id } && !cancelling.contains(old.id) }
                 // Kept in place while settle() finds out which, so it doesn't blink out.
                 gone += left.map { var s = $0; s.state = .taken; return s }
+                newest.contentCame()
                 waiting = list
                 for send in left { Task { await settle(send) } }
             }
@@ -524,11 +825,11 @@ struct ThreadView: View {
             answeredAsks = nil
             answeredDone = nil
             guard status?.note != "Cancelled" else { return }
+            guard draft.refused(send.commandId, text: send.text) else { return }
             // The last one sent from here already says so under the transcript.
             if sent?.id != send.commandId {
                 model.report(TransportError.server("Didn't go through: \(status?.note ?? "the runner refused it")"))
             }
-            if draft.isEmpty { draft = send.text }
             return
         }
         // Done (or unreadable, pruned while the phone was away): until its
@@ -552,7 +853,7 @@ struct ThreadView: View {
                     // Taken back, so a card it answered is there again.
                     answeredAsks = nil
                     answeredDone = nil
-                    if draft.isEmpty { draft = send.text }
+                    draft.putBack(send.text)
                 } else {
                     model.report(TransportError.server("Too late to cancel: it's already gone to the Mac."))
                 }
@@ -619,12 +920,16 @@ struct ThreadView: View {
             while !Task.isCancelled {
                 for try await value in backend.thread(threadId) {
                     if value == nil, detail == nil, waited < 15 { continue }
-                    detail = value
+                    newest.contentCame()
+                    keepingPlace { detail = value }
                     loaded = true
                     if markSeenGate.shouldSend(for: value?.thread) {
                         // Opening it reads it, as on the Mac. Once per visit, so a
                         // reply arriving while it's open is read too but not spammed.
-                        _ = try? await backend.update(threadId: threadId, change: .markSeen)
+                        // On its own, as it can wait for a connection.
+                        Task {
+                            do { _ = try await backend.update(threadId: threadId, change: .markSeen) } catch { markSeenGate.failed(error) }
+                        }
                     }
                 }
                 guard !loaded else { return }
@@ -642,7 +947,7 @@ struct ThreadView: View {
     private func followMessages() async {
         guard model.hasMessagePages, let backend = model.backend else { return }
         do {
-            for try await value in backend.messages(threadId, limit: ThreadView.firstPage, notes: model.hasLoginNotes) { receive(value) }
+            for try await value in backend.messages(threadId, limit: ThreadView.firstPage, notes: model.hasLoginNotes) { keepingPlace { receive(value) } }
         } catch {
             model.report(error)
         }
@@ -653,6 +958,15 @@ struct ThreadView: View {
     /// the list is moving, as a chunk does: a scroll made mid-flick to keep
     /// the place is ignored. The rows already shown keep up meanwhile.
     private func receive(_ value: MessagePage) {
+        newest.contentCame()
+        if missed != nil {
+            missed?.takeLive(value)
+            return
+        }
+        if !newest.follows, history.misses(value) {
+            missed = CatchUp(value)
+            return
+        }
         guard let shown = history.firstSeq, let first = value.messages.first?.seq, first < shown else {
             heldPage = nil
             history.takeLive(value)
@@ -668,8 +982,229 @@ struct ThreadView: View {
 
     private func putIn(_ value: MessagePage) {
         heldPage = nil
-        prependedUntil = .now + 5
-        history.takeLive(value)
+        prepends { history.takeLive(value); return true }
+    }
+
+    /// Puts older rows in above, and has the view move down by them (`prependedUntil`),
+    /// or stay at the end if that's where it is. `change` says if any went in.
+    private func prepends(_ change: () -> Bool) {
+        // Tapping Load earlier opens nothing.
+        newest.contentCame()
+        guard change() else { return }
+        if newest.follows { scrollPosition.scrollTo(edge: .bottom) } else { prependedUntil = .now + 5 }
+    }
+
+    private var isPrepending: Bool { prependedUntil.map { Date.now < $0 } ?? false }
+
+    /// The thread's own page is on screen, with its messages.
+    private var isUp: Bool { detail != nil && history.live != nil }
+
+    /// Reads back to the message the thread was opened at, and goes there once.
+    private func arrive() async {
+        guard arrival?.isFinding == true, let found, var seek else { return }
+        guard isUp else {
+            // Its newest messages never came.
+            try? await Task.sleep(for: .seconds(10))
+            if !Task.isCancelled { arrival?.ended(.failed) }
+            return
+        }
+        while arrival?.isFinding == true {
+            switch seek.next(in: history) {
+            case let .page(before):
+                do {
+                    let page = try await olderPage(before: before)
+                    guard !Task.isCancelled else { return }
+                    seek.take(page, before: before)
+                    self.seek = seek
+                } catch {
+                    if !Task.isCancelled { arrival?.ended(.failed) }
+                    return
+                }
+            case .gone: arrival?.ended(.gone)
+            case .further:
+                // Each go's pages go in as it stops, so the next has only its own to add.
+                prepends { seek.place(in: &history) }
+                self.seek = seek
+                arrival?.ended(.further)
+            case .found:
+                seek.place(in: &history)
+                self.seek = seek
+                prependedUntil = nil
+                rows.stop()
+                newest.leaveEnd()
+                let isThere = history.messages.contains { $0.seq == found.seq }
+                let shown = isThere ? await rows.start { await settle(on: found) }.value : false
+                // Something he did has it now, or a new connection.
+                guard arrival?.isFinding == true else { return newest.cameToRest() }
+                guard !Task.isCancelled else { return }
+                guard shown else {
+                    // A message the phone doesn't draw.
+                    arrival?.ended(.gone)
+                    toEnd(animated: false)
+                    return
+                }
+                arrival?.ended(nil)
+                newest.arrived()
+                found.arrivals += 1
+                Task { await light(found) }
+            }
+        }
+    }
+
+    /// A page of messages from before this one, as Load earlier asks for.
+    private func olderPage(before: Int) async throws -> MessagePage {
+        guard let backend = model.backend else { throw CancellationError() }
+        let notes = model.hasLoginNotes
+        return try await Deadline.read(seconds: 10) { [threadId] in
+            try await backend.olderMessages(threadId, beforeSeq: before, limit: MessageSeek.pageRows, notes: notes)
+        }
+    }
+
+    /// Scrolls to it, and again while the rows round it are still being laid
+    /// out. False if it never shows.
+    private func settle(on found: FoundPlace) async -> Bool {
+        var last: CGFloat?, still = 0
+        for _ in 0..<60 {
+            try? await Task.sleep(for: .milliseconds(50))
+            guard !Task.isCancelled else { return false }
+            guard let y = found.target(in: rows.scroll) else {
+                // Nothing has moved yet to say where the list is.
+                if let row = found.row { scroll(to: max(0, row.minY)) }
+                continue
+            }
+            let there = abs(rows.from - y) < 1
+            still = there && last == y ? still + 1 : 0
+            last = y
+            if still == 3 { return true }
+            if !there { scroll(to: y) }
+        }
+        return last != nil
+    }
+
+    /// Lights it up for a moment, then leaves the bar and the marked words.
+    private func light(_ found: FoundPlace) async {
+        guard !reduceMotion else { return }
+        found.isLit = true
+        try? await Task.sleep(for: .seconds(1.8))
+        withAnimation(.easeOut(duration: 2.2)) { found.isLit = false }
+    }
+
+    /// He's done something himself: the app doesn't move the view after that.
+    /// Every frame of a scroll comes here, so only a change is set.
+    private func acted() {
+        rows.stop()
+        guard var now = arrival else { return }
+        now.acted()
+        if now != arrival { arrival = now }
+    }
+
+    /// The app's own scrolling, all but to the end.
+    private func scroll(to y: CGFloat) {
+        rows.asked.ask(y)
+        scrollPosition.scrollTo(y: y)
+    }
+
+    private func reconnected() {
+        arrival?.reconnected()
+        missed?.reconnected()
+    }
+
+    /// The end isn't on screen in a thread opened at a message, or there's
+    /// more past it than was read back.
+    private var offersLatest: Bool {
+        guard arrival?.isFinding != true else { return false }
+        return found != nil && !newest.isAtEnd || missed?.next(for: history) == .stop
+    }
+
+    private func goToLatest() {
+        acted()
+        toEnd(animated: true)
+    }
+
+    private func toEnd(animated: Bool) {
+        rows.stop()
+        newest.goToEnd()
+        withAnimation(animated && !reduceMotion ? .snappy : nil) { scrollPosition.scrollTo(edge: .bottom) }
+    }
+
+    /// Reads back from the newest messages to the ones shown, then puts them
+    /// in under them.
+    private func catchUp() async {
+        while !Task.isCancelled, model.connected, let step = missed?.next(for: history) {
+            switch step {
+            case .stop: return
+            case .meets:
+                // Not under a finger: a scroll made mid-flick to keep the place
+                // is ignored. Nor on the way to a message.
+                guard !scrolling, !isPrepending, arrival?.isFinding != true, let newer = missed?.newer else {
+                    try? await Task.sleep(for: .milliseconds(100))
+                    continue
+                }
+                missed = nil
+                keepingPlace { history.take(newer) }
+            case let .page(before, wait):
+                do {
+                    if wait > 0 { try await Task.sleep(for: .seconds(wait)) }
+                    let page = try await olderPage(before: before)
+                    guard !Task.isCancelled else { return }
+                    missed?.take(page, before: before)
+                } catch {
+                    if !Task.isCancelled { missed?.failed() }
+                }
+            }
+        }
+    }
+
+    /// A change that may add to, fold or take away rows above the one he's
+    /// reading: that one goes back to where it was on the screen. Not while
+    /// the list's moving, nor on the way to a found message, nor when older
+    /// rows go in, which moves the view by their height.
+    private func keepingPlace(_ change: () -> Void) {
+        let isGoing = arrival?.isFinding == true && rows.move != nil
+        guard !newest.follows, !scrolling, !isGoing, !isPrepending else { return change() }
+        rows.notePlace()
+        let draws = rows.draws
+        change()
+        guard rows.place.isKnown, !isPrepending else { return }
+        rows.start {
+            var still = 0
+            for tick in 0..<20 {
+                try? await Task.sleep(for: .milliseconds(16))
+                guard !Task.isCancelled else { return false }
+                // Until it's been drawn, the rows are where they were. A change
+                // to nothing that shows never is.
+                guard rows.draws > draws || tick >= 5, let y = rows.target else { continue }
+                if abs(rows.from - y) >= 1 { still = 0; scroll(to: y) } else { still += 1 }
+                if still == 2 { return true }
+            }
+            return false
+        }
+    }
+
+    /// The Duo's been folded or unfolded, so every row's another height: the
+    /// one he's reading goes back to where it was on the screen, or the end
+    /// does. For as long as the keyboard and the screen take to settle.
+    private func keepPlaceResized() {
+        // On the way to a found message, that goes on to where it is now.
+        if arrival?.isFinding == true, rows.move != nil { return }
+        let isAtEnd = newest.follows
+        rows.start(resizing: true) {
+            var still = 0
+            for _ in 0..<60 {
+                try? await Task.sleep(for: .milliseconds(16))
+                guard !Task.isCancelled else { return false }
+                if isAtEnd {
+                    if newest.isAtEnd { still += 1 } else { still = 0; scrollPosition.scrollTo(edge: .bottom) }
+                } else if let y = rows.target, abs(rows.from - y) >= 1 {
+                    still = 0
+                    scroll(to: y)
+                } else {
+                    still += 1
+                }
+                if still == 12 { return true }
+            }
+            return false
+        }
     }
 
     /// API 37: pictures of rows read once. A picture can finish uploading
@@ -692,7 +1227,7 @@ struct ThreadView: View {
         Task {
             defer { loadingChunk = false }
             do {
-                let chunk = try await backend.olderMessages(threadId, beforeSeq: seq, limit: ThreadView.morePerPage, notes: model.hasLoginNotes)
+                let chunk = try await backend.olderMessages(threadId, beforeSeq: seq, limit: MessageSeek.pageRows, notes: model.hasLoginNotes)
                 if scrolling { heldChunk = (chunk, seq) } else { putIn(chunk: chunk, before: seq) }
             } catch {
                 model.report(error)
@@ -702,18 +1237,26 @@ struct ThreadView: View {
 
     private func putIn(chunk: MessagePage, before seq: Int) {
         heldChunk = nil
-        if history.takeOlder(chunk, before: seq) { prependedUntil = .now + 5 }
+        prepends { history.takeOlder(chunk, before: seq) }
     }
 
     /// Older messages: from API 2 a chunk from Convex (works with the Mac
     /// asleep); before that, the runner pages them in.
     private func loadMore(_ thread: PhoneThread, detail: ThreadDetail, paged: Bool) {
         if paged {
-            guard heldPage == nil, heldChunk == nil, !loadingChunk, let before = history.nextBefore else { return }
+            // Finding a message reads back itself.
+            guard arrival?.isFinding != true, heldPage == nil, heldChunk == nil, !loadingChunk, let before = history.nextBefore else { return }
             loadChunk(before: before)
         } else {
             loadEarlier(thread, before: detail.messages.first?.seq)
         }
+    }
+
+    /// A refused answer's words, back in the card's box unless he's typed more.
+    /// A newer card empties both.
+    private func restoreNote() {
+        if askNote.isEmpty { askNote = sentAskNote }
+        sentAskNote = ""
     }
 
     private func followCommand() async {
@@ -724,6 +1267,7 @@ struct ThreadView: View {
                 sent?.status = status
                 if status?.state == .failed {
                     // Its card comes back, with why under it.
+                    restoreNote()
                     answeredAsks = nil
                     answeredDone = nil
                 }
@@ -753,7 +1297,7 @@ struct ThreadView: View {
             // Waiting on its own work isn't done, as on the Mac.
             && thread.wait?.section != .running
             && Turns.lastShown(messages)?.role == .assistant && nothingOnItsWay
-            && (answeredDone == nil || answeredDone != messages.last?.seq)
+            && (answeredDone == nil || answeredDone != Turns.doneCardSeq(messages))
     }
 
     /// Which card is showing, so it's only that changing that animates.
@@ -785,6 +1329,22 @@ struct ThreadView: View {
         }
     }
 
+    /// Start it in a new thread on a done card row: off the next message as
+    /// it's sent, so it never goes with it too; back on only if the runner
+    /// refuses, and only while it's still this card.
+    private func carryOn(_ thread: PhoneThread, card: Int?, index: Int) {
+        let next = thread.next ?? []
+        guard next.indices.contains(index) else { return }
+        let ours = nextPickedFor == card
+        let taken = ours ? CarryOnTaken.take(index, picked: &nextPicks, explained: &nextExplains) : nil
+        let pickOne = thread.nextPick == "one" && next.count > 1
+        let started = model.carryOn(CarryOnRow(threadId: thread.threadId, card: card, index: index, text: next[index])) {
+            guard let taken, nextPickedFor == card else { return }
+            taken.restore(picked: &nextPicks, explained: &nextExplains, pickOne: pickOne)
+        }
+        if !started, let taken { taken.restore(picked: &nextPicks, explained: &nextExplains, pickOne: pickOne) }
+    }
+
     /// Sends what's typed, with any answers picked on the card of asks
     /// before it (the Mac's one message: each picked ask, then the rest),
     /// or the follow-ups ticked on the done card.
@@ -795,13 +1355,16 @@ struct ThreadView: View {
         let answers = AskAnswer.answers(asks: asks, picks: picks).map(\.answer)
         let next = thread.next ?? []
         // Only while the card they were ticked on is the last reply's.
-        let lastSeq = (history.live?.messages ?? detail?.messages)?.last?.seq
+        let lastSeq = Turns.doneCardSeq(history.live?.messages ?? detail?.messages ?? [])
         let followUps = nextPickedFor == lastSeq ? next.indices.filter { nextPicks.contains($0) }.map { next[$0] } : []
-        // The card's Add details, then what's typed in the composer.
-        let parts: [String] = [askNote, text].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let explain = nextPickedFor == lastSeq ? next.indices.filter { nextExplains.contains($0) }.map { next[$0] } : []
+        // The card's Add details, then what's typed in the composer. Only while
+        // the card it was typed on is up, picked an answer or not.
+        let note = asksShowing(thread) && pickedFor == thread.asksSeq ? askNote : ""
+        let parts: [String] = [note, text].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         let extra: String = parts.filter { !$0.isEmpty }.joined(separator: "\n\n")
-        let message = !followUps.isEmpty ? AskAnswer.followUpMessage(followUps, extra: text)
-            : answers.isEmpty ? text : AskAnswer.message(asks: asks, picks: picks, extra: extra)
+        let message = !followUps.isEmpty || !explain.isEmpty ? AskAnswer.followUpMessage(followUps, explain: explain, extra: text)
+            : AskAnswer.message(asks: asks, picks: picks, extra: extra)
         guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !photos.isEmpty else { return false }
         do {
             let (images, videos) = try await model.upload(photos, forPairing: pairingEpoch)
@@ -811,11 +1374,33 @@ struct ThreadView: View {
             model.sent(photos)
             sent = (id, nil)
             picks = [:]
-            if !answers.isEmpty { askNote = "" }
+            sentAskNote = note
+            askNote = ""
             nextPicks = []
+            nextExplains = []
+            acted()
+            toEnd(animated: false)
             return true
         } catch is CancellationError {
             return false
+        } catch {
+            guard !Task.isCancelled, model.currentPairingEpoch == pairingEpoch else { return false }
+            model.report(error)
+            return false
+        }
+    }
+
+    /// Finish now or Stop on the council's strip: its message, as typing it would send.
+    private func sendCouncil(_ press: PhoneCouncil.Press, to thread: PhoneThread) async -> Bool {
+        let pairingEpoch = model.currentPairingEpoch
+        guard let backend = model.liveBackend(forPairing: pairingEpoch) else { return false }
+        do {
+            let id = try await backend.send(threadId: thread.threadId, text: press.command)
+            guard !Task.isCancelled, model.currentPairingEpoch == pairingEpoch else { return false }
+            sent = (id, nil)
+            acted()
+            toEnd(animated: false)
+            return true
         } catch {
             guard !Task.isCancelled, model.currentPairingEpoch == pairingEpoch else { return false }
             model.report(error)
@@ -840,7 +1425,8 @@ struct ThreadView: View {
                 let id = try await backend.loadEarlier(threadId: thread.threadId, beforeSeq: seq)
                 // The messages turn up in the thread's own query; this only
                 // watches for a failure, or the Mac being asleep.
-                for try await status in backend.command(id) {
+                // The connection can have been made afresh while it was sent.
+                for try await status in (model.backend ?? backend).command(id) {
                     if status?.state == .failed {
                         model.report(TransportError.server(status?.note ?? "The Mac couldn't send older messages."))
                         loadingBefore = nil
@@ -940,19 +1526,30 @@ struct MessageView: View {
     /// A schedule's or another thread's message, not the thread's opening
     /// one: one line until tapped open (FoldedMessageLine).
     var folds = false
-    @State private var open = false
+    /// Nil until it's tapped: open then if the thread was opened at it.
+    @State private var tapped: Bool?
+    @Environment(\.found) private var found
+    @Environment(\.foundWords) private var foundWords
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.displayScale) private var displayScale
     @Environment(\.threadPictures) private var pictures
+    @Environment(\.prFacts) private var prFacts
+
+    private var open: Bool { tapped ?? (found?.seq == message.seq) }
 
     var body: some View {
         switch message.role {
+        case .user where folds && message.isFromSchedule:
+            // A schedule's: a blue "Scheduled message" pill on a line, like a
+            // note's, that opens into a note's box with the message in it
+            // (Mike, 19 Dec 2026, option A of review 8e97aa7f).
+            NoteRow(scheduled: message)
         case .user where folds && !open:
-            FoldedMessageLine(message: message) { open = true }
+            FoldedMessageLine(message: message) { tapped = true }
         case .user where message.agentHeader != nil:
-            AgentMessageCard(header: message.agentHeader!, seq: message.seq, fold: folds ? { open = false } : nil)
+            AgentMessageCard(header: message.agentHeader!, seq: message.seq, fold: folds ? { tapped = false } : nil)
         case .user where message.scheduledCard != nil:
-            ScheduledMessageCard(card: message.scheduledCard!, seq: message.seq, fold: folds ? { open = false } : nil)
+            ScheduledMessageCard(card: message.scheduledCard!, seq: message.seq, fold: folds ? { tapped = false } : nil)
         case .user:
             VStack(alignment: .trailing, spacing: 4) {
                 // The photos he sent, over his words as the Mac shows them,
@@ -965,7 +1562,9 @@ struct MessageView: View {
                 }
                 if !shownText.isEmpty {
                     userText
+                        .foundLine(foundWords?.part(of: shownText))
                         .textSelection(.enabled)
+                        .onAppear { prFacts?.want(CardMentions.find(in: shownText).compactMap { $0.pr?.url }) }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
                         .background(BubbleBackground().clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous)))
@@ -995,7 +1594,7 @@ struct MessageView: View {
         // Drawn by the thread as an item of its own (ThreadItem.note); here
         // only if one is ever handed a message view.
         case .note:
-            LoginNoteView(text: message.text)
+            NoteRow(note: message)
         }
     }
 
@@ -1013,7 +1612,7 @@ struct MessageView: View {
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
-                        Text(line.text)
+                        Text(line.text, marking: foundWords)
                     }
                 }
             }
@@ -1025,7 +1624,7 @@ struct MessageView: View {
                 ForEach(Array(answers.enumerated()), id: \.offset) { _, answer in
                     VStack(alignment: .leading, spacing: 2) {
                         Text(answer.action).font(.footnote).foregroundStyle(.secondary)
-                        Text(answer.answer)
+                        Text(answer.answer, marking: foundWords)
                     }
                 }
                 if !extra.isEmpty { withChips(extra) }
@@ -1040,7 +1639,7 @@ struct MessageView: View {
         PhotoChip.text(text, font: .preferredFont(forTextStyle: .body), traits: UITraitCollection { traits in
             traits.userInterfaceStyle = colorScheme == .dark ? .dark : .light
             traits.displayScale = displayScale
-        })
+        }, prs: prFacts?.known ?? [:], found: foundWords)
     }
 
     /// Without the "[2 pictures]" line once the photos are over it.
@@ -1156,34 +1755,28 @@ private struct CardTopLine<Content: View>: View {
     }
 }
 
-/// A message from a schedule or another thread's agent, folded to one line
-/// (Mike, 3 Dec 2026, as on the Mac: email doorbell checks and threads
-/// briefing each other each ran a card tall). The clock and the schedule's
-/// name, or the arrow and the sending thread, kept whole up to 40% of the
-/// line; then its gist (what a check found, or the first sentence),
-/// truncating; then a chevron. A tap opens the card, whose top line folds
-/// it again. `PhoneMessage.folds` says which messages fold.
+/// A message from another thread's agent, folded to one line (Mike, 3 Dec
+/// 2026, as on the Mac: threads briefing each other each ran a card tall).
+/// The arrow and the sending thread, kept whole up to 40% of the line; then
+/// its gist (its first sentence), truncating; then a chevron. A tap opens
+/// the card, whose top line folds it again. `PhoneMessage.folds` says which
+/// messages fold; a schedule's folds to a pill instead (NoteRow).
 struct FoldedMessageLine: View {
     var message: PhoneMessage
     var open: () -> Void
 
     var body: some View {
-        let schedule = message.isFromSchedule
         Button(action: open) {
             FoldedLineLayout {
-                Image(systemName: schedule ? "clock" : "arrow.turn.down.right")
+                Image(systemName: "arrow.turn.down.right")
                     .imageScale(.small)
                     .foregroundStyle(.tertiary)
-                if schedule {
-                    Text(scheduleName).lineLimit(1).foregroundStyle(.secondary)
-                } else {
-                    Text(senderName)
-                        .lineLimit(1)
-                        .foregroundStyle(.tint)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                }
+                Text(senderName)
+                    .lineLimit(1)
+                    .foregroundStyle(.tint)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                 Text(message.gist).lineLimit(1).foregroundStyle(.secondary)
                 Image(systemName: "chevron.right").imageScale(.small).foregroundStyle(.tertiary)
             }
@@ -1194,11 +1787,6 @@ struct FoldedMessageLine: View {
         .buttonStyle(.plain)
         .accessibilityElement(children: .combine)
         .accessibilityHint("Shows the whole message")
-    }
-
-    private var scheduleName: String {
-        guard let header = ScheduledHeader(message.text) else { return "Sent by a schedule" }
-        return header.title.isEmpty ? "Untitled" : header.title
     }
 
     private var senderName: String {
@@ -1267,14 +1855,16 @@ private struct PhoneMark: View {
 /// into "12 tool calls" that opens to them. What they printed stays on the Mac.
 struct ToolRunView: View {
     var items: [PhoneMessage]
-    @State private var open = false
+    /// Nil until it's tapped: open then if the thread was opened at one of them.
+    @State private var open: Bool?
     @Environment(\.litStep) private var litStep
+    @Environment(\.found) private var found
 
     var body: some View {
         if items.count <= 3 {
             lines
         } else {
-            DisclosureGroup(isExpanded: $open) {
+            DisclosureGroup(isExpanded: Binding { open ?? items.contains { $0.seq == found?.seq } } set: { open = $0 }) {
                 lines.padding(.top, 4)
             } label: {
                 Text("\(items.count) tool calls")
@@ -1291,8 +1881,10 @@ struct ToolRunView: View {
     private var lines: some View {
         VStack(alignment: .leading, spacing: 4) {
             ForEach(items) { item in
+                let words = item.seq == found?.seq ? found?.words : nil
                 Label {
-                    Text(item.text).lineLimit(1).truncationMode(.middle)
+                    // Whole when it's what was searched for, or the words could be in the part cut out.
+                    Text(item.text, marking: words).lineLimit(words == nil ? 1 : nil).truncationMode(.middle)
                 } icon: {
                     Image(systemName: Self.symbol(item.toolKind)).imageScale(.small)
                 }
@@ -1348,10 +1940,10 @@ struct MarkdownText: View {
         let text = ReplyButtons.unlinking(written, except: Set((buttons ?? []).map(\.id)))
         let split = ReplyButtons.trailing(in: text)
         if split.links.isEmpty {
-            Text(Self.inline(text))
+            LinkedText(Self.inline(text))
         } else {
             VStack(alignment: .leading, spacing: 6) {
-                if !split.text.isEmpty { Text(Self.inline(split.text)) }
+                if !split.text.isEmpty { LinkedText(Self.inline(split.text)) }
                 FlowLayout(spacing: 6) {
                     ForEach(split.links, id: \.id) { link in
                         if let button = buttons?.first(where: { $0.id == link.id }) {
@@ -1377,7 +1969,7 @@ struct MarkdownText: View {
         case let .paragraph(text):
             line(text)
         case let .heading(level, text):
-            Text(Self.inline(text)).font(level <= 2 ? .headline : .subheadline.weight(.semibold))
+            LinkedText(Self.inline(text)).font(level <= 2 ? .headline : .subheadline.weight(.semibold))
         case let .listItem(text, marker, depth, task):
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 if let task {
@@ -1476,6 +2068,7 @@ private struct StepLine: ViewModifier {
 
     func body(content: Content) -> some View {
         content
+            .foundRow(seq, folded: true)
             .id(StepID(seq: seq))
             .background {
                 // Past the text's edges, so the words don't touch the colour.
@@ -1538,7 +2131,7 @@ private struct MarkdownTable: View {
 
     private func cells(_ texts: [String]) -> some View {
         ForEach(Array(texts.enumerated()), id: \.offset) { i, text in
-            Text(MarkdownText.inline(text))
+            LinkedText(MarkdownText.inline(text))
                 // Cells wrap rather than run off forever; past this the row scrolls.
                 .frame(maxWidth: 220, alignment: frameAlignment(i))
                 .gridColumnAlignment(columnAlignment(i))
@@ -1586,5 +2179,12 @@ struct EditedDraftChip: View {
                 DraftBlockView(draft: draft)
             }
         }
+    }
+}
+
+private extension NewestFollower.Place {
+    init(_ geometry: ScrollGeometry) {
+        self.init(contentHeight: geometry.contentSize.height, visibleHeight: geometry.containerSize.height,
+                  offset: geometry.contentOffset.y, topInset: geometry.contentInsets.top)
     }
 }

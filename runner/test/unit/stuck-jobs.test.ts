@@ -12,6 +12,7 @@ import {
   parseLsof,
   parsePs,
   waitsOnUserMs,
+  isHostRun,
   isLanding,
   LAND_WAIT_MS,
   WAIT_GRACE_MS,
@@ -289,24 +290,34 @@ test('a loop that keeps starting handoffs is judged once the first one would hav
 // On 13 Nov, with 20 landings queued, this check told a dozen threads their
 // waiting `tb land` looked stuck; agents stopped and re-ran them, which threw
 // away three group checks in half an hour and nothing landed for 35 minutes.
-test('a tb land waiting its turn, or on its check on another machine, is left alone for three hours', async () => {
+// On 28 Dec so was a check waiting its turn on a busy host, twice in one
+// thread: it said it was waiting, in a log of its own.
+for (const [what, commands, waiting] of [
+  ['a tb land waiting its turn, or on its check on another machine,', ['zsh', 'tail', 'node', 'lockf'], [
+    "/bin/zsh -c source /x/shell-snapshots/snapshot-zsh.sh && eval 'tb land 2>&1 | tail -15'",
+    'node /Users/m/Library/Application Support/Threadbear/runner/releases/20261113T003928Z-99ce1163/bin/tb land',
+    '/usr/bin/lockf -k /x/.git/threadbear-land.lock /x/node -e process.stdin.resume()',
+  ]],
+  ['a check waiting its turn on a check host', ['zsh', 'bash', 'ssh'], [
+    "/bin/zsh -c eval './check.sh --quick > /tmp/check.log 2>&1'",
+    '/bin/bash ./check.sh --quick',
+    '/bin/bash /x/threadbear/scripts/check-remote.sh cloud,tinker-desk --quick',
+    'ssh -o BatchMode=yes tinker-desk /bin/bash host-turn.sh after wait',
+  ]],
+] as const) test(`${what} is left alone for three hours`, async () => {
   const { h, probe, jobs, thread, s } = setUp();
   const landing = { id: 'b3', type: 'local_bash', kind: 'shell' as const, description: 'Land it' };
   s.out({ kind: 'tasks', tasks: [landing] });
   s.result('completed');
   const started = h.clock.now();
   probe.files.set('b3', { startedAt: started, lastOutputAt: started });
-  // As ps shows one: the agent's shell, tb, and the lockf it waits in. The
-  // output is piped to tail, so nothing is written until it ends.
+  // As ps shows one: the agent's shell and what it's waiting in. Nothing is
+  // written to the job's output until it ends.
   const shell = (cpuSeconds: number): BackgroundShell => ({
     taskId: 'b3',
     cpuSeconds,
-    commands: ['zsh', 'tail', 'node', 'lockf'],
-    processes: [
-      { command: "/bin/zsh -c source /x/shell-snapshots/snapshot-zsh.sh && eval 'tb land 2>&1 | tail -15'", startedAt: started },
-      { command: 'node /Users/m/Library/Application Support/Threadbear/runner/releases/20261113T003928Z-99ce1163/bin/tb land', startedAt: started },
-      { command: '/usr/bin/lockf -k /x/.git/threadbear-land.lock /x/node -e process.stdin.resume()', startedAt: started },
-    ],
+    commands: [...commands],
+    processes: waiting.map((command) => ({ command, startedAt: started })),
   });
   probe.shellsBySession.set(session(h), [shell(0.1)]);
   // Quiet and idle for two and a half hours.
@@ -560,6 +571,25 @@ test('which command lines are a landing', () => {
   assert.equal(isLanding('/bin/bash /tmp/node /tmp/tb land'), false, 'on the real disk');
 });
 
+test('which command lines are a run on a check host', () => {
+  // As ps showed them on 28 Dec.
+  for (const line of [
+    '/bin/bash /Users/alex/code/threadbear-threads/slot-56/scripts/check-remote.sh cloud,tinker-desk --only desktop lint;desktop core tests',
+    '/bin/bash desktop/scripts/remote.sh tinker-desk --desk -- bash -c desktop/scripts/spec.sh "@card"',
+    'bash ./scripts/check-remote.sh cloud --quick',
+  ]) assert.equal(isHostRun(line), true, line);
+  for (const line of [
+    // Only a shell's text, the check itself running here, or an ssh.
+    "/bin/zsh -c eval './scripts/check-remote.sh cloud; while true; do sleep 3; done'",
+    'bash -c scripts/check-remote.sh cloud',
+    '/bin/bash ./check.sh --only desktop lint',
+    'ssh cloud bash scripts/check-remote.sh',
+    'tail -f /x/scripts/check-remote.sh',
+    '/bin/bash /x/other/remote.sh cloud',
+    'bash',
+    'sleep 15',
+  ]) assert.equal(isHostRun(line), false, line);
+});
 
 // ps and lsof are how it looks at a CLI's shells, and Windows has neither. Each
 // due sweep used to try them and log a warning that it failed.
@@ -589,4 +619,54 @@ test('a probe given to it is used on every platform', async () => {
   jobs.start();
   assert.equal(h.clock.pending(), timers + 1);
   jobs.stop();
+});
+
+// One look at a job's shell as ps shows it: each process's pid, its CPU so far and its command.
+const looked = (procs: [pid: number, cpu: number, command: string][]): BackgroundShell => ({
+  taskId: 'q1',
+  cpuSeconds: procs.reduce((sum, [, cpu]) => sum + cpu, 0),
+  commands: procs.map(([, , command]) => command),
+  processes: procs.map(([pid, cpuSeconds, command]) => ({ pid, cpuSeconds, command, startedAt: 0 })),
+});
+
+// How many messages a quiet job has had after each look, five minutes apart.
+async function toldAfter(shells: BackgroundShell[]) {
+  const { h, probe, jobs, thread, s } = setUp();
+  s.out({ kind: 'tasks', tasks: [{ id: 'q1', type: 'local_bash', kind: 'shell', description: 'Run all the tests' }] });
+  s.result('completed');
+  const sid = session(h);
+  const started = h.clock.now();
+  probe.files.set('q1', { startedAt: started, lastOutputAt: started });
+  h.clock.advance(QUIET_MS);
+  const told: number[] = [];
+  for (const shell of shells) {
+    probe.shellsBySession.set(sid, [shell]);
+    h.clock.advance(5 * MIN);
+    await jobs.sweep();
+    told.push(nudges(h, thread.id).length);
+  }
+  return told;
+}
+
+// A finished process takes its CPU out of the total, so a test run with a
+// process per file looked idle, or less than idle, while it worked.
+test('a run whose processes come and go counts as working, though its total CPU drops', async () => {
+  const run = (pid: number, cpu: number) => looked([[1, 0.1, 'zsh'], [2, 0.2, 'xargs'], [pid, cpu, 'node']]);
+  assert.deepEqual(await toldAfter([run(10, 40), run(11, 8)]), [0, 0], 'the next file has used less than the last had');
+  assert.deepEqual(await toldAfter([run(10, 40), run(11, 0.3)]), [0, 0], 'the next has only just started, the last did real work');
+  assert.deepEqual(await toldAfter([run(10, 40), run(10, 8)]), [0, 0], 'a new process given the same pid');
+  assert.deepEqual(await toldAfter([run(10, 40), run(10, 0.3)]), [0, 0], 'the same, only just started');
+  const four = (from: number, cpu: number) => looked([[1, 0.1, 'zsh'], ...[0, 1, 2, 3].map((i): [number, number, string] => [from + i, cpu, 'node'])]);
+  assert.deepEqual(await toldAfter([four(10, 1.5), four(20, 0.3)]), [0, 0], 'small ones side by side');
+});
+
+test('a shell whose processes stay and do nothing, or whose sleeps are each a new process, is still told about', async () => {
+  const hung = looked([[1, 0.1, 'zsh'], [3, 50, 'node']]);
+  assert.deepEqual(await toldAfter([hung, hung]), [0, 1]);
+  const both = looked([[1, 0.1, 'zsh'], [3, 50, 'node'], [4, 30, 'node']]);
+  assert.deepEqual(await toldAfter([both, hung, hung]), [0, 0, 1], 'left behind by one that finished');
+  const loop = (pid: number) => looked([[1, 0.1 + pid / 100, 'zsh'], [pid, 0.01, 'sleep']]);
+  assert.deepEqual(await toldAfter([loop(10), loop(11)]), [0, 1]);
+  const retry = (pid: number) => looked([[1, 0.1, 'zsh'], [pid, 1.2, 'curl']]);
+  assert.deepEqual(await toldAfter([retry(10), retry(11)]), [0, 1], 'each try counts once, not as it comes and as it goes');
 });

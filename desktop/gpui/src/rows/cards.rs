@@ -1467,12 +1467,7 @@ impl ThreadPane {
         if let Some(input) = self.rows.secrets.get(approval_id) {
             return input.clone();
         }
-        let hint = placeholder.unwrap_or("Paste the secret").to_owned();
-        let input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder(hint);
-            state.set_masked(true, window, cx);
-            state
-        });
+        let input = masked_field(placeholder.unwrap_or("Paste the secret"), window, cx);
         // A secret pasted and not yet saved: an update's restart waits for it.
         crate::unsent::watch_in(
             &input,
@@ -1741,22 +1736,7 @@ impl ThreadPane {
             style::secondary_label(cx),
         );
         let accent = review.is_pending().then(|| style::needs_you_text(cx));
-        let picked = review
-            .response
-            .as_ref()
-            .and_then(|r| r.picked_ids.first())
-            .and_then(|id| review.options.iter().find(|o| &o.id == id));
-        let state = if review.is_pending() {
-            "Waiting for your review".to_owned()
-        } else if review.status == "answered" {
-            picked
-                .map(|o| format!("Picked {}. {}", o.id, o.title))
-                .unwrap_or_else(|| "Notes sent".to_owned())
-        } else if review.status == "superseded" {
-            "Answered in the thread".to_owned()
-        } else {
-            "Review closed".to_owned()
-        };
+        let state = review_state(review);
         let count = threadbear_core::review::options_count(review);
         let (_, plural) = threadbear_core::review::options_noun(review);
         let detail = format!("{count} · {state}");
@@ -1828,32 +1808,39 @@ impl ThreadPane {
                         format!("Look at {} and what was sent", option.label())
                     },
                 );
-                let name = h_flex()
-                    .mt(px(6.))
-                    .w(px(REVIEW_TILE.0))
-                    .gap(px(5.))
-                    .items_center()
-                    .text_size(px(size::DETAIL))
-                    .line_height(px(style::natural_line(size::DETAIL)))
-                    .text_color(label)
-                    .when(picked_ids.contains(&option.id), |s| {
-                        s.child(
-                            gpui_kit::component::Icon::from(gpui_kit::assets::IconName::Check)
-                                .with_size(px(11.))
-                                .text_color(style::control_accent(cx)),
-                        )
-                    })
-                    .child(div().min_w_0().truncate().child(option.title.clone()))
-                    .when(
-                        review.recommended.as_deref() == Some(option.id.as_str()),
-                        |s| {
+                let name =
+                    h_flex()
+                        .mt(px(6.))
+                        .w(px(REVIEW_TILE.0))
+                        .gap(px(5.))
+                        .items_center()
+                        .text_size(px(size::DETAIL))
+                        .line_height(px(style::natural_line(size::DETAIL)))
+                        .text_color(label)
+                        .when(picked_ids.contains(&option.id), |s| {
                             s.child(
-                                crate::icons::symbol("star.fill")
-                                    .with_size(px(10.))
-                                    .text_color(style::recommended_star(cx)),
+                                gpui_kit::component::Icon::from(gpui_kit::assets::IconName::Check)
+                                    .with_size(px(11.))
+                                    .text_color(style::control_accent(cx)),
                             )
-                        },
-                    );
+                        })
+                        .child(div().min_w_0().truncate().child(
+                            option.question.as_ref().map_or_else(
+                                || option.title.clone(),
+                                |q| format!("{q} · {}", option.title),
+                            ),
+                        ))
+                        .when(
+                            option.suggested
+                                || review.recommended.as_deref() == Some(option.id.as_str()),
+                            |s| {
+                                s.child(
+                                    crate::icons::symbol("star.fill")
+                                        .with_size(px(10.))
+                                        .text_color(style::recommended_star(cx)),
+                                )
+                            },
+                        );
                 tiles = tiles.child(
                     v_flex()
                         .id(("review-tile", ix * 16 + index))
@@ -1912,6 +1899,37 @@ impl ThreadPane {
             row,
             div().py(px(ROW_TOP)).child(card_frame(content, accent, cx)),
         )
+    }
+}
+
+fn review_state(review: &DesignReview) -> String {
+    let picked = review
+        .response
+        .as_ref()
+        .and_then(|r| r.picked_ids.first())
+        .and_then(|id| review.options.iter().find(|o| &o.id == id));
+    if review.is_pending() {
+        "Waiting for your review".to_owned()
+    } else if review.status == "answered" {
+        if review.options.iter().any(|o| o.question.is_some()) {
+            if review
+                .response
+                .as_ref()
+                .is_some_and(|r| !r.later.is_empty())
+            {
+                "Some questions left open".to_owned()
+            } else {
+                "Answers sent".to_owned()
+            }
+        } else {
+            picked
+                .map(|o| format!("Picked {}. {}", o.id, o.title))
+                .unwrap_or_else(|| "Notes sent".to_owned())
+        }
+    } else if review.status == "superseded" {
+        "Answered in the thread".to_owned()
+    } else {
+        "Review closed".to_owned()
     }
 }
 
@@ -2072,10 +2090,20 @@ fn radio_or_check(_symbol: &str, color: Hsla, multi: bool, picked: bool) -> impl
     }
 }
 
+/// A field for a secret: dots, whatever's pasted.
+pub(crate) fn masked_field(hint: &str, window: &mut Window, cx: &mut App) -> Entity<InputState> {
+    let hint = hint.to_owned();
+    cx.new(|cx| {
+        let mut state = InputState::new(window, cx).placeholder(hint);
+        state.set_masked(true, window, cx);
+        state
+    })
+}
+
 /// The boxed single-line field a question's "Something else" and a secret
 /// are typed in: a plain field in a rounded box, the outline taking the
 /// accent colour while it's being typed in (`updateOtherBox`).
-fn input_box(
+pub(crate) fn input_box(
     ix: usize,
     kind: &'static str,
     input: &Entity<InputState>,

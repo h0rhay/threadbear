@@ -50,6 +50,15 @@ tempfile = "3"
 # image, so a small copy is blurred here, off the main thread. Already in the
 # build through GPUI, at this version and with these formats.
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "ico"] }
+# The quilt's squares turned and shadowed, and its share picture's frames
+# (quilt/art.rs): GPUI can't turn a picture or draw off screen. Already in the
+# build through GPUI, at this version, less the fonts of the system: the
+# picture has two of its own, so it's the same on every machine.
+resvg = { version = "=0.46.0", default-features = false, features = ["text"] }
+# The share animation as a video (quilt/video_file.rs): Cisco's encoder, built
+# from its source, as it's software on every system, and an MP4 to put it in.
+openh264 = { version = "=0.9.10", default-features = false, features = ["source"] }
+mp4 = "=0.14.0"
 # Hearing a folder in the pane change (file_watch.rs): FSEvents on the Mac,
 # inotify on Linux, ReadDirectoryChangesW on Windows. Already in the build
 # through gpui-kit, at this version and with its default features.
@@ -100,7 +109,7 @@ libc = "=0.2.191"
 # (window_menu.rs).
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSWorkspace", "NSAccessibility", "NSImage", "NSColor", "NSColorSpace", "NSAppearance", "objc2-core-foundation", "NSApplication", "NSResponder", "NSDockTile", "NSSound", "NSAlert", "NSButton", "NSControl", "NSCell", "NSView", "NSPasteboard", "NSRunningApplication", "NSEvent", "NSWindow", "NSPanel", "NSMenu", "NSMenuItem", "NSTextField", "NSGraphics"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSArray", "NSDateFormatter", "NSLocale", "NSURL", "NSBundle", "NSData", "NSUserDefaults"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSArray", "NSDateFormatter", "NSLocale", "NSURL", "NSBundle", "NSData", "NSUserDefaults", "NSFileManager", "NSError"] }
 # A window's CAMetalLayer tagged as sRGB (colour_space.rs). Both already in
 # the build through GPUI's macOS renderer, at these versions and features.
 objc2-quartz-core = { version = "=0.3.2", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "objc2-metal", "objc2-core-foundation", "objc2-core-graphics"] }

@@ -1,6 +1,6 @@
 Feature: Naming another thread with #
   As someone whose threads build on each other
-  I want to type # in the message box and pick one of my threads
+  I want to type # in the message box and pick one of my threads or pull requests
   So a link to it goes in my message, for the agent to read
 
   Background:
@@ -8,6 +8,21 @@ Feature: Naming another thread with #
     And I open the thread "Morning brief"
 
   # The GPUI app's alone: the Swift app is frozen.
+
+  # Mike typed the start of a PR's number, with the PR linked in the reply just
+  # above, and got a dozen threads and no PR (22 Dec 2026).
+  @composer.threadpicker
+  Scenario: The start of a pull request's number finds one this thread links to
+    When I open the thread "Rebuild the three landing pages"
+    And I type "see #4" in the composer
+    Then the thread picker lists "#48"
+    When I type "check PR #4" in the composer, replacing what's there
+    Then the thread picker's threads are "#48"
+    When I press Return
+    Then the composer's chips are "pr: site #48"
+    And the composer says "check PR [site #48](https://github.com/alex-example/site/pull/48) "
+    When I type "issue #48" in the composer, replacing what's there
+    Then the thread picker is closed
 
   @composer.threadpicker
   Scenario: Typing # lists my other threads, and what I type narrows them by title or folder
@@ -27,6 +42,22 @@ Feature: Naming another thread with #
     And the composer says "ask [Stop Keep Awake asking for my password](thread:demo_keep_awake) "
     And the thread picker is closed
 
+  # The first space used to close it, so one word was all you could search by
+  # (Wayne, #197, 25 Dec 2026).
+  @composer.threadpicker
+  Scenario: The search carries on past a space, until nothing matches
+    When I type "ask #keep " in the composer
+    Then the thread picker's threads are "Stop Keep Awake asking for my password"
+    When I type "awake ask" in the composer
+    Then the thread picker's threads are "Stop Keep Awake asking for my password"
+    When I press Return
+    Then the composer's chips are "thread: Stop Keep Awake asking for my password"
+    And the composer says "ask [Stop Keep Awake asking for my password](thread:demo_keep_awake) "
+    When I type "#keep it short" in the composer, replacing what's there
+    Then the thread picker is closed
+    When I type "# keep" in the composer, replacing what's there
+    Then the thread picker is closed
+
   @composer.threadpicker
   Scenario: Clicking a thread in the picker puts it in as its chip
     When I type "#keep" in the composer
@@ -39,5 +70,19 @@ Feature: Naming another thread with #
     Then the thread picker's threads are "Stop Keep Awake asking for my password"
     When I press Escape
     Then the thread picker is closed
+    When I type " awake" in the composer
+    Then the thread picker is closed
+    When I type " or #keep" in the composer
+    Then the thread picker's threads are "Stop Keep Awake asking for my password"
     When I type "fixes #zzzz" in the composer, replacing what's there
     Then the thread picker is closed
+
+  @composer.threadpicker
+  Scenario: Esc on one message's # doesn't keep the next message's shut
+    When I type "#keep" in the composer
+    And I press Escape
+    Then the thread picker is closed
+    When I press Return
+    Then the composer is empty
+    When I type "#keep" in the composer
+    Then the thread picker's threads are "Stop Keep Awake asking for my password"

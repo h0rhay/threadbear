@@ -17,25 +17,26 @@ static NSArray<NSString *> *markdownExtensions(void) {
 // A UTType can include more suffixes than media.import accepts. Disable
 // those too, so every selectable file is one the composer can attach.
 @interface TBImagePanelDelegate : NSObject <NSOpenSavePanelDelegate>
+@property(nonatomic) BOOL takesSvgs;
 @end
 @implementation TBImagePanelDelegate
 - (BOOL)panel:(id)sender shouldEnableURL:(NSURL *)url {
   NSNumber *directory;
   [url getResourceValue:&directory forKey:NSURLIsDirectoryKey error:nil];
   NSString *extension = url.pathExtension.lowercaseString;
-  return directory.boolValue || [attachmentExtensions() containsObject:extension] || [markdownExtensions() containsObject:extension];
+  return directory.boolValue || (self.takesSvgs && [extension isEqualToString:@"svg"]) || [attachmentExtensions() containsObject:extension] || [markdownExtensions() containsObject:extension];
 }
 @end
 static char imagePanelDelegateKey;
 
 // This sheet belongs to the composer window, and completes once on Add or
 // Cancel. Besides pictures it takes only Markdown, which goes in as a path.
-void tb_composer_choose_images(void *view, void (*finished)(void *, const char *const *, size_t), void *context) {
+void tb_composer_choose_images(void *view, bool takesSvgs, void (*finished)(void *, const char *const *, size_t), void *context) {
   NSOpenPanel *panel = [NSOpenPanel openPanel];
   panel.canChooseFiles = YES;
   panel.canChooseDirectories = NO;
   panel.allowsMultipleSelection = YES;
-  // Match the image formats media.import can read; SVGs cannot be attached.
+  // The composer draws an SVG as a PNG; a PR reply takes none.
   NSMutableArray<UTType *> *types = [NSMutableArray array];
   for (NSString *extension in attachmentExtensions()) {
     UTType *type = [UTType typeWithFilenameExtension:extension];
@@ -46,6 +47,8 @@ void tb_composer_choose_images(void *view, void (*finished)(void *, const char *
     if (type && ![types containsObject:type]) [types addObject:type];
   }
   TBImagePanelDelegate *delegate = [TBImagePanelDelegate new];
+  delegate.takesSvgs = takesSvgs;
+  if (takesSvgs) [types addObject:UTTypeSVG];
   panel.delegate = delegate;
   // NSOpenPanel's delegate is weak; the panel owns this one for the sheet.
   objc_setAssociatedObject(panel, &imagePanelDelegateKey, delegate, OBJC_ASSOCIATION_RETAIN_NONATOMIC);

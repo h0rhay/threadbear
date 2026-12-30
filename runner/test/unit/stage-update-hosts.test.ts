@@ -271,7 +271,7 @@ test('an update build host builds with the pinned cargo too', () => {
   assert.doesNotMatch(r.marked('remote'), /&& nice cargo /);
 });
 
-test("the repo's toolchain pins are for rust-toolchain.toml's version, every part, both kinds of Mac, from Rust's own server", () => {
+test("the repo's toolchain pins are for rust-toolchain.toml's version, every part, both kinds of Mac and the Windows and Linux the released app is built on, from Rust's own server", () => {
   const root = path.join(import.meta.dirname, '..', '..', '..');
   const channel = /^channel = "([^"]+)"$/m.exec(fs.readFileSync(path.join(root, 'rust-toolchain.toml'), 'utf8'))![1];
   const lines = fs.readFileSync(path.join(root, 'desktop', 'scripts', 'rust-toolchain.pins'), 'utf8').split('\n').filter((l) => l && !l.startsWith('#'));
@@ -283,14 +283,14 @@ test("the repo's toolchain pins are for rust-toolchain.toml's version, every par
     assert.equal(extra, undefined);
     return `${host} ${part}`;
   });
-  assert.deepEqual(seen.sort(), ['aarch64-apple-darwin', 'x86_64-apple-darwin'].flatMap((h) => ['cargo', 'rust-std', 'rustc'].map((p) => `${h} ${p}`)).sort());
+  assert.deepEqual(seen.sort(), ['aarch64-apple-darwin', 'x86_64-apple-darwin', 'x86_64-pc-windows-msvc', 'x86_64-unknown-linux-gnu'].flatMap((h) => ['cargo', 'rust-std', 'rustc'].map((p) => `${h} ${p}`)).sort());
 });
 
 // The scanner's last test: no script downloads something and runs it
 // unchecked, and none builds the app with a Rust rustup picks.
 test('no script pipes a download into a shell or asks rustup for a floating channel, and app builds use the pinned cargo', () => {
   const root = path.join(import.meta.dirname, '..', '..', '..');
-  const files = ['desktop/scripts', 'scripts', 'runner/scripts', 'app', 'runner/box'].flatMap((dir) => {
+  const files = ['desktop/scripts', 'scripts', 'runner/scripts', 'app'].flatMap((dir) => {
     const abs = path.join(root, dir);
     return fs.existsSync(abs) ? fs.readdirSync(abs, { recursive: true }).map(String).filter((f) => /\.(sh|mjs|zsh)$|Dockerfile$/.test(f)).map((f) => path.join(dir, f)) : [];
   });
@@ -352,7 +352,7 @@ test('make-bundle.sh public release clears checkout/origin and writes the tag ve
   if (process.platform !== 'darwin') return;
   const dir = tmpDir();
   const bins = path.join(dir, 'bins');
-  const bundle = path.join(dir, 'Threadbear GPUI.app');
+  const bundle = path.join(dir, 'Threadbear.app');
   for (const bin of ['threadbear-gpui', 'threadbear-web-helper']) write(path.join(bins, bin), '#!/bin/sh\nexit 0\n', 0o755);
   const r = spawnSync('bash', [MAKE_BUNDLE, bins, bundle], {
     encoding: 'utf8',
@@ -368,6 +368,12 @@ test('make-bundle.sh public release clears checkout/origin and writes the tag ve
   const plist = fs.readFileSync(path.join(bundle, 'Contents', 'Info.plist'), 'utf8');
   assert.match(plist, /<key>CFBundleShortVersionString<\/key>\s*<string>2026\.11\.27<\/string>/);
   assert.match(plist, /<key>CFBundleVersion<\/key>\s*<string>20261127<\/string>/);
+  // macOS ends an app that touches Bluetooth without saying why, and a page in
+  // a web panel gets Chromium to by asking for a passkey (28 Dec 2026). Read by
+  // plutil: a key in a comment, or a plist that doesn't parse, says nothing.
+  const why = spawnSync('plutil', ['-extract', 'NSBluetoothAlwaysUsageDescription', 'raw', path.join(bundle, 'Contents', 'Info.plist')], { encoding: 'utf8' });
+  assert.equal(why.status, 0, why.stdout + why.stderr);
+  assert.ok(why.stdout.trim());
   const build = JSON.parse(fs.readFileSync(path.join(bundle, 'Contents', 'Resources', 'build.json'), 'utf8')) as {
     checkout: string;
     origin: string;

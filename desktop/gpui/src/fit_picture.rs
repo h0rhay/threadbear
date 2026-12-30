@@ -1,6 +1,6 @@
 // Every picture a thread can put in front of this app without a click (a
 // transcript's tiles and inline pictures, another Mac's, the viewer, the
-// files pane, a review, a patch's picture, a project's icon) is decoded
+// files pane, a review, a panel's picture, a project's icon) is decoded
 // within one budget. A thread's pictures are its agent's, a cloned repo's or
 // another runner's word, and GPUI's own loaders decoded whatever they were
 // handed to full-size RGBA and kept every GIF frame, for as long as the app
@@ -15,14 +15,15 @@
 // picture drawn any other way is held to the same.
 //
 // What they may cost together is the books here. Pixels live only in the
-// books, never with whoever shows them (the viewer, the pane and a patch's
+// books, never with whoever shows them (the viewer, the pane and a
 // panel keep the file's bytes and draw through `bytes_source`), so the books
 // can always make room: every decode reserves what it may hold at its peak
 // before it starts and waits when the books are full; what's kept is
 // charged at its real size; and to make room, every window is drawn again
 // and the pictures it didn't draw go, least recently drawn first, out of
 // the GPU's atlas too. Pictures on screen stay, and the decode waits for
-// them to scroll away. Bytes read whole but not yet reserved for (a file,
+// them to scroll away. Kept pictures are trimmed the same way before the
+// books fill (HEADROOM), so the next one needn't wait. Bytes read whole but not yet reserved for (a file,
 // another Mac's answer) are held to WAITING_BYTES apiece for this Mac's
 // and other Macs', and SVGs waiting their drawing turn to four of the
 // biggest (`Reads`), so a few big ones waiting don't hold up small ones. A
@@ -42,6 +43,10 @@ pub(crate) const LIMITS: DecodeLimits = DecodeLimits::DEFAULT;
 
 /// Everything decoded and kept at once, decodes under way included.
 pub(crate) const BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// One part in this many of the budget is left free of kept pictures, so a
+/// new one starts decoding at once.
+const HEADROOM: u64 = 4;
 
 /// Bytes read whole and waiting for their reservation, for this Mac's
 /// pictures and for other Macs', each.
@@ -96,6 +101,9 @@ pub(crate) struct Books {
     /// what's kept, not given back by any decode finishing, but never
     /// dropped to make room.
     held_bytes: u64,
+    /// A picture was kept past the headroom: one clear-out is due. Only one,
+    /// as those on screen stay however many times it looks.
+    trim: bool,
 }
 
 struct Kept {
@@ -128,6 +136,7 @@ impl Books {
             cleared: 0,
             stuck_from: 0,
             held_bytes: 0,
+            trim: false,
         }
     }
 
@@ -151,10 +160,16 @@ impl Books {
         }
     }
 
-    /// Nothing waits for room and nothing's over the limit: the janitor
-    /// has nothing to do until a decode is refused room.
+    /// Nothing waits for room, nothing's over the limit and no trim is due:
+    /// the janitor has nothing to do until it's woken.
     pub(crate) fn idle(&self) -> bool {
-        self.wanted == 0 && self.used <= self.limit
+        self.wanted == 0 && self.used <= self.limit && !self.trim
+    }
+
+    /// Whether kept pictures are into the headroom. Decodes under way don't
+    /// count, as they give theirs back.
+    fn crowded(&self) -> bool {
+        self.kept_bytes.saturating_add(self.held_bytes) > self.limit - self.limit / HEADROOM
     }
 
     pub(crate) fn release(&mut self, bytes: u64) {
@@ -188,10 +203,11 @@ impl Books {
         self.release(reserved);
         let old = self.forget(&key);
         self.used = self.used.saturating_add(ready.cost);
-        if self.used > self.limit {
+        self.kept_bytes = self.kept_bytes.saturating_add(ready.cost);
+        self.trim |= self.crowded();
+        if !self.idle() {
             wake_janitor();
         }
-        self.kept_bytes = self.kept_bytes.saturating_add(ready.cost);
         self.kept.insert(
             key,
             Kept {
@@ -225,9 +241,10 @@ impl Books {
     /// Making room for a waiting decode, in two steps: first every window
     /// is drawn again (`LookAgain`), then, at least `settle` later, the
     /// pictures not drawn since go, least recently drawn first, until what
-    /// it wants fits. One drawn since is on screen and stays.
+    /// it wants fits and the headroom is free. One drawn since is on screen
+    /// and stays.
     pub(crate) fn clear_out(&mut self, now: Instant, settle: Duration) -> ClearOut {
-        if self.wanted == 0 && self.used <= self.limit {
+        if self.idle() {
             return ClearOut::Nothing;
         }
         let Some(looked) = self.looked else {
@@ -240,6 +257,7 @@ impl Books {
         }
         let wanted = std::mem::take(&mut self.wanted);
         self.looked = None;
+        self.trim = false;
         let mut unseen: Vec<(Instant, String)> = self
             .kept
             .iter()
@@ -249,7 +267,7 @@ impl Books {
         unseen.sort();
         let mut gone = Vec::new();
         for (_, key) in unseen {
-            if self.used.saturating_add(wanted) <= self.limit {
+            if self.used.saturating_add(wanted) <= self.limit && !self.crowded() {
                 break;
             }
             gone.extend(self.forget(&key));
@@ -481,6 +499,59 @@ fn peak(bytes: &[u8]) -> u64 {
     }
 }
 
+static SVG_TURN: futures::lock::Mutex<()> = futures::lock::Mutex::new(());
+
+/// Stage a private PNG for the usual media.import. Keep the lease and the
+/// staged file owned even if the composer stops waiting during the draw.
+pub(crate) async fn svg_attachment(
+    path: PathBuf,
+    cx: &mut AsyncApp,
+) -> Result<crate::composer_media::PreparedPictures, String> {
+    // A slow source mustn't hold up unrelated drawings.
+    let max = image_budget::SVG_MAX_BYTES as u64;
+    let room = reader(Reads::Here, max, cx).await;
+    let (bytes, mut room) = cx
+        .background_executor()
+        .spawn(async move {
+            let (file, len) = open_file(&path).ok()?;
+            if len > max {
+                return None;
+            }
+            Some((read_file(file, len).ok()?, room))
+        })
+        .await
+        .ok_or_else(|| {
+            "Can't read this SVG preview. You can still send the file path.".to_owned()
+        })?;
+    room.read(bytes.len() as u64);
+    let room = room.move_to(Reads::Svg).ok_or_else(|| {
+        "Too many SVG previews waiting. You can still send the file path.".to_owned()
+    })?;
+    let turn = SVG_TURN.lock().await;
+    let lease = reserve(crate::svg_worker::held_for(bytes.len() as u64), cx)
+        .await
+        .map_err(|_| "Not enough room for an SVG preview".to_owned())?;
+    drop(room);
+    cx.background_executor()
+        .spawn(async move {
+            let _turn = turn;
+            let _lease = lease;
+            let png = crate::svg_worker::preview(&bytes)?;
+            let staged = crate::composer::stage_private(
+                &crate::composer::paste_base(),
+                "preview.png",
+                &png,
+            )?;
+            Some(crate::composer_media::PreparedPictures {
+                paths: vec![staged],
+            })
+        })
+        .await
+        .ok_or_else(|| {
+            "This SVG preview is unavailable. You can still send the file path.".to_owned()
+        })
+}
+
 /// A raster picture decoded within `image_budget`'s limits, or an SVG
 /// drawn within them. With `fit`, a raster one is shrunk to at most that
 /// many pixels a side by averaging, as a small icon is drawn: the GPU
@@ -540,7 +611,6 @@ pub(crate) async fn decode_kept(
     // An SVG is drawn one at a time (svg_worker.rs), so one waits for its
     // turn before it takes the room its drawing needs, not while holding it,
     // and waits in room of its own: none there now, and it's tried later.
-    static SVG_TURN: futures::lock::Mutex<()> = futures::lock::Mutex::new(());
     let (_turn, reader) = if image_budget::is_svg((*bytes).as_ref()) {
         let reader = reader.move_to(Reads::Svg).ok_or(Refused::Busy)?;
         (Some(SVG_TURN.lock().await), reader)
@@ -581,11 +651,14 @@ enum Origin {
         svg: bool,
         fit: Option<u32>,
     },
-    /// Bytes in hand (the viewer's, the pane's, a patch's); an SVG drawn
+    /// Bytes in hand (the viewer's, the pane's, a panel's); an SVG drawn
     /// only when `svg` (a file the viewer or the pane opened), so a panel
     /// or a thumbnail that changes every few seconds can't keep starting
     /// SVG drawing processes (svg_worker.rs).
     Bytes { image: Arc<Image>, svg: bool },
+    /// A raster picture on GitHub, fetched over the public internet only
+    /// (`web_source`).
+    Web { url: String },
 }
 
 /// Budgeted pictures being read, or refused, by key.
@@ -614,6 +687,180 @@ pub(crate) fn file_source(path: PathBuf, stamp: String) -> ImageSource {
         fit: None,
     };
     ImageSource::Custom(Arc::new(move |_window, cx| budgeted(&key, &origin, cx)))
+}
+
+/// The biggest picture fetched from the web (GitHub's own limit for a
+/// picture dropped into a comment is 10 MB).
+const WEB_MAX_BYTES: u64 = 20 * 1024 * 1024;
+
+/// A raster picture at `url`, fetched once through the public-only resolver
+/// (composer_url.rs, so no redirect can reach this Mac or its network) and
+/// drawn through the books. Only for an address the caller has already
+/// checked is one to fetch (`pr_pictures::picture_url`).
+pub(crate) fn web_source(url: String) -> ImageSource {
+    let key = format!("web\n{url}");
+    let origin = Origin::Web { url };
+    ImageSource::Custom(Arc::new(move |_window, cx| budgeted(&key, &origin, cx)))
+}
+
+fn fetch_picture(url: &str) -> Result<Vec<u8>, Refused> {
+    let unreadable = |e: &dyn std::fmt::Display| Refused::Unreadable(e.to_string());
+    // composer_url's address check is the Mac's (its interface list);
+    // elsewhere every hop is still one of GitHub's hosts (below).
+    #[cfg(target_os = "macos")]
+    let agent = {
+        let resolver: crate::composer_url::PublicResolver = Default::default();
+        crate::composer_url::agent(resolver)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .timeout_global(Some(std::time::Duration::from_secs(30)))
+        .build()
+        .into();
+    // Redirects followed here, so each hop is held to GitHub's picture
+    // addresses as the first was (github.com/<repo>/raw goes on to
+    // raw.githubusercontent.com, a dropped-in picture to
+    // private-user-images), not to wherever a hop points.
+    let mut at = url.to_owned();
+    for _ in 0..=5 {
+        let mut response = agent
+            .get(&at)
+            .config()
+            .max_redirects(0)
+            .build()
+            .header("Accept", "image/*")
+            .call()
+            .map_err(|e| match e {
+                // Gone, or private (a private repo's file asked for with no
+                // login): asking again won't change it, so it isn't retried.
+                ureq::Error::StatusCode(code)
+                    if (400..500).contains(&code) && code != 408 && code != 429 =>
+                {
+                    Refused::TooBig
+                }
+                e => unreadable(&e),
+            })?;
+        if response.status().is_redirection() {
+            // A refusal here won't change, so it's never tried again (TooBig).
+            let location = response
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .ok_or(Refused::TooBig)?;
+            // One on the same host may be a path alone (a renamed repo).
+            let location = match location.strip_prefix('/') {
+                Some(rest) if !rest.starts_with('/') => {
+                    let host = at["https://".len()..].split('/').next().unwrap_or("");
+                    format!("https://{host}/{rest}")
+                }
+                _ => location.to_owned(),
+            };
+            at = threadbear_core::pr_pictures::picture_url(&location).ok_or(Refused::TooBig)?;
+            continue;
+        }
+        // A raster picture by its type before any of it is read: a video
+        // dropped into a comment or an SVG badge (never drawn here) isn't
+        // fetched whole.
+        let kind = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !kind.starts_with("image/") || kind.starts_with("image/svg") {
+            return Err(Refused::TooBig);
+        }
+        return response
+            .body_mut()
+            .with_config()
+            .limit(WEB_MAX_BYTES)
+            .read_to_vec()
+            .map_err(|e| match e {
+                ureq::Error::BodyExceedsLimit(_) => Refused::TooBig,
+                e => unreadable(&e),
+            });
+    }
+    Err(Refused::TooBig)
+}
+
+/// Web pictures fetched at once, so a PR with hundreds of them asks GitHub
+/// for a few at a time and leaves the read room to this Mac's pictures.
+const WEB_FETCHES_AT_ONCE: usize = 4;
+
+/// The fetches running, and those waiting for one to finish, first come
+/// first served: any free turn goes to the next, so one slow picture holds
+/// up none of the rest while others are free (Opus, third review round).
+struct WebTurns {
+    busy: usize,
+    waiting: std::collections::VecDeque<futures::channel::oneshot::Sender<()>>,
+}
+
+static WEB_TURNS: Mutex<WebTurns> = Mutex::new(WebTurns {
+    busy: 0,
+    waiting: std::collections::VecDeque::new(),
+});
+
+fn web_turns() -> std::sync::MutexGuard<'static, WebTurns> {
+    WEB_TURNS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A fetch's turn, handed to the next waiting one when dropped.
+struct WebTurn;
+
+impl WebTurn {
+    async fn take() -> WebTurn {
+        let rx = {
+            let mut turns = web_turns();
+            if turns.busy < WEB_FETCHES_AT_ONCE {
+                turns.busy += 1;
+                return WebTurn;
+            }
+            let (tx, rx) = futures::channel::oneshot::channel();
+            turns.waiting.push_back(tx);
+            rx
+        };
+        let mut waiting = Waiting(Some(rx));
+        let given = match waiting.0.as_mut() {
+            Some(rx) => rx.await.is_ok(),
+            None => false,
+        };
+        waiting.0 = None;
+        if given {
+            WebTurn
+        } else {
+            // Never happens: a sender is only dropped by sending. Wait as
+            // a newcomer would rather than run beyond the limit.
+            Box::pin(WebTurn::take()).await
+        }
+    }
+}
+
+impl Drop for WebTurn {
+    fn drop(&mut self) {
+        let mut turns = web_turns();
+        while let Some(next) = turns.waiting.pop_front() {
+            if next.send(()).is_ok() {
+                return;
+            }
+        }
+        turns.busy -= 1;
+    }
+}
+
+/// A turn being waited for. Dropped with the wait (its task gone) after a
+/// turn was sent to it, it hands that turn on rather than losing it.
+struct Waiting(Option<futures::channel::oneshot::Receiver<()>>);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        if let Some(mut rx) = self.0.take() {
+            rx.close();
+            if let Ok(Some(())) = rx.try_recv() {
+                drop(WebTurn);
+            }
+        }
+    }
 }
 
 /// A raster picture's bytes, drawn through the books.
@@ -652,18 +899,29 @@ pub(crate) fn draw_bytes(
 /// drawn at, in points, when it's known: a raster one is then shrunk to
 /// that many of the window's pixels before the GPU gets it (`decode`).
 pub(crate) fn icon_source(path: &str, side: Option<f32>) -> ImageSource {
+    shrunk(path, side, true)
+}
+
+/// A raster picture a stranger's folder names, shrunk as an icon is. An SVG
+/// under a picture's name isn't drawn.
+pub(crate) fn shot_source(path: &str, side: f32) -> ImageSource {
+    shrunk(path, Some(side), false)
+}
+
+fn shrunk(path: &str, side: Option<f32>, svg: bool) -> ImageSource {
     let path = PathBuf::from(path);
     // The size ahead of the stamp: a key ending in a newline has none.
     let rest = format!("{}\n{}", path.to_string_lossy(), stamp_of(&path));
     ImageSource::Custom(Arc::new(move |window, cx| {
         let fit = side.map(|side| icon_pixels(side, window.scale_factor()));
         let key = match fit {
-            Some(fit) => format!("icon {fit}\n{rest}"),
+            Some(fit) if svg => format!("icon {fit}\n{rest}"),
+            Some(fit) => format!("shot {fit}\n{rest}"),
             None => format!("icon\n{rest}"),
         };
         let origin = Origin::File {
             path: path.clone(),
-            svg: true,
+            svg,
             fit,
         };
         budgeted(&key, &origin, cx)
@@ -802,6 +1060,39 @@ fn budgeted(
                                 decode_kept(key.clone(), Arc::new(bytes), svg, fit, room, cx).await
                             }
                             Err(refused) => Err(refused),
+                        }
+                    }
+                    Err(refused) => Err(refused),
+                }
+            }
+            Origin::Web { url } => {
+                // Room for the most it may be before it's asked for, then
+                // down to what came: a slow server holds no more than that.
+                let turn = WebTurn::take().await;
+                let mut room = reader(Reads::Here, WEB_MAX_BYTES, cx).await;
+                let (tx, rx) = futures::channel::oneshot::channel();
+                // Its own thread: ureq blocks, for up to its 30 s timeout.
+                let spawned = std::thread::Builder::new()
+                    .name("web picture".into())
+                    .spawn(move || {
+                        let _ = tx.send(fetch_picture(&url));
+                    });
+                let fetched = match spawned {
+                    Ok(_) => rx
+                        .await
+                        .unwrap_or_else(|_| Err(Refused::Unreadable("Gone.".into()))),
+                    Err(e) => Err(Refused::Unreadable(e.to_string())),
+                };
+                drop(turn);
+                match fetched {
+                    Ok(bytes) => {
+                        room.read(bytes.len() as u64);
+                        // Bytes that won't decode won't next time either:
+                        // not fetched again (TooBig is never retried).
+                        match decode_kept(key.clone(), Arc::new(bytes), false, None, room, cx).await
+                        {
+                            Err(Refused::Unreadable(_)) => Err(Refused::TooBig),
+                            done => done,
                         }
                     }
                     Err(refused) => Err(refused),

@@ -116,6 +116,8 @@ export type RunnerStatus = {
   secretCheck?: SecretCheckStatus;
   // Agent Archive's sync, with the archive experiment on (agent-archive.ts; main.ts adds it).
   archive?: ArchiveStatus;
+  // The thread index, with archiveSearch on (archive-search.ts; main.ts adds it).
+  archiveSearch?: import('./archive-search.ts').ArchiveStatus;
   // Dialogs on this Mac's screen and Full Disk Access (mac-screen.ts; main.ts adds it).
   macScreen?: MacScreenStatus;
 };
@@ -189,7 +191,7 @@ export function threadBinDir(binDir = BIN_DIR, platform: NodeJS.Platform = proce
 // always names the runner the thread is on, so the scripts' guards against
 // restarting it from inside one of its threads go by that.
 // `key` is the thread's own RPC credential (docs/protocol/connection.md, "A thread's own
-// key"), only for a thread's CLI: a patch's action and a worktree's setup run
+// key"), only for a thread's CLI: the Land chip and a worktree's setup run
 // on the runner's say-so, so tb there still reads the token. The empty value
 // matters: a dev runner started from a thread would otherwise pass its parent
 // thread's key on to everything it starts.
@@ -456,7 +458,7 @@ export class Restarter {
   // server or a watcher never finishes.
   // For the LaunchAgent reinstall (reinstall.ts), which stops every runner
   // at once, handovers and all: what a restart waits for, and Run commands
-  // and patch actions too.
+  // and action chips too.
   busyThreads(): string[] {
     return [...new Set([...this.busy(), ...(this.deps.runner.threadsRunningActions?.() ?? [])])];
   }

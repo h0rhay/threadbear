@@ -11,22 +11,24 @@ import { api } from '../../convex/_generated/api';
 import { useLiveQuery } from './live';
 import { errorText } from './command';
 import { go, threadPath } from './route';
-import { canAddTasks, cleanTitle, grouped, HEADINGS, isClosed, isPending, nextState, ownerLabel, TASK_TITLE_MAX, threadLive, withAdding, withTicks, type Adding, type ProjectTask, type Status, type Tick } from './project-tasks';
+import { canAddTasks, cleanTitle, grouped, isClosed, isPending, nextState, ownerLabel, STATUS_LABELS, TASK_TITLE_MAX, threadLive, withAdding, withTicks, type Adding, type ProjectTask, type Tick } from './project-tasks';
 import { type Row } from './sidebar';
+import { Mark, NeedsYou, StatusWord } from './task-mark';
 import * as Icon from './icons';
 
 export function ProjectTasks({ token, runnerId, projectId, threads }: { token: string; runnerId: string; projectId: string; threads: Row[] }) {
   const live = useLiveQuery(api.phone.projectTasks, { token, runnerId, projectId });
-  const setState = useMutation(api.phone.setTaskState);
+  return <TaskList token={token} runnerId={runnerId} projectId={projectId} threads={threads} live={live} />;
+}
+
+function TaskList({ token, runnerId, projectId, threads, live }: { token: string; runnerId: string; projectId: string; threads: Row[]; live?: ProjectTask[] }) {
   const createTask = useMutation(api.phone.createTask);
   const me = useQuery(api.phone.me, { token });
   const [draft, setDraft] = useState('');
   const [adding, setAdding] = useState<readonly Adding[]>([]);
   const nextKey = useRef(0);
-  const [ticks, setTicks] = useState<ReadonlyMap<string, Tick>>(new Map());
-  const [sending, setSending] = useState<ReadonlySet<string>>(new Set());
+  const { ticks, sending, problem, setProblem, tick } = useTicks(token, runnerId);
   const [closedOpen, setClosedOpen] = useState(false);
-  const [problem, setProblem] = useState<string>();
   const canAdd = canAddTasks(me?.apiVersion);
   // Still loading, or nothing yet on a backend too old to add one (or the
   // experiment off there): no section at all.
@@ -38,37 +40,6 @@ export function ProjectTasks({ token, runnerId, projectId, threads }: { token: s
     return t ? threadLive(t) : undefined;
   });
   const open = tasks.filter((t) => !isClosed(t.state)).length;
-
-  const tick = (t: ProjectTask) => {
-    const state = nextState(t);
-    setProblem(undefined);
-    setTicks((m) => new Map(m).set(t.id, { rev: t.rev, state }));
-    setSending((s) => new Set(s).add(t.id));
-    const undo = () =>
-      setTicks((m) => {
-        const next = new Map(m);
-        next.delete(t.id);
-        return next;
-      });
-    setState({ token, runnerId, taskId: t.id, rev: t.rev, state })
-      .then((r) => {
-        if (r === null) {
-          undo();
-          setProblem(`#${t.number} changed meanwhile, so it shows the newer one.`);
-        }
-      })
-      .catch((e: unknown) => {
-        undo();
-        setProblem(`Couldn't change #${t.number}: ${errorText(e)}`);
-      })
-      .finally(() =>
-        setSending((s) => {
-          const next = new Set(s);
-          next.delete(t.id);
-          return next;
-        }),
-      );
-  };
 
   const add = () => {
     const title = cleanTitle(draft);
@@ -123,19 +94,18 @@ export function ProjectTasks({ token, runnerId, projectId, threads }: { token: s
           {draft.length >= TASK_TITLE_MAX - 10 ? <span className="task-new-left">{TASK_TITLE_MAX - draft.length}</span> : null}
         </div>
       ) : null}
-      {groups.map(({ status, rows }) => {
-        const closed = isClosed(status);
+      {groups.map(({ group, rows }) => {
+        const closed = group.statuses.every(isClosed);
         const folded = closed && !closedOpen;
         const label = (
           <>
-            <Mark status={status} question={false} />
-            <span className="tasks-heading">{HEADINGS[status]}</span>
+            <span className="tasks-heading">{group.title}</span>
             <span className="count">{rows.length}</span>
             {closed ? <Icon.ChevronDown /> : null}
           </>
         );
         return (
-          <div key={status} className={`task-group ${folded ? 'folded' : ''}`}>
+          <div key={group.title} className={`task-group ${folded ? 'folded' : ''}`}>
             {closed ? (
               <button className="task-group-head" aria-expanded={!folded} title={folded ? 'Show the closed ones' : 'Hide the closed ones'} onClick={() => setClosedOpen((o) => !o)}>
                 {label}
@@ -145,7 +115,7 @@ export function ProjectTasks({ token, runnerId, projectId, threads }: { token: s
             )}
             {folded ? null : (
               <ul className="task-list">
-                {rows.map(({ task: t, depth, status: s }) => {
+                {rows.map(({ task: t, depth, status, needsYou }) => {
                   const threadId = t.threadIds.at(-1);
                   const thread = threadId ? byId.get(threadId) : undefined;
                   const owner = ownerLabel(t.owner);
@@ -156,6 +126,8 @@ export function ProjectTasks({ token, runnerId, projectId, threads }: { token: s
                     <>
                       <span className="task-n">{pending ? '' : `#${t.number}`}</span>
                       <span className={`task-title ${isClosed(t.state) ? 'closed' : ''}`}>{t.title}</span>
+                      {needsYou ? <NeedsYou /> : null}
+                      <StatusWord label={STATUS_LABELS[status]} heading={group.title} />
                       {thread ? <span className="task-thread">{thread.title || 'Untitled'}</span> : null}
                       {owner ? <span className="task-owner">{owner}</span> : null}
                     </>
@@ -169,7 +141,7 @@ export function ProjectTasks({ token, runnerId, projectId, threads }: { token: s
                         title={pending ? 'Adding it' : busy ? 'Saving it' : isClosed(t.state) ? 'Open it again' : t.type === 'question' ? 'Mark it settled' : 'Mark it done'}
                         onClick={() => tick(t)}
                       >
-                        {busy ? <span className="spinner" /> : <Mark status={s} question={t.type === 'question'} />}
+                        {busy ? <span className="spinner" /> : <Mark status={status} question={t.type === 'question'} />}
                       </button>
                       {threadId ? (
                         <a
@@ -201,20 +173,42 @@ export function ProjectTasks({ token, runnerId, projectId, threads }: { token: s
   );
 }
 
-// A task's status as a small mark, as the Mac's: an empty ring to do, half
-// filled in progress, a faint ring waiting, filled needing Mike, a tick
-// closed. A question's ring has a "?" in it.
-function Mark({ status, question }: { status: Status; question: boolean }) {
-  if (isClosed(status)) {
-    return (
-      <span className={`task-mark ${status}`} aria-hidden>
-        <Icon.Check />
-      </span>
-    );
-  }
-  return (
-    <span className={`task-mark ${status}`} aria-hidden>
-      {question ? '?' : null}
-    </span>
-  );
+// Ticking a task off, or opening it again: shown at once, rolled back with a
+// short note if it's refused.
+export function useTicks(token: string, runnerId: string) {
+  const setState = useMutation(api.phone.setTaskState);
+  const [ticks, setTicks] = useState<ReadonlyMap<string, Tick>>(new Map());
+  const [sending, setSending] = useState<ReadonlySet<string>>(new Set());
+  const [problem, setProblem] = useState<string>();
+  const tick = (t: ProjectTask) => {
+    const state = nextState(t);
+    setProblem(undefined);
+    setTicks((m) => new Map(m).set(t.id, { rev: t.rev, state }));
+    setSending((s) => new Set(s).add(t.id));
+    const undo = () =>
+      setTicks((m) => {
+        const next = new Map(m);
+        next.delete(t.id);
+        return next;
+      });
+    setState({ token, runnerId, taskId: t.id, rev: t.rev, state })
+      .then((r) => {
+        if (r === null) {
+          undo();
+          setProblem(`#${t.number} changed meanwhile, so it shows the newer one.`);
+        }
+      })
+      .catch((e: unknown) => {
+        undo();
+        setProblem(`Couldn't change #${t.number}: ${errorText(e)}`);
+      })
+      .finally(() =>
+        setSending((s) => {
+          const next = new Set(s);
+          next.delete(t.id);
+          return next;
+        }),
+      );
+  };
+  return { ticks, sending, problem, setProblem, tick };
 }

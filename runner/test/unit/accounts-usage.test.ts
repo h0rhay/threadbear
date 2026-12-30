@@ -7,13 +7,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Account, AccountUsage, UsageWindow } from '../../src/protocol.ts';
-import { AccountRegistry, discoverAccounts, readCodexConfig } from '../../src/accounts.ts';
+import { ADDING_FILE, AccountRegistry, discoverAccounts, readCodexConfig } from '../../src/accounts.ts';
+import { NewLogins, signedInThere } from '../../src/new-logins.ts';
+import { SignInState } from '../../src/sign-in-state.ts';
+import { newLoginEnv } from '../../src/adapters/claude/adapter.ts';
 import { UsageStore, accountRoom, parseLimitsJson, samePathKey, pickAccount, resetTime, usageLine } from '../../src/usage.ts';
 import { ClaudeNormalizer, rateLimitReading } from '../../src/adapters/claude/normalize.ts';
 import type { AdapterOutput } from '../../src/adapters/types.ts';
 import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
 import { tmpDir } from '../helpers/tmp.ts';
+import { makeHarness, tick } from '../helpers/fakes.ts';
 import { noFileWatches } from '../helpers/patience.ts';
 
 const FIX = path.join(import.meta.dirname, '..', 'fixtures');
@@ -404,6 +408,7 @@ test('a rejection with no window it can read still ends at the reset the event n
   const reset = Math.floor(GENERATED / 1000) + 600;
   for (const info of [
     { status: 'rejected', rateLimitType: 'overage', resetsAt: reset },
+    { status: 'rejected', rateLimitType: 'overage', overageResetsAt: reset },
     { status: 'rejected', rateLimitType: 'five_hour', resetsAt: reset },
   ]) {
     const [limits] = normalizer().handle({ type: 'rate_limit_event', rate_limit_info: info }) as Extract<AdapterOutput, { kind: 'limits' }>[];
@@ -508,6 +513,37 @@ test("a rejected Fable window fails the turn without blocking the login's other 
   } finally {
     store.stop();
   }
+});
+
+test('a Fable limit message without a rate_limit_event still fails as usageLimit, and UsageStore preserves persisted whole-login blocks on restart', () => {
+  const n = normalizer();
+  const msg = "You've hit your Fable limit · resets Dec 17 at 9am (America/Los_Angeles). Switch to another model, or manage usage credits at https://claude.ai/settings/usage?from=cc_cli_limit_message, to continue.";
+  const [res] = n.handle({ type: 'result', subtype: 'error_during_execution', is_error: true, result: msg, duration_ms: 5 });
+  assert.ok(res?.kind === 'result');
+  assert.equal(res.result.errorKind, 'usageLimit');
+
+  // A persisted whole-login block survives restart even when Weekly still reads
+  // positive and shares its reset timestamp with an exhausted Weekly Fable window.
+  const s = setup({ now: GENERATED + 1000 });
+  const resetAt = new Date(GENERATED + 86_400_000).toISOString();
+  const resetMs = Date.parse(resetAt);
+  fs.mkdirSync(s.dataDir, { recursive: true });
+  fs.writeFileSync(path.join(s.dataDir, 'usage.json'), JSON.stringify({
+    version: 1,
+    accounts: {
+      'claude-3': {
+        at: GENERATED,
+        windows: [
+          { kind: 'weekly', title: 'Weekly', remainingPercent: 40, resetsAt: resetAt, at: GENERATED },
+          { kind: 'weekly_model', title: 'Weekly Fable', remainingPercent: 0, resetsAt: resetAt, at: GENERATED },
+        ],
+        blocked: true,
+        blockedUntil: resetMs,
+      },
+    },
+  }));
+  const store = s.make();
+  assert.equal(store.usageFor(s.accounts.three)?.blocked, true, 'persisted whole-login block is never cleared heuristically');
 });
 
 // What section B makes of Codex's account/rateLimits/read (the real 0.164.0
@@ -692,6 +728,58 @@ test('live readings that move less than a point are not a change', () => {
   assert.deepEqual(changes.at(-1), ['claude-7']);
 });
 
+test("a spend limit's hold outlasts readings that say allowed or name a sooner end, and a restart", () => {
+  const { make, accounts, clock } = setup();
+  const store = make();
+  const id = accounts.three.id;
+  const MIN = 60_000;
+  const start = clock.now();
+  const week: UsageWindow = { kind: 'weekly', title: 'Weekly', remainingPercent: 100, resetsAt: new Date(start + 7 * 86400000).toISOString() };
+  store.record(id, { windows: [], blocked: true, blockedUntil: start + 60 * MIN, spendLimit: true });
+  // Another session's reading of the plan's windows: not the cap's.
+  store.record(id, { windows: [week], blocked: false });
+  assert.equal(store.blockedUntil(id), start + 60 * MIN);
+  assert.equal(store.spendLimitHeld(id), true);
+  // A rejection naming ten minutes, or a 5-hour window out for ten.
+  store.record(id, { windows: [], blocked: true, blockedUntil: start + 10 * MIN });
+  store.record(id, { windows: [{ kind: 'five_hour', title: '5-hour', remainingPercent: 0, resetsAt: new Date(start + 10 * MIN).toISOString() }], blocked: true });
+  assert.equal(store.blockedUntil(id), start + 60 * MIN);
+  // The runner restarted: the store it reads back says the same.
+  const again = make();
+  again.record(id, { windows: [week], blocked: false });
+  assert.equal(again.blockedUntil(id), start + 60 * MIN);
+  assert.equal(again.usageFor(accounts.three)?.notice, 'Individual spend limit reached');
+  // Its own end is what ends it, and the next reading is taken as it is.
+  clock.advance(61 * MIN);
+  assert.equal(again.spendLimitHeld(id), false);
+  assert.equal(again.usageFor(accounts.three)?.blocked, undefined);
+  // An ordinary block is still lifted by a reading that says allowed.
+  again.record(id, { windows: [], blocked: true, blockedUntil: clock.now() + 60 * MIN });
+  again.record(id, { windows: [week], blocked: false });
+  assert.equal(again.blockedUntil(id), undefined);
+  assert.equal(again.usageFor(accounts.three)?.notice, undefined);
+});
+
+test("another machine's spend-limit block shows as one here, not as a window's reset", () => {
+  const { make, accounts, clock } = setup();
+  const store = make();
+  const three = { ...accounts.three, email: 'three@example.com' };
+  const week: UsageWindow = { kind: 'weekly', title: 'Weekly', remainingPercent: 100, resetsAt: new Date(clock.now() + 7 * 86400000).toISOString() };
+  const shared = (notice?: string) => store.setShared([{ runnerId: 'bruce', provider: 'claude', email: 'three@example.com', byOwnerKey: true, usage: { windows: [week], readAt: new Date(clock.now()).toISOString(), source: 'live', blocked: true, ...(notice ? { notice } : {}) } }]);
+  shared('Individual spend limit reached · Token Stats is signed out');
+  const u = store.usageFor(three);
+  assert.equal(u?.blocked, true);
+  assert.equal(u?.notice, 'Individual spend limit reached');
+  assert.equal(usageLine(u, clock.now()), 'limit reached');
+  // An ordinary block from there still names the window's reset.
+  shared();
+  assert.equal(store.usageFor(three)?.notice, undefined);
+  // And once that machine's block has aged out here, the notice goes too.
+  shared('Individual spend limit reached');
+  clock.advance(31 * 60_000);
+  assert.equal(store.usageFor(three)?.notice, undefined);
+});
+
 test('usageLine', () => {
   const now = new Date(2026, 9, 27, 9, 0).getTime(); // a Tuesday, local time
   const at = (d: number, h: number, m = 0) => new Date(2026, 9, d, h, m).toISOString();
@@ -783,6 +871,261 @@ test("Codex defaults from config.toml's top-level keys only", () => {
   registry.list();
   registry.learn('codex-main', { defaultModel: 'gpt-6-luna' });
   assert.equal(registry.get('codex-main')!.defaultModel, 'gpt-6-luna');
+});
+
+// ---- Add a Claude account: a login nobody has signed in to yet ----
+
+const OUT = { loggedIn: false, authMethod: 'none', apiProvider: 'firstParty', loginExpiresAt: null };
+const IN = { loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', loginExpiresAt: null };
+
+function addingRoot(more: { hiddenLogins?: string[]; accountNotes?: Record<string, string> } = {}) {
+  const d = discoveryRoot();
+  const accountsDir = path.join(d.root, 'data', 'accounts');
+  const cfg = { ...d.cfg, accountsDir, accountNotes: {}, ...more };
+  const usage = new UsageStore({ limitsFile: path.join(d.root, 'none.json'), dataDir: path.join(d.root, 'data'), clock: new FakeClock(GENERATED), log: nullLogger });
+  const registry = new AccountRegistry(cfg, usage);
+  const logins = new NewLogins(cfg, accountsDir);
+  logins.onAdded = () => registry.rescanNow();
+  // What the CLI answers about each folder, and which it was asked about.
+  const says: Record<string, object> = {};
+  const asked: string[] = [];
+  const signIn = new SignInState({
+    claudePath: '/bin/claude',
+    accounts: () => registry.list(),
+    env: (a) => ({ WHERE: a.configDir }),
+    adding: { logins, env: (a) => ({ WHERE: a.configDir, NEW: '1' }) },
+    clock: new FakeClock(GENERATED),
+    log: nullLogger,
+    exec: async (_file, _args, env) => {
+      if (env.NEW) asked.push(path.basename(env.WHERE!));
+      return JSON.stringify({ configDirectory: env.WHERE, ...(says[path.basename(env.WHERE!)] ?? OUT) });
+    },
+  });
+  registry.signIn = signIn;
+  const listed = () => {
+    registry.rescanNow();
+    return registry.list().map((a) => a.id);
+  };
+  return { ...d, cfg, accountsDir, usage, registry, logins, signIn, says, asked, listed };
+}
+
+test('Add a Claude account: one folder at a time, given again until somebody signs in, and never a login before', () => {
+  const d = addingRoot({ hiddenLogins: ['claude-106'], accountNotes: { 'claude-103': 'gone, but noted' } });
+  fs.mkdirSync(path.join(d.accountsDir, 'claude-4'), { recursive: true });
+  const first = d.logins.add();
+  assert.equal(first.accountId, 'claude-107', 'after hidden and noted numbers too');
+  assert.equal(first.configDir, path.join(d.accountsDir, 'claude-107'));
+  assert.equal(fs.readFileSync(path.join(first.configDir, ADDING_FILE), 'utf8'), first.marker, 'for the app to see it is the same folder');
+  if (process.platform !== 'win32') assert.equal(fs.statSync(first.configDir).mode & 0o777, 0o700);
+  assert.deepEqual(d.listed(), ['claude-main', 'claude-4']);
+  assert.equal(d.registry.get('claude-107'), undefined);
+  // Cancelled, the runner restarted, added again: the same folder, with what the CLI left in it.
+  fs.writeFileSync(path.join(first.configDir, '.claude.json'), '{}');
+  assert.deepEqual(new NewLogins(d.cfg, d.accountsDir).add(), first);
+  assert.deepEqual(fs.readdirSync(d.accountsDir).sort(), ['claude-107', 'claude-4']);
+  assert.ok(fs.existsSync(path.join(first.configDir, '.claude.json')));
+});
+
+// Token Stats gives its next login the first free number from 1 to 99 in its
+// own folder, and its folder wins a number both have.
+test("Token Stats can't take the number of an account added here", async () => {
+  const d = addingRoot();
+  // Added before Token Stats was there at all.
+  const { accountId: id, configDir } = d.logins.add();
+  assert.equal(id, 'claude-101');
+  d.says[id] = IN;
+  await d.signIn.checkNow(id);
+  for (const n of ['claude-1', 'claude-2']) fs.mkdirSync(path.join(d.accts, n), { recursive: true });
+  assert.deepEqual(d.listed(), ['claude-main', 'claude-1', 'claude-2', id]);
+  assert.equal(d.registry.get(id)!.configDir, configDir);
+  // One of its made by hand by the number of ours that's waiting.
+  const second = d.logins.add();
+  assert.equal(second.accountId, 'claude-102');
+  fs.mkdirSync(path.join(d.accts, 'claude-102'));
+  assert.deepEqual(d.logins.waiting().map((a) => a.configDir), [second.configDir], 'still asked about');
+  const third = d.logins.add();
+  assert.equal(third.accountId, 'claude-103', 'not the one that would never be listed');
+  assert.equal(d.logins.add().configDir, third.configDir);
+});
+
+test("making the folder never touches one that's already there", () => {
+  const d = addingRoot();
+  const making = path.join(d.accountsDir, '.threadbear-new-login');
+  const theirs = path.join(d.root, 'their-login');
+  fs.mkdirSync(theirs);
+  fs.mkdirSync(d.accountsDir, { recursive: true });
+  // A link would put the marker in the login it points to, and hide that.
+  if (process.platform !== 'win32') {
+    fs.symlinkSync(theirs, making);
+    assert.throws(() => d.logins.add(), /isn't a folder/);
+    assert.deepEqual(fs.readdirSync(theirs), []);
+    fs.unlinkSync(making);
+  }
+  fs.writeFileSync(making, '');
+  assert.throws(() => d.logins.add(), /isn't a folder/);
+  fs.unlinkSync(making);
+  assert.deepEqual(fs.readdirSync(d.accountsDir), []);
+  // Nor is a link in the marker's place written through.
+  if (process.platform !== 'win32') {
+    const words = path.join(d.root, 'words');
+    fs.writeFileSync(words, 'theirs');
+    fs.mkdirSync(making);
+    fs.symlinkSync(words, path.join(making, ADDING_FILE));
+    const { configDir, marker } = d.logins.add();
+    assert.equal(fs.readFileSync(words, 'utf8'), 'theirs');
+    assert.ok(fs.lstatSync(path.join(configDir, ADDING_FILE)).isFile());
+    assert.equal(fs.readFileSync(path.join(configDir, ADDING_FILE), 'utf8'), marker);
+    fs.rmSync(configDir, { recursive: true });
+  }
+  // Somebody makes claude-101 by hand between the look at what's there and the rename.
+  const byHand = path.join(d.accountsDir, 'claude-101');
+  const cfg = { ...d.cfg };
+  Object.defineProperty(cfg, 'accountNotes', { get: () => (fs.mkdirSync(byHand, { recursive: true }), {}) });
+  assert.equal(new NewLogins(cfg, d.accountsDir).add().accountId, 'claude-102');
+  assert.deepEqual(fs.readdirSync(byHand), []);
+});
+
+test("a folder that can't be read is no reason to guess a number", { skip: process.platform === 'win32' || process.getuid?.() === 0 }, () => {
+  const d = addingRoot();
+  for (const dir of [d.accountsDir, d.accts]) {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.chmodSync(dir, 0o300);
+    try {
+      assert.throws(() => d.logins.add(), /couldn't be read/);
+    } finally {
+      fs.chmodSync(dir, 0o700);
+    }
+  }
+  assert.deepEqual(fs.readdirSync(d.accountsDir), []);
+});
+
+test("a login signed in to as it's being given again keeps its marker off", () => {
+  const d = addingRoot();
+  const first = d.logins.add();
+  const { logins } = d;
+  const waiting = logins.waiting();
+  fs.unlinkSync(path.join(first.configDir, ADDING_FILE));
+  logins.waiting = () => waiting;
+  assert.equal(logins.add().accountId, 'claude-102');
+  assert.ok(!fs.existsSync(path.join(first.configDir, ADDING_FILE)));
+  assert.deepEqual(d.listed(), ['claude-main', 'claude-101']);
+});
+
+test("a runner that stopped while making the folder leaves nothing that's taken for a login", () => {
+  const d = addingRoot();
+  const making = path.join(d.accountsDir, '.threadbear-new-login');
+  fs.mkdirSync(making, { recursive: true });
+  assert.deepEqual(d.listed(), ['claude-main']);
+  assert.equal(d.logins.add().accountId, 'claude-101');
+  assert.deepEqual(fs.readdirSync(d.accountsDir), ['claude-101']);
+});
+
+// The app's script goes by the same cases before it makes a token
+// (desktop/core/tests/sign_in_script.rs).
+test("only the folder's own sign-in, in the CLI's word, makes it a login", () => {
+  type Case = { name: string; input: { answer: unknown; configDirectory?: 'this' | 'other' | 'gone'; email?: string }; expect: boolean };
+  const { cases, otherCredentials } = JSON.parse(fs.readFileSync(new URL('../../../shared/cases/signed-in.json', import.meta.url), 'utf8')) as { cases: Case[]; otherCredentials: string[] };
+  for (const { name, input: c, expect } of cases) {
+    const root = tmpDir('tb-signed-in-');
+    const dirs = { this: path.join(root, 'this'), other: path.join(root, 'other'), gone: path.join(root, 'gone') };
+    fs.mkdirSync(dirs.this);
+    fs.mkdirSync(dirs.other);
+    if (c.email) fs.writeFileSync(path.join(dirs.this, '.claude.json'), JSON.stringify({ oauthAccount: { emailAddress: c.email } }));
+    const answer = typeof c.answer === 'string' ? c.answer : JSON.stringify(c.configDirectory ? { ...(c.answer as object), configDirectory: dirs[c.configDirectory] } : c.answer);
+    assert.equal(signedInThere(answer, dirs.this), expect, name);
+  }
+  // The folder being added is always there.
+  const gone = path.join(tmpDir('tb-signed-in-'), 'gone');
+  assert.equal(signedInThere(JSON.stringify({ ...IN, configDirectory: gone }), gone), false);
+  const account = { id: 'claude-1', provider: 'claude', title: '', configDir: '/x/claude-1' } as const;
+  const env = newLoginEnv(account, { HOME: '/h', ...Object.fromEntries(otherCredentials.map((k) => [k, 'x'])) });
+  assert.equal(env.CLAUDE_CONFIG_DIR, '/x/claude-1');
+  assert.equal(env.HOME, '/h');
+  assert.deepEqual(otherCredentials.filter((k) => k in env), []);
+});
+
+test("a sign-in finished late turns up by itself, and it's a login for good", async () => {
+  const d = addingRoot();
+  const { accountId: id, configDir } = d.logins.add();
+  let changes = 0;
+  d.signIn.onChange(() => changes++);
+  // The app's looks while it waits, and the runner's own at its start.
+  await d.signIn.checkNow(id);
+  await d.signIn.checkAll();
+  assert.deepEqual(d.listed(), ['claude-main']);
+  // Looked at again only when the CLI has written there.
+  d.asked.length = 0;
+  await d.signIn.lookAtAdding();
+  assert.deepEqual(d.asked, []);
+  d.says[id] = { ...IN, loginExpiresAt: new Date(GENERATED + 86_400_000).toISOString() };
+  fs.writeFileSync(path.join(configDir, '.claude.json'), '{"oauthAccount":{}}');
+  changes = 0;
+  await d.signIn.lookAtAdding();
+  assert.deepEqual(d.asked, [id]);
+  assert.equal(changes, 1);
+  assert.ok(!fs.existsSync(path.join(configDir, ADDING_FILE)));
+  const login = d.registry.get(id)!;
+  assert.equal(login.signedOut, undefined);
+  assert.ok(login.loginEndsAt, 'its end is known at once');
+  // Signed out again: still a login, and the next Add makes another.
+  d.says[id] = OUT;
+  await d.signIn.checkNow(id);
+  assert.equal(d.registry.get(id)!.signedOut, true);
+  assert.equal(d.logins.add().accountId, 'claude-102');
+  assert.deepEqual(d.listed(), ['claude-main', 'claude-101']);
+});
+
+test('a sign-in with only a Keychain item, and the CLI failing, at the sweep', async () => {
+  const d = addingRoot();
+  const { accountId: id } = d.logins.add();
+  Object.defineProperty(d.says, id, { configurable: true, enumerable: true, get: () => { throw new Error('no CLI'); } });
+  await d.signIn.checkAll();
+  assert.deepEqual(d.listed(), ['claude-main'], 'not on no answer');
+  Object.defineProperty(d.says, id, { value: IN });
+  await d.signIn.checkAll();
+  assert.deepEqual(d.listed(), ['claude-main', id]);
+});
+
+test("a thread is never given a login that's being added, with every other one used up", async () => {
+  const d = addingRoot();
+  const { accountId: id } = d.logins.add();
+  const h = makeHarness(tmpDir(), { accountNotes: {} }, { accounts: d.registry, usage: d.usage, signIn: d.signIn, newLogins: d.logins });
+  const probed: string[] = [];
+  h.adapter.models = async (a) => {
+    probed.push(a.id);
+    return [];
+  };
+  try {
+    const seen = () => {
+      const hello = h.runner.hello();
+      return { accounts: hello.accounts.map((a) => a.id), pools: hello.pools.flatMap((p) => p.accountIds), start: hello.defaults.accountId };
+    };
+    const before = { accounts: ['claude-main'], pools: ['claude-main'], start: 'claude-main' };
+    assert.deepEqual(seen(), before);
+    assert.equal(h.runner.hello().accountsDir, d.accountsDir);
+    // The one login runs out in the middle of a turn, and the next thread starts there too.
+    const { thread } = h.runner.create({ text: 'hello', poolId: 'claude' });
+    assert.equal(thread.accountId, 'claude-main');
+    d.usage.record('claude-main', { windows: [{ kind: 'five_hour', title: '5-hour', remainingPercent: 0 }], blocked: true, blockedUntil: GENERATED + 3600_000 });
+    h.adapter.last.result('failed', undefined, "You've hit your usage limit", { errorKind: 'usageLimit' });
+    await tick();
+    assert.equal(h.runner.get(thread.id).accountId, 'claude-main', 'it waits there rather than moving');
+    assert.equal(h.runner.create({ text: 'hello', poolId: 'claude' }).thread.accountId, 'claude-main');
+    assert.throws(() => h.runner.create({ text: 'hello', accountId: id }), /account/i);
+    await h.runner.probeModels();
+    await h.runner.recheckAccounts();
+    await tick();
+    assert.deepEqual(seen(), before);
+    assert.deepEqual(probed, ['claude-main']);
+    // Signed in: the app's next look has it, and it's in the pool with room.
+    d.says[id] = IN;
+    const answer = await h.runner.recheckAccounts(id);
+    assert.deepEqual(answer.accounts.map((a) => a.id), ['claude-main', id]);
+    assert.deepEqual(seen().pools, ['claude-main', id]);
+    assert.equal(h.runner.create({ text: 'hello', poolId: 'claude' }).thread.accountId, id);
+  } finally {
+    await h.runner.shutdown();
+  }
 });
 
 test('registry: titles, email and plan from limits.json, usage on every account, rescans reported', () => {

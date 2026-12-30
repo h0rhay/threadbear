@@ -129,6 +129,38 @@ class ModelsTest {
         assertEquals("M5", WaitingSends.offlineRunner("r", listOf(r), NOW.plusSeconds(200)))
     }
 
+    /** The Tasks button's pills (docs/protocol/task-workspace.md, "The Tasks badge"). */
+    @Test fun tasksButtonStacksTheMainMacsBadges() {
+        fun runner(id: String, extra: String) = PhoneRunner.read(obj("""{"runnerId":"$id","name":"M5","lastSeenAt":0$extra}"""))
+        assertEquals(null, TasksButton.of(listOf(runner("r", ""))))
+        val other = runner("a", ""","taskWorkspace":true,"taskBadge":{"count":3,"tone":"red"}""")
+        val main = runner("b", ""","taskWorkspace":true,"main":true,"taskBadge":{"count":9,"tone":"amber"},"taskBadges":[
+            {"color":"blue","count":5,"view":"Needs you"},{"color":"green","count":3,"view":"New"},{"color":"red","count":120,"view":"Overdue"},
+            {"color":"amber","count":0,"view":"Due Now"},{"color":"red","count":9,"view":"Again"},{"color":"amber"}]""")
+        val button = TasksButton.of(listOf(other, main))!!
+        assertEquals(listOf("red" to "99+", "blue" to "5"), button.pills.map { it.color to it.label })
+        assertEquals("Tasks, 120 in Overdue, 5 in Needs you", button.spoken)
+        // A runner from before the pills shows its one count; none counting shows nothing.
+        assertEquals(TasksButton(listOf(TasksButton.Pill("red", 3)), "Tasks, 3 overdue, due today or urgent"), TasksButton.of(listOf(other)))
+        assertEquals(TasksButton(emptyList(), "Tasks"), TasksButton.of(listOf(runner("c", ""","taskWorkspace":true,"taskBadge":{"count":3,"tone":"red"},"taskBadges":[]"""))))
+    }
+
+    /** Start it in a new thread: from API 166, and never for a thread on a virtual runner's box. */
+    @Test fun aBoxTakesNoCarryOn() {
+        fun runner(extra: String) = PhoneRunner.read(obj("""{"runnerId":"r","name":"M5","lastSeenAt":0$extra}"""))
+        val machine = runner("")
+        assertEquals(false, machine.box)
+        assertEquals(false, runner(""","box":"yes"""").box)
+        val box = runner(""","box":true""")
+        assertTrue(box.box)
+        assertTrue(PhoneRunner.takesCarryOn(166, "r", listOf(machine)))
+        assertTrue(!PhoneRunner.takesCarryOn(165, "r", listOf(machine)))
+        assertTrue(!PhoneRunner.takesCarryOn(166, "r", listOf(box)))
+        // Runners not loaded yet, or this one not among them: not offered.
+        assertTrue(!PhoneRunner.takesCarryOn(166, "r", emptyList()))
+        assertTrue(!PhoneRunner.takesCarryOn(166, "other", listOf(machine)))
+    }
+
     @Test fun threadChangesAreWrittenAsTheBackendTakesThem() {
         assertEquals("""{"archive":true,"verdict":"didntWork"}""", ThreadChange.ArchiveWithVerdict(ArchiveVerdict.DIDNT_WORK).json.toString())
         assertEquals("""{"snooze":{"untilRestart":true}}""", ThreadChange.SnoozeUntilRestart.json.toString())
@@ -149,6 +181,66 @@ class ModelsTest {
         assertEquals("- Check the nightly\n- Refresh the cache\n\nquick", AskAnswer.followUpMessage(listOf("Check the nightly", "Refresh the cache"), " quick \n"))
     }
 
+    /** As the Mac's follow_up_messages (desktop/core/src/composer.rs). */
+    @Test fun followUpsAskedAboutGoAfterTheTickedOnes() {
+        assertEquals("Fix the logo", AskAnswer.followUpMessage(listOf("Fix the logo")))
+        assertEquals(
+            "- A\n- B\n\nWhat do you mean by \"C\"? Please explain.\n\nand hurry",
+            AskAnswer.followUpMessage(listOf("A", "B"), "and hurry", explain = listOf("C")),
+        )
+        // Only asked about: the question alone, several as a list.
+        assertEquals("What do you mean by \"C\"? Please explain.", AskAnswer.followUpMessage(emptyList(), explain = listOf("C")))
+        assertEquals(
+            "What do you mean by these? Please explain.\n- C\n- D\n\nquick",
+            AskAnswer.followUpMessage(emptyList(), " quick ", explain = listOf("C", "D")),
+        )
+        assertEquals("A\n\nWhat do you mean by \"A\"? Please explain.", AskAnswer.followUpMessage(listOf("A"), explain = listOf("A")))
+    }
+
+    /** A row started in a new thread leaves the next message: off it, and not asked about; the rest as they were. */
+    @Test fun aStartedRowComesOffTheCardsPicks() {
+        val picks = DoneCardPicks(ticked = setOf(0, 2), explained = setOf(1, 2))
+        assertEquals(DoneCardPicks(setOf(0), setOf(1)), picks.starting(2))
+        assertEquals(DoneCardPicks(setOf(0, 2), setOf(2)), picks.starting(1))
+        assertEquals(picks, picks.starting(5))
+    }
+
+    /** A start that failed gives the row back what it had, and leaves what changed since on the others. */
+    @Test fun aFailedStartPutsTheRowBack() {
+        val before = DoneCardPicks(ticked = setOf(0, 2), explained = setOf(2))
+        val during = before.starting(2) // {0}, {}
+        assertEquals(before, during.restored(2, before))
+        // Row 1 ticked and row 0 unticked meanwhile: kept.
+        assertEquals(DoneCardPicks(setOf(1, 2), setOf(2)), DoneCardPicks(setOf(1)).restored(2, before))
+        // A row that had nothing gets nothing.
+        assertEquals(DoneCardPicks(setOf(0)), during.restored(1, before))
+        // Pick one: another row picked since keeps it alone.
+        val one = DoneCardPicks(ticked = setOf(2))
+        assertEquals(DoneCardPicks(setOf(1)), DoneCardPicks(setOf(1)).restored(2, one, pickOne = true))
+        assertEquals(one, DoneCardPicks().restored(2, one, pickOne = true))
+    }
+
+    /** Keyed by card, place and words: a later card's row with the same words starts afresh. */
+    @Test fun carryOnOffersByCardAndRow() {
+        val row = CarryOnRow(card = 7, index = 1, text = "Ship it")
+        val later = CarryOnRow(card = 9, index = 1, text = "Ship it")
+        assertEquals(CarryOnOffer.Start, CarryOnOffer.of(row, emptySet(), emptyMap()))
+        assertEquals(CarryOnOffer.Starting, CarryOnOffer.of(row, setOf(row), emptyMap()))
+        assertEquals(CarryOnOffer.Open("t2"), CarryOnOffer.of(row, emptySet(), mapOf(row to "t2")))
+        assertEquals(CarryOnOffer.Started, CarryOnOffer.of(row, emptySet(), mapOf(row to null)))
+        assertEquals(CarryOnOffer.Start, CarryOnOffer.of(later, setOf(row), mapOf(row to "t2")))
+        assertEquals(CarryOnOffer.Start, CarryOnOffer.of(row.copy(text = "Ship it now"), emptySet(), mapOf(row to "t2")))
+        // No ticking a row while it's being started; before and after, as usual.
+        assertTrue(!CarryOnOffer.Starting.ticks)
+        assertTrue(CarryOnOffer.Start.ticks && CarryOnOffer.Started.ticks && CarryOnOffer.Open("t2").ticks)
+    }
+
+    @Test fun followUpRowsShowLinkWordsNotMarkdown() {
+        assertEquals("Check README images #59 with Fix [it], then go", AskAnswer.linkWords("Check [README images #59](https://github.com/o/r/pull/59) with [Fix \\[it\\]](thread:abc), then go"))
+        assertEquals("no links [here] (or) here", AskAnswer.linkWords("no links [here] (or) here"))
+        assertEquals("[a b](x y) stays", AskAnswer.linkWords("[a b](x y) stays"))
+    }
+
     @Test fun questionAnswersAreBuiltLikeTheMac() {
         val qs = listOf(
             Question("Which?", "Pick", options = listOf(QuestionOption("A"), QuestionOption("B"))),
@@ -159,6 +251,18 @@ class ModelsTest {
         assertEquals("Pick B · Tests? Unit, smoke", Answers.summary(qs, answers))
         val one = listOf(qs[0])
         assertEquals(mapOf("Which?" to "something else"), Answers.build(one, mapOf(0 to setOf("A")), "something else"))
+    }
+
+    @Test fun aQuestionConvexRefusesAsAFieldNameGoesByItsNumber() {
+        val texts = listOf("Which?", "Write x\nThe safety check stopped it.", "Café?", "\$set", "_id", "", "x".repeat(1025))
+        val qs = texts.map { Question(it, options = listOf(QuestionOption("A"))) }
+        assertEquals(
+            mapOf("Which?" to "A", "1" to "A", "2" to "A", "3" to "A", "_id" to "A", "5" to "A", "6" to "A"),
+            Answers.forWire(qs, texts.associateWith { "A" }),
+        )
+        assertEquals(mapOf("2" to "A"), Answers.forWire(qs, mapOf("Café?" to "A")))
+        val digits = listOf("One\nTwo?", "0").map { Question(it, options = emptyList()) }
+        assertEquals(mapOf("0" to "No"), Answers.forWire(digits, mapOf("One\nTwo?" to "Yes", "0" to "No")))
     }
 
     @Test fun waitingSendsDropOutOnceTheirMessageArrives() {

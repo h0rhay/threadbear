@@ -19,7 +19,7 @@ use crate::logins::{Account, Pool};
 pub const DOCS_SITE: &str = "https://threadbear.mikecann.app/docs";
 /// The tour's last step writes this in the new-thread composer.
 pub const FIRST_MESSAGE: &str =
-    "Make me a patch for this folder that adds a button saying hello, then tell me what you did.";
+    "Make me a plugin for this folder that adds a button saying hello, then tell me how to turn it on.";
 /// Next turns up on a hands-on step after this long, in case the send won't
 /// take, so nobody's stuck.
 pub const PATIENCE_MS: u64 = 20_000;
@@ -35,8 +35,6 @@ pub const SETUP_HIDDEN_KEY: &str = "setupHidden";
 pub enum Target {
     Threads,
     Composer,
-    /// The chips above the composer, from the thread's patches.
-    ActionChips,
     /// The Highlights panel, or its icon on the rail when the panel's closed.
     Highlights,
     HighlightsRail,
@@ -44,11 +42,13 @@ pub enum Target {
     MainPanel,
     /// The view icons down the window's left edge.
     ActivityBar,
+    /// The Plugins icon among them.
+    PluginsButton,
     /// A sample thread's row in the list, by its title.
     SampleRow(String),
     /// A sample row's hover buttons, while drawn.
     RowButtons,
-    /// One of the activity bar's panels ("usage", "updates", "connectors").
+    /// One of the activity bar's panels ("usage", "updates").
     Panel(&'static str),
     /// Finish setting up's panel, opened when the first thread's sent.
     SetupPanel,
@@ -57,11 +57,15 @@ pub enum Target {
 impl Target {
     /// A panel that may be closed: a step pointing only at these is left out
     /// when none of them is on screen as the tour starts. The rest turn up as
-    /// it goes (the samples' rows, the composer, the chips).
+    /// it goes (the samples' rows, the composer).
     pub fn may_be_closed(&self) -> bool {
         matches!(
             self,
-            Target::Threads | Target::Highlights | Target::HighlightsRail | Target::ActivityBar
+            Target::Threads
+                | Target::Highlights
+                | Target::HighlightsRail
+                | Target::ActivityBar
+                | Target::PluginsButton
         )
     }
 }
@@ -76,19 +80,17 @@ pub enum Intro {
     Recipes,
     Usage,
     Updates,
-    Connectors,
     Pools,
 }
 
 impl Intro {
-    pub const ALL: [Intro; 8] = [
+    pub const ALL: [Intro; 7] = [
         Intro::Scheduled,
         Intro::Projects,
         Intro::Librarian,
         Intro::Recipes,
         Intro::Usage,
         Intro::Updates,
-        Intro::Connectors,
         Intro::Pools,
     ];
 
@@ -100,7 +102,6 @@ impl Intro {
             Intro::Recipes => "recipes",
             Intro::Usage => "usage",
             Intro::Updates => "updates",
-            Intro::Connectors => "connectors",
             Intro::Pools => "pools",
         }
     }
@@ -119,7 +120,6 @@ impl Intro {
             Intro::Recipes => (Target::MainPanel, "Recipes", "Routines and agent habits you can switch on, set up by an agent around your tools.", "recipes"),
             Intro::Usage => (Target::Panel("usage"), "Usage", "How much room each of your logins has left before it hits its limits.", "accounts"),
             Intro::Updates => (Target::Panel("updates"), "Updates", "What's on its way for the app, the runner and the agents' tools.", "changing-threadbear"),
-            Intro::Connectors => (Target::Panel("connectors"), "Connectors", "The services your agents can use, and whether each is signed in.", "connectors"),
             // Nothing in the first run mentions pools: with one login there's
             // nothing for one to do. A second login is when they start to
             // matter, and nothing else would tell you (Mike, 5 Nov).
@@ -142,9 +142,9 @@ pub enum Edge {
     Above,
 }
 
-/// Something the tour has them do rather than read about. Moving a panel and
-/// pressing a patch's button were hands-on too, until Mike found the tour
-/// simpler with them told rather than done (2 Nov).
+/// Something the tour has them do rather than read about. Moving a panel was
+/// hands-on too, until Mike found the tour simpler with it told rather than
+/// done (2 Nov).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Task {
     /// Send the first thread, its message written for them; sending it moves
@@ -165,8 +165,8 @@ pub struct Step {
     pub edges: Vec<Edge>,
     /// The waving bear on the card.
     pub bear: bool,
-    /// Opens the sample that needs you first, for a composer, Highlights and
-    /// the example patch's chip to point at.
+    /// Opens the sample that needs you first, for a composer and Highlights
+    /// to point at.
     pub opens_sample: bool,
     /// The sample whose row is drawn hovered, buttons showing, by title.
     pub hovers: Option<&'static str>,
@@ -220,8 +220,7 @@ pub fn steps() -> Vec<Step> {
         // modes from other agent apps, and the chip says it (Mike, 30 Oct).
         Step { targets: vec![Target::Highlights, Target::HighlightsRail], opens_sample: true, doc: Some("highlights"), ..Step::new("Highlights", "The files, links and questions from a thread collect here.") },
         Step { targets: vec![Target::Highlights, Target::MainPanel], opens_sample: true, doc: Some("panels"), ..Step::new("Move a panel", "Press and hold a panel, then drag it to move it, or onto another to make tabs.") },
-        Step { targets: vec![Target::ActionChips], edges: vec![Above, Right, Left, Below], opens_sample: true, doc: Some("patches"), ..Step::new("Patches", "Patches add buttons like these, and panels; ask any thread to make you one.") },
-        Step { targets: vec![Target::ActionChips], edges: vec![Above, Right, Left, Below], opens_sample: true, doc: Some("patches"), ..Step::new("Per project or tool", "Each patch belongs to a project, or to a tool wherever you use it.") },
+        Step { targets: vec![Target::PluginsButton], doc: Some("plugins"), ..Step::new("Plugins", "They add buttons and panels to your threads; ask any thread to make you one.") },
         Step { targets: vec![Target::Composer], task: Some(Task::SendFirst), edges: vec![Above, Below, Right, Left], doc: Some("first-thread"), ..Step::new("Your first thread", "We've written its first message, so press Return to send it.") },
         Step {
             targets: vec![Target::SetupPanel],
@@ -551,7 +550,8 @@ mod tests {
     #[test]
     fn leaves_out_closed_panels_but_keeps_what_turns_up_as_it_goes() {
         let mut tour = Tour::default();
-        // The threads on screen; the activity bar and Highlights not.
+        // The threads on screen; the activity bar, Plugins on it and
+        // Highlights not.
         tour.start(false, &|t| {
             (*t == Target::Threads).then(|| Rect::new(44., 0., 300., 800.))
         });
@@ -559,7 +559,7 @@ mod tests {
         let all: Vec<&str> = steps()
             .iter()
             .map(|s| s.title)
-            .filter(|t| *t != "Your views" && *t != "Highlights")
+            .filter(|t| !["Your views", "Highlights", "Plugins"].contains(t))
             .collect();
         assert_eq!(titles, all);
         assert_eq!(tour.step, Some(0));
@@ -632,6 +632,7 @@ mod tests {
             backup: Default::default(),
             icon: None,
             folders: vec![],
+            keep_threads: false,
         };
         assert!(!pools_intro_due(&[pool(2)], false), "not before the tour");
         assert!(

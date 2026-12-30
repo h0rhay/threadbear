@@ -460,7 +460,8 @@
 //    sidebar row; the exchange gives tokenSetAt; a box says a refused token
 //    (boxes:tokenRefused) and fetches the new one (boxes:boxCloudToken);
 //    otherRunnersList's box carries service, token and login. A runner
-//    offers virtual runners only on a backend of 94 or later.
+//    offers virtual runners only on a backend of 94 or later. All taken out
+//    28 Dec 2026, with 119's deleteThread and 166's `box`.
 // 95: sync:addReplyImage takes a live page, mediaType text/html (the
 //    livePages experiment, docs/live-pages-design), uploaded as plain bytes;
 //    phoneImage carries `mediaType` for a reply's media, so the phones run
@@ -631,4 +632,428 @@
 //    them and that runner took the thread as Mike's own, so a runner
 //    refuses an agent's create through one. `by: "agent"` with no `starter`
 //    is refused.
-export const API_VERSION = 136;
+// 137: sync:artifactsList (owner key only): every hosted HTML page's link,
+//    title, visibility, whether it has tables, size, when it last changed
+//    and the hash of its file's path, for the runner's Live pages list
+//    (artifacts.list). A backend before it has no such function, so a
+//    runner lists only the pages it has seen opened itself.
+// 138: relay `create` from the main Mac may say `passedBack: true` with an
+//    agent's starter (its replies go back to that thread, so the runner puts
+//    it away once it's finished), and a `send` may be `by: "runner"` with
+//    `wakeReason`, `ceiling` and `outside`: a note from the main Mac's own
+//    tools, which the runner takes as its own note, not Mike's words. A
+//    backend before it drops both.
+// 139: accounts and usageReadings take usage.spendLimitUntil, the time
+//    Claude can be tried again after an individual spend limit.
+// 140: sync:artifactPreview gives the owner's runner a single hosted page
+//    for the desktop viewer. Earlier backends still offer Open on web.
+// 141: Tasks workspace. A heartbeat opts in to capture from the phone and
+// browser. Tasks can have several projects, tags and an activity history.
+// API 142: phone:create accepts a retry key for queued text threads.
+// API 143: the other-runner lists can say when a personal cloud runner can be woken.
+// 144: which runners get the main Mac's memory is the owner's word, one
+//    runner at a time (runners.memoryAccess; sync:setRunnerMemoryAccess and
+//    sync:listRunnerMemoryAccess, owner only). sync:memorySince answers a
+//    runner key not switched on with no rows, `seq` 0 and `access` ("off" or
+//    "unset"; "on" with its rows otherwise), and sync:offerMemory refuses it.
+//    Never chosen counts as not on, so every runner with a key of its own
+//    stops getting memory until the main Mac switches it on. A runner from
+//    before reads the answer as nothing new and keeps what it has; a backend
+//    from before gives no `access`, which a runner takes as on.
+// 145: thread rows carry `doneTasks` ({ closes: [{ taskId, number, title,
+//    on }], offers: [{ text, number? }] }), the done card's Tasks strip with
+//    the Tasks experiment on, and phone:update takes `{ trackOffer: text }`
+//    and `{ taskClosing: { taskId, on } }` for its ticks
+//    (docs/protocol/task-workspace.md, "On the phone and the website"). An
+//    older runner sends no strip, so no app offers the ticks to it. Offers
+//    were retired on 18 Dec 2026: the strip carries closes only and a
+//    runner refuses trackOffer; the field and the change stay for old apps.
+// 146: sync:deleteProjectTasks removes tasks the user deleted for good, with
+//    their activity, and keeps the runner's task counts right. A runner from
+//    before never calls it; one from after won't call it on an older backend.
+// 147: phone:createTask takes `details` and `threadId` (the thread a Done
+//    card follow-up was saved from, which must be on that runner; it marks
+//    the created activity, not threadIds). The iPhone and the website offer
+//    Save as task on follow-up rows only from 147, so they never send the
+//    new args to a backend that would refuse them.
+// 148: the runner's heartbeat carries `taskBadge` ({ count, tone }), kept on
+//    its runners row: open tasks overdue, due today or urgent, for the Tasks
+//    button on the iPhone and the website. An older backend refuses the
+//    field, so the runner sends it only from 148.
+// 149: a note row (role "note") can carry `noteCard` ({ kind, warning?,
+//    headline, detail?, facts? }), what its pill shows on the phones and
+//    the website, worked out by the runner from the sentence as the Mac
+//    does (runner/src/note-card.ts). phone:messages and the relay's pages
+//    return it. A kind the backend doesn't know is kept as "other", and the
+//    card only on a note. A runner sends it only to a backend of 149 or
+//    later; an app given a note without one draws a plain pill.
+// 150: an open card's asks can carry `rule` ({ title, remove?, add? }), a
+//    rule card's change in parts (a rule added, or one line of the rules
+//    replaced or taken out), so a Mac reading another runner's thread draws
+//    it in a block as it does for its own runner's. The ask's `action` still
+//    says all of it, for an app that draws the words alone. An older runner
+//    sends none, and an older backend gets the asks without.
+// 151: the archive's text files (archive.ts; docs/protocol/keys.md, "Archive text"):
+//    archive:textUploadUrl, the /archive/upload route, archive:addText,
+//    dropText, textMarks, textThread, discardText and the owner's
+//    allowTextUploads, with tables of
+//    their own (archiveUploads, archiveText, archiveMarks, archiveUsage).
+//    Only a runner with the archiveSearch experiment on calls them (runner
+//    ARCHIVE_TEXT_API_VERSION); an older runner, phone or website sees no
+//    change, and a thread cleared or moved reads the empty tables once.
+// 152: the archive's limits and re-sends (archive.ts; docs/protocol/keys.md,
+//    "Archive text"): the owner sets the text limit (archive:setLimits,
+//    textLimits; table archiveSettings, by default 450 MiB, the old 700 MiB
+//    cap's place: a deployment holding more stops taking new text until
+//    the owner raises it). A mark keeps `high`, how far its stored text
+//    reached, and a drop with `keep` leaves the mark at -1 rather than
+//    deleting it (a thread made private, or an older runner, drops
+//    without); a stretch past throughSeq and up to `high` is a re-send,
+//    which may go 64 MiB past the limit (textUploadUrl `resend`, decided by
+//    the mark; its unnamed file goes in an hour, expireResend), and a
+//    ticket may say its file's size (`bytes`). archive:textUsage reads the
+//    usage alone. usage gains textTotal and limit, and `cap` is the
+//    default to a runner not allowed to upload; marks, textThread, addText
+//    and dropText answers gain `high`. An older runner sends none of the new
+//    arguments and reads `cap` as before; a runner against a 151 backend
+//    sends none of them either (sync.ts ARCHIVE_LIMITS_API_VERSION).
+// Note: since 19 Dec 2026 (stage 3, piece A2), with no bump as no client
+// calls or reads anything new yet: archive:nums, the rev and num counters,
+// `rev`, `num` and `holes` in the archive's answers (only for the caller's
+// own mark, as `high` now is), and uploads and usage of kind `index`.
+// Runners of 152 ignore the new answer fields; the runner that first calls
+// nums or reads rev bumps this (154, below) and copes with a backend
+// without them.
+// 153: the phone's New task box. phone:createTask takes `autoFields` (any of
+//    title, list, priority, projects, tags, due, kind; anything else is
+//    badArgs) and the fields picked by hand, `list`, `priority`, `due`
+//    (YYYY-MM-DD) and `kind`, all only on a capture (projectIds or tags
+//    given, or unfiled). The row keeps autoFields as `autoFill`, which
+//    sync:projectTasks gives the runner: one that knows it fills those fields
+//    in with its model once, as tasks.create does, and its next write drops
+//    it. sync:putProjectTasks takes `autoFill` too, so an older runner that
+//    sends the row back as it heard it isn't refused. A phone sends the new
+//    arguments only to a backend of 153 or later.
+// Note: since 19 Dec 2026, with no bump as nothing new is asked for: the
+// runner screens experiment (132, 133) is taken out. sync:heartbeat still
+// takes `screen` but drops it (a row's old one goes with its next
+// heartbeat); sync:runnersList and sync:otherRunnersList no longer return
+// it; relay:queueCommand refuses `screen.set` and `screen.token` calls.
+// 154: the archive's stage 3 groundwork, numbered now that a runner relies
+//    on it (docs/archive-search-plan.md; in since piece A2, the note above).
+//    A runner calls archive:nums (its index segments' thread numbers) only
+//    from 154 (sync.ts ARCHIVE_NUMS_API_VERSION): against 153 or older it
+//    builds no segment and tb status says why; the answers' new fields it
+//    reads where they are and does without where they aren't. Older runners
+//    ignore them.
+// 155: phone:updateTask, the phone's Tasks screen changing a task: any of
+//    its state, list, priority, due date (YYYY-MM-DD), projects, tags, title
+//    and details from the rev it showed, written as the runner's
+//    tasks.update writes them (null clears; dropping drops the open tasks
+//    under it), each a history entry in the runner's words
+//    (runner/src/task-changes.ts). A field set there leaves the row's
+//    `autoFill`. Answers { rev }, the same rev for no change, or null when
+//    stale; counts against setTaskState's allowance. A runner that knows it
+//    stops showing a field changed elsewhere as automatic and lets a new
+//    state settle a closing note; an older one takes the row as it takes
+//    setTaskState's. A phone calls it only on a backend of 155 or later and
+//    keeps setTaskState for older ones.
+// 156: phone:update's unarchive takes `verdict: "shouldHaveShown"`, Quiet
+//    inbox's "Should've shown me" (the button on an archive note's box on
+//    the website and the phones): the runner brings the thread back and
+//    writes the wrong hide down, as the Mac's does. relay:queueCommand
+//    passes it on an unarchive too. An app sends it only to a backend of
+//    156 or later; a runner from before brings the thread back without it.
+// 157: thread rows can carry `council` ({ stage, startedAt, round?,
+//    finishing?, canFinish?, models: [{ name, status, active? }] }): a
+//    council under way in the thread, for the stage bar the phone and the
+//    website draw, with Finish now and Stop on it (they send `/council
+//    finish` and `/council stop` as a typed message). Absent once it ends.
+//    A runner sends it only to a backend of 157 or later; an older app
+//    ignores it.
+// 158: userPrefs carries `taskViews`, the Mac's saved task views as one
+//    whole list (docs/protocol/task-workspace.md, "Saved views (desktop)"):
+//    at most 50 objects, each with an `id` ("v_" and 6 to 20 of a-z0-9) and
+//    a `name` (1 to 40 characters), at most 16 KB each and 256 KB in all,
+//    everything else in a view kept as it came. An older backend's validator
+//    refuses the field, so a runner sends it only to 158 or later.
+// 159: phone:parseView({ token, runnerId, text, current? }), the website's
+//    saved view in words: a `parseView` command for no thread, answered
+//    with the runner's tasks.parseView reply as phone:command's `result`
+//    ({ view?, unused, reason?, changed? }). text 1 to 500 characters,
+//    current an object of at most 16 KB as JSON. A heartbeat's
+//    `parseView: true` (with taskWorkspace only) says the runner answers
+//    it, and phone:runners passes it on; phone:parseView refuses a runner
+//    without it (badArgs), so nothing waits on a runner from before. A
+//    runner sends the flag only to 159 or later, whose validator takes it.
+// 160: sync:projectTasksSince { key, runnerId, since? } answers { tasks,
+//    newest?, more? }: without `since` every task, as sync:projectTasks;
+//    with it only those written at or after `since`, oldest first. Each
+//    projectTasks row keeps Convex's time of its last write (`changedMs`,
+//    never sent out). A runner follows it from 60 s before `newest`,
+//    so a change re-reads only what changed rather than the whole list
+//    (docs/protocol/projects.md, "Tasks"). A runner asks only a backend of
+//    160 or later and keeps sync:projectTasks for older ones.
+// 161: the runner's heartbeat can carry `agentFinished` ([{ taskId,
+//    threadId }], at most 100): the open tasks of the user's an agent says it
+//    finished, waiting on a tick on that thread's Done card or shelved after
+//    an archive (docs/protocol/task-workspace.md, "Closing on the done
+//    card"). Convex keeps it on the runners row only with Tasks on and
+//    phone:runners returns it, so the phone's and website's Tasks say "Agent
+//    finished" on those rows. phone:update's taskClosing takes `settle: true`
+//    (with on false): the user says it isn't finished, and the runner drops
+//    the note. A runner sends the field, and an app sends settle, only to a
+//    backend of 161 or later; an older runner sends neither and an older app
+//    ignores the field.
+// 162: sync:appendBodies takes `unknownJob` on a withheld body: a read of a
+//    background job whose start its runner never saw (a restart reads again
+//    only from its head). A full body with its answer at that seq stays over
+//    it; the mark isn't stored. A runner sends it only to 162 or later.
+// 163: thread rows can carry `nextNotes`, parallel to `next`: why the agent
+//    suggests each follow-up, drawn as a muted line under its row ("" for a
+//    row with none). A runner sends it only to a backend of 163 or later; an
+//    older app ignores it and ticking a row still sends only its text.
+//    Retired 23 Dec 2026: Mike had the line taken out, so no runner sends it
+//    now and no app draws it; an older runner's is still taken.
+// 164: the runner's heartbeat can carry `taskBadges` ([{ color: "red" |
+//    "amber" | "blue", count, view }]): a pill for each saved view holding a
+//    badge colour, the open tasks it matches, and the view's name
+//    (docs/protocol/task-workspace.md, "The Tasks badge"). Kept on the
+//    runners row only with Tasks on, at most one per colour, whole counts
+//    of 1 to 1,000,000, names cut to 40 characters, and returned by
+//    phone:runners beside `taskBadge`, which runners still send for older
+//    apps. [] is kept: the views hold no badge that counts anything, so the
+//    apps show no pill rather than taskBadge. A runner sends it only to a
+//    backend of 164 or later; an app without it shows taskBadge.
+// 165: a note row's `noteCard` can carry `full`, what its box says when it
+//    isn't the note's whole text (the "Out of Claude" note a usage limit's
+//    switch leaves: its sentence alone, its other lines being the pill and
+//    the facts), and the kind `model`, drawn with a cpu, which a backend
+//    from before keeps as "other". A runner sends `full` only to 165 or
+//    later; an app given a card without it shows the whole note.
+// 166: phone:carryOn({ token, threadId, index, text }), the done card's
+//    "Start it in a new thread" on one follow-up row: a `create` command on
+//    the thread's own runner, naming the thread, with `text: ""` and
+//    `carryOn: { threadId, index, text }`; relay:queueCommand's `create`
+//    takes the same from the main Mac. That runner starts it through its
+//    threads.carryOn, which checks the row and picks the folder, login and
+//    the rest from the source thread. The command's resultThreadId is the
+//    new thread. A runner from before 166 refuses it ("nothing to send")
+//    rather than starting a plain thread, as the row's text is only in
+//    `carryOn`. The apps show the menu item only from 166
+//    (CARRY_ON_API_VERSION in each app; runner/src/protocol.ts).
+// 167: a note row (role "note") can carry `startedThreadId`, the thread a done
+//    card's follow-up was started in (166), and phone:messages and the relay's
+//    pages return it: the note's pill opens that thread on the phones, the
+//    website and another Mac. A runner sends it only to 167 or later; a note
+//    without it is only words. The shared page has no notes.
+// 168: an owned schedule can carry `waitingFor`, the work its thread started
+//    and is waiting on ("the YouTube upload"), which puts the thread under
+//    Running (docs/protocol/needs-you.md, "Wait state"). A runner sends it
+//    only to 168 or later; without it the thread hibernates as before.
+// 169: the archive's index segments go up (stage 3, piece B):
+//    archive:liveSegments, archive:indexUploadUrl and the archive:putSegment
+//    action (docs/protocol/keys.md), which a runner calls only from 169 and
+//    then only from `tb archive build --upload`. Against an older backend a
+//    runner builds no segment for Convex and says the backend is too old.
+// 170: thread rows and threadIndex rows can carry `turnStartedAt`, when the
+//    turn under way started: what a working row's timer counts from.
+//    lastActivityAt moves with every message sent into the turn, so a row
+//    said 39m of a turn 1h 35m old. A runner sends it only to 170 or later;
+//    an app given a row without it counts from lastActivityAt as before.
+// 171: a shared pool can carry `keepThreads`: its folders' threads run on its
+//    logins only (docs/protocol/settings.md, "Kept folders"). sync:savePools
+//    keeps it as it was when a runner from before leaves it out, and a runner
+//    sends it, true or false, only to 171 or later.
+// 172: the owner's cloud runner on Fly is made, woken and deleted from here
+//    (cloudHost.ts: setUpCloud, cloud, removeCloud, exchange), and the
+//    CLOUD_RUNNER_FLY setting is gone (a trial machine it woke isn't woken
+//    any more: delete it on fly.io). A Mac's runner asks for one only of
+//    172 or later (CLOUD_HOST_API_VERSION).
+// 173: the reply that woke a thread, for another Mac (docs/protocol/
+//    hibernation.md, "The reply that woke it"). A message row from the runner
+//    itself, or a note row, can carry `reply` ({ id, from, app?, subject?,
+//    text?, at?, url? }), which the relay's pages return; the phones' and the
+//    shared page's don't. A thread row can carry `keepWaiting` ({ id, from,
+//    app? }) while its wait can still be put back, and relay:queueCommand's
+//    `update` takes `keepWaiting: <that id>` for that. One asleep until a
+//    person does something carries `wakeWhen` ({ said, topic?, person, agent?,
+//    watched? }), for the waiting card on another Mac. A runner sends the
+//    fields only to 173 or later, and only a row with `keepWaiting` is
+//    offered the command.
+// 174: phone:messages returns `reply` (173) too, so the phones and the
+//    website draw the message that woke a thread as its sender's, as the
+//    Mac does. The shared page still doesn't have it.
+// 175: phone:prStates({ token, threadId, urls }), the title and state of the
+//    pull requests a thread links to, for their pills on the phones and the
+//    website: a `prStates` command for no thread, answered with
+//    [{ url, state, title? }] as phone:command's `result`. It returns null,
+//    queueing nothing, unless the thread's runner is online and its heartbeat
+//    says `prStates: true`, which a runner sends only to 175 or later.
+// 176: a thread started on the owner's cloud runner from the Mac's Runs on
+//    (docs/protocol/cloud-start.md): the `call`s cloud.prepare,
+//    cloud.thread and github.signIn, which wake it as logins.share now does
+//    too, and `cloud` on a relay:queueCommand `create`. A runner offers Cloud only to
+//    176 or later (CLOUD_HOST_API_VERSION).
+// 177: a task's Ask librarian box on the phones and the website
+//    (docs/protocol/task-workspace.md, "Asking from the phone and the
+//    website"): phone:askTask({ token, runnerId, taskId, text, turns? }) and
+//    phone:applyTaskChanges({ token, runnerId, changes, undo? }), both an
+//    `askTask` command for no thread, answered as phone:command's `result`
+//    with tasks.ask's reply, or { undo }. phone:cancel takes one back while
+//    its runner hasn't started it. Only for a runner whose heartbeat says
+//    `askTask: true`, which it sends only to 177 or later.
+// 178: the archive searched in Convex (docs/protocol/keys.md, "Archive
+//    text"). Text being taken out is out of reach from the first call:
+//    archive:dropText lowers the thread's mark to where the drop starts
+//    before it says `more` (it was lowered a page at a time), addText is
+//    `stale` until the rest is gone, and the backend finishes a drop its
+//    runner doesn't. moves:moveClaim takes `private: true`, a thread put in
+//    a folder that isn't shared: its archive text goes in the switch.
+//    archive:indexReport, what a runner's part of the index may lack (or
+//    that it can't say), in a small row of its own, by any runner for
+//    itself, in the order it says them (`after`). dropText and putSegment
+//    (`lacks`) amend that row as they take text out of reach, and answer
+//    `taken`, as textMarks does. archive:movedIn, threads that came in a
+//    move before this (a switch now writes it on the mark). addText's
+//    `stale` says `going` while a drop isn't done. A runner sends any of
+//    these only to 178 or later.
+//    archive:search, an action, the owner's alone: the events that match, as
+//    their text is now, and what it may have missed. archive:addText's files
+//    take `first` and `last`, their own seqs, sent only to 178 or later.
+// 179: other computers' index segments. archive:indexUploadUrl, liveSegments
+//    and putSegment take a runner key for its own runner, once the owner
+//    allows it (allowTextUploads), as its text, no period in the
+//    future. A runner key's runner asks them only of 179 or later.
+//    archive:search goes through each computer's segments by itself, within an
+//    even share, and says what it left out of each one's text (`leftOutOn`).
+// 180: which other computers share their archive, for the main Mac.
+//    archive:listRunnerArchives, each one's switch, bytes and last report in
+//    a word, and archive:clearRunnerArchive, which takes out one computer's
+//    archive and nothing else, a batch a call. Both the owner's alone. A
+//    purge (sync:purgeRunner) now gives text of a thread that has moved to
+//    the runner it's with, as a clear does.
+// 181: agents on the main Mac search and read other computers' threads.
+//    archive:search takes `elsewhere` (every computer but the asking one),
+//    `withinMs` and `asker` (the agent's thread, refused when outside content
+//    holds it back), lists every active computer, one that never sent
+//    anything as `off`, and throws `tooManyWords`, `outside` and `failed`.
+//    archive:readText, an action: a thread's text as the archive holds it.
+//    archive:others: which other computers there are, and which share. All
+//    the owner's alone, and sent only to 181 or later.
+// 182: another computer's agents search and read the others' threads, once
+//    the owner says so of that computer: archive:allowSearch, a switch of its
+//    own, off for every one until then and gone with the key.
+//    archive:search (with `elsewhere`), readText and others take that
+//    runner's key; without the switch the first two throw `searchOff`, and others says
+//    `notLet`. What a key may
+//    read is a quarter of the main one's. archive:listRunnerArchives says
+//    `searches` and `used`, what each has searched and read today. A runner
+//    asks with a runner key only of 182 or later.
+// 183: sharing a computer's threads for search is a switch of its own there.
+//    A runner's heartbeat says `threadSearch` (`off`, `here`: its own agents
+//    search its own threads, `shared`: they're sent here too), never a box's,
+//    and archive:listRunnerArchives gives each one's. A runner sends it only
+//    to 183 or later.
+// 184: archive:liveSegments takes `newest`: of more than it gives at once,
+//    the newest rather than the oldest, and says so in its answer. A runner
+//    asks for it only of 184 or later.
+// 185: phone:search takes `why`, with `everywhere`: a thread with the words in
+//    a message comes with `hit`, the message's seq, a line of it, who said it
+//    and when (docs/protocol/threads.md, "Search"). Without it the answer is as
+//    before. An app sends it only to 185 or later.
+// 186: a council's models on a thread row (157) each carry `pose`, what its
+//    bear over the message box is doing. A runner sends it only to 186 or later.
+// 187: relay:queueCommand's `update` takes `permissionMode` ("full", "auto" or
+//    "ask"), alone and never with `by: "agent"`: the user changing another
+//    runner's thread's access in the main Mac's app. One not taken
+//    within ACCESS_TAKE_MS (sync.ts) fails, so none applies late. The command's `result` is { permissionMode }, what that runner
+//    applied. Sent only to 187 or later.
+// 188: Live pages on the phones. phone:livePages lists every page with a web
+//    copy (link, title, who can open it, whether it holds data, when it was
+//    saved), and phone:livePage gives one page, as sync:artifactPreview does,
+//    with the frame guard Android runs before it. An app shows its Live pages
+//    button only from 188.
+// 189: phone:respondReview's draft takes `noneFor` and `later`, the names of
+//    the questions answered None of these or Decide later. The runner says
+//    `perQuestion` on a review only to 189 or later, and an app sends them
+//    only for a review that says it.
+// 190: a hosted page's project, for the phones' Live pages list.
+//    sync:fileArtifacts sets it (each page's path hash and project id),
+//    sync:artifactsList gives it back as `projectId`, and phone:livePages
+//    gives the project's title now as `project`. A runner sends it only to
+//    190 or later; an app shows it when it's there.
+// 191: sharing a thread without its pictures. A row's `share` carries
+//    `pictures`; false, share:view gives no pictures and says so (`pictures`
+//    false, and how many each of the user's messages came with), the link's
+//    card has none and /share/image serves none. phone:share and
+//    relay:queueCommand's `share` take `pictures`, with no `access` when only
+//    that changes, and phone:share only for a row that says it: a runner from before 191 would ignore it. An app shows
+//    the switch only for those. A runner sends it only to 191 or later.
+// 192: archive:textMarks takes `since` and then gives only the marks changed
+//    from then on, and says Convex's time as `at` (docs/protocol/keys.md,
+//    "Marks"). A runner sends it only to 192 or later.
+// 193: whose Threadbear it is, for the phones: a name and a picture.
+//    phone:profile gives both (the picture as an address), and
+//    phone:setProfilePicture takes a photo this phone uploaded, or none to
+//    take the picture away. sync:profileMissing and sync:fillProfile, the
+//    owner's alone: the main Mac fills what has never been set. An app shows
+//    Change picture only from 193.
+// 194: how big the owner's cloud runner is. cloudHost:setUpCloud takes `size`
+//    (small, medium or large; none is small, as every one before was), and
+//    cloudHost:cloud says its `size`. A runner offers the choice, and sends
+//    it, only to 194 or later (CLOUD_SIZE_API_VERSION).
+// 195: whether a runner key's archive text is taken is its own user's to
+//    say: sync:heartbeat takes `sendsThreads`, true once they switched it on
+//    at that computer, and only that allows it (an older runner never says
+//    it; archive:allowTextUploads is gone). It ends an earlier no of the main
+//    Mac's. One allowed before stays so. archive:clearRunnerArchive refuses
+//    (`badArgs`) a runner that's sending.
+// 196: the owner's cloud runner keeps itself on a current release.
+//    cloudHost:offerRelease({ key, commit }), the owner's alone, says which
+//    release the main Mac runs; the backend moves the machine to it while
+//    it's asleep, and back if it doesn't come up. cloudHost:cloud says its
+//    `commit` and `failedCommit`, `updating` while it changes, and `error` when
+//    it can't be put back. A runner offers one only to 196 or later
+//    (CLOUD_RELEASE_API_VERSION).
+// 197: cloud.prepare takes the new thread's `id`, so Cloud gives it a copy
+//    of the repo of its own (docs/protocol/cloud-start.md). The main Mac
+//    always sends it: a backend before 197 drops it, and an older Cloud
+//    ignores it, and the thread then shares the one copy as before.
+// 198: Codex's sign-in on the owner's cloud runner. relay:queueCommand takes
+//    the `call` codex.signIn (start, check or cancel), the owner key's alone,
+//    whose answer carries ChatGPT's one-time code and never a token; start
+//    wakes it, as github.signIn's does. `attempt` and `replaces` say which go
+//    it's about. Either sign-in's answer is cleared from its command after two
+//    minutes, and one not taken by then fails (cloudRunner:tidySignIn). A
+//    runner sends it only to 198 or later (CLOUD_CODEX_API_VERSION).
+// 199: tidying a Cloud thread (archiving, hibernating to a time, starring,
+//    renaming, marking seen) shows at once and is said to be done, whether
+//    Cloud has done it yet or not (convex/cloudTidy.ts). sync:finishCommand
+//    takes `rowsSent`, Cloud's for an `update`: whether its thread's rows went
+//    since it did it; sync:setThreadIndex answers which rows it left out as too
+//    big (`skipped`); a Cloud thread's row can have `newsAt`; a heartbeat's
+//    `cloudIdle` has `changing` until Cloud is on the release it's moving to and
+//    has been given all it's to do; and Cloud is started when a hibernation until
+//    a set time runs out there (cloudRunner:due). A runner sends `rowsSent` and
+//    `newsAt` only to 199 or later.
+// 200: the owner's cloud runner can use Fly's Sprites, and moves.
+//    cloudHost:setUpCloud takes `sprites` (a key for its threads' own
+//    Sprites), cloudHost:renewCloudKeys puts new keys on one that's there in
+//    the turn cloudHost:keysTurn gives (both answer why the Sprites key
+//    wasn't kept, if so; keysTurn answers which one it has, for a runner that
+//    never heard),
+//    cloudHost:moveCloud asks for it to be moved to a region (or not to be),
+//    and cloudHost:cloudSprites lists its Sprites by name: all the owner's
+//    alone. cloudHost:spritesKey gives the key to that cloud runner's own
+//    key and to nobody else. cloudHost:cloud says `sprites` (never the key),
+//    `move` and `kept`. A runner uses any of it only with 200 or later
+//    (CLOUD_SPRITES_API_VERSION); a Cloud on an older release can be moved too.
+// 201: a runner key's storage being full is said. /runner/upload's 429 then
+//    carries `full` ({ held, limit }, bytes) beside `error`: an older runner
+//    keeps the picture and tries again, as for the hour's allowance. The
+//    owner's heartbeat answers `storageFull`, the runners whose pictures wait
+//    for room, and sync:storedFiles and sync:setStoredLimit (the owner's
+//    alone) see and set what each may keep, 150 MiB unless set. A runner asks
+//    for those only when `tb runner pictures` is run.
+export const API_VERSION = 201;

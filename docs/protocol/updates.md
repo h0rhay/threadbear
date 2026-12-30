@@ -15,6 +15,11 @@ type RunnerUpdates = {
   commit?: string       // main's short commit it last saw or is building
   subject?: string      // that commit's subject line
   reason?: string       // off: why; failed: what went wrong
+  // idle, but main's build is waiting for a check host to run its checks
+  // (none was reachable or free): since when, when it gives up and fails
+  // (6 hours on), and the hosts named in runner.json, if any. Left out
+  // otherwise, and by runners before 21 Dec 2026, which showed this as idle.
+  hostWait?: { since: string; until: string; hosts: string[] }
   // Runners that handed over and are still finishing turns (Handovers).
   oldRunners: { version: string; threads: string[] }[]
   // The LaunchAgent is behind main in a way only install-runner.sh fixes:
@@ -55,6 +60,15 @@ type RunnerUpdates = {
   // Mike's releases, for a fork (below). Left out while off, except on
   // Mike's own runner once it has tagged one.
   upstream?: UpstreamStatus
+  // Optional What’s new tour. The desktop remembers the last tag it opened
+  // or dismissed. Only offer=true can invite the reader to open it.
+  tour?: {
+    tag: string  // release/YYYY-MM-DD
+    link: string // the release on the public changelog
+    offer: boolean
+    threadId?: string // the thread that brought the release into this copy
+    highlights: { kind: "added" | "changed" | "fixed"; title: string; text: string; picture: string; video?: string }[]
+  }
   // A fork's own changes to the old Swift app not yet rebuilt in the GPUI
   // one ("Your changes to the old app", below). Left out while there are none.
   swiftChanges?: SwiftChanges
@@ -69,6 +83,18 @@ on waiting for background work, so cancelling it can restore the running
 release as `current`.
 The updater keeps checking main while a restart is pending. A manually
 staged release still starts on the next restart requested for that runner.
+
+With the whatsNewTour experiment on, the desktop can replay up to six
+highlights explicitly marked public in the changelog. Pictures and optional
+clips are absolute URLs on the changelog site. A fork gets an invitation
+only for cards its bring-in thread recorded as new to this copy, once its
+runner and desktop both include the landed update or run the same code.
+If the release landed before its cards were published, the runner starts
+one thread, when they appear, to record which ones this copy kept; until it
+has there is no tour.
+The publisher gets replay only. Missing evidence, an older runner or an
+empty selection leaves the field out. The tour never uses commit messages,
+release notes or the reader’s enabled features as a source of cards.
 
 ### Mike's releases
 
@@ -476,8 +502,8 @@ own restarts.
   and the asks ended up in the reply's text.
 - When an app says `hello` with a `tree` other than the one a thread
   remembered for that app, that thread gets a `system.note` "Threadbear app
-  restarted: <old short> to <new short>" ("Threadbear GPUI app" for the
-  GPUI app's) and a message with `origin: "runner"`: "The
+  restarted: <old short> to <new short>" (the desktop app's said
+  "Threadbear GPUI app" until 11 Dec 2026) and a message with `origin: "runner"`: "The
   Threadbear app has restarted onto <short> (<commit>), as you asked to
   hear." and its `text`, or "Check your change in the running app.". Then
   it's off the list. The same build again (the app reconnecting to a
@@ -581,15 +607,6 @@ restart wait for busy threads. It hands over instead:
   primary `drain.handedOver { threadId }`; the primary loads it and carries
   on (the same seqs; a client's subscription keeps going). Once it keeps
   nothing, the draining runner exits.
-- The primary opts into coordinator wait reports with
-  `drain.hello { projectWaitReports: true }`. A draining runner can add
-  `projectWaitPending: true` to the live `thread.event` parameters of a
-  completed turn asking for a thread or workflow wait. The primary passes
-  the usual event to its clients and waits only to report it to coordinators.
-  `drain.projectWait { threadId, turnId, waiting }` settles that report:
-  `waiting: true` means that explicit wait took effect. When the result is
-  missing, the report goes through after a short deadline or when the runner
-  lets the thread go or disconnects. Older peers use the usual event alone.
 - A request for a thread the draining runner has already let go answers
   `-32030` ("moved"), and the primary handles it itself.
 - It lets the idle threads go before it stops listening on the runner's
@@ -601,6 +618,16 @@ restart wait for busy threads. It hands over instead:
   is on) again once it's connected to the new runner, and holds back any
   it makes meanwhile until those have gone, so they land in the order
   they were made.
+- A thread on its way from a runner that has let it go (or has gone) to the
+  primary is on neither for a moment. A request about it answers `-32020`
+  with "The runner is handing over to a new one and this thread is still on
+  its way; try again in a moment." This comes from the new runner, so the
+  Mac app doesn't hold the message: it gives it back with those words. A
+  command from the phone is left untaken and looked at again every 5 seconds
+  till the thread is there. One the primary can't load is tried four more
+  times over about three minutes; after that a request about it answers
+  `-32000` saying it needs the runner restarted, and a phone command for it
+  fails with those words.
 - The threadbear tools in a kept thread's session reach the primary over
   the runner's port for anything about other threads, its schedules and
   its projects. A lookup of one thread there is `threads.list` with `ids`:
@@ -623,14 +650,26 @@ restart wait for busy threads. It hands over instead:
 - Project tasks belong to the primary too (it follows Convex and owns
   `tasks.json`). A kept thread's `list_tasks`, `update_tasks` and
   `read_project` go there with `drain.tasks { op, args }`: `op` is
-  `list`, `find`, `create` or `update`, with the arguments the tool built,
+  `list`, `find`, `create`, `update`, `waitingWhy` or `forgetClosingWith`, with the arguments the tool built,
   the agent as the maker, and the answer is `{ result }` (`null` for no
   such task); the primary reads each argument as the tools would and
   records the agent as the maker. The draining runner's own copy refuses
   changes. Until the draining runner knows the primary's port, or when the
   primary is starting or older (`-32601`), reads use the draining runner's
   last copy; a change says to try again in a few seconds, or to make it
-  next turn. Threads can't call `drain.*` methods, Full access or not.
+  next turn. After an `update` naming the thread, the draining runner asks
+  `waitingWhy [threadId]` (the reason a task of the user's now waits on that
+  thread's done card, or `null`) and uses that answer when the turn ends,
+  so a scheduled run isn't archived over a task only the primary knows is
+  waiting; a primary without `waitingWhy`, or a failed call, counts an
+  agent's `done` on a task left open as waiting. Archiving or deleting a
+  kept thread sends `forgetClosingWith [threadId, gone]` there, as its
+  notes are the primary's. At the handover the draining runner's tasks
+  stop taking changes (a first upload sends no more parts), and a write
+  already on its way to Convex has up to 20 seconds (longer than a post can
+  take) to answer and be saved, so the primary starts from the rev it
+  left; after that the draining runner never writes `tasks.json` again.
+  Threads can't call `drain.*` methods, Full access or not.
 - A `resume` for a kept thread is sent when the thread moves across,
   rather than when the new runner starts, and the 15-minute limit counts
   from then. One that moves across while the primary is still starting
@@ -730,7 +769,10 @@ threads with background work. A shell or sub-agent counts as stuck when
 its output file under `/tmp/claude-<uid>/<project>/<session>/tasks/` (a
 sub-agent's links to its transcript) was made more than 30 minutes ago
 and hasn't been written for 30 minutes, and, for a shell, it and
-everything under it used under 2 seconds of CPU between two looks. The
+everything under it used under 2 seconds of CPU between two looks. That
+is counted process by process, not from the total, which drops as each
+process ends (a test run has one per file); what those that ended had
+used counts too. The
 shells are found under the thread's CLI (the process whose arguments
 carry `--resume=<session>` or `--session-id=<session>`) and matched to
 their jobs by the output file on their stdout. Monitors are left alone;
@@ -752,7 +794,10 @@ check it was running (13 Nov: a dozen threads were told theirs looked
 stuck, and nothing landed for 35 minutes). That's asked at every look
 rather than kept: once the landing has gone, what's left is judged as
 usual, and the three hours count from the first landing seen under the
-job. Any other quiet job of the thread's (a loop polling the landing's
+job. A run on a check host (`bash …/scripts/check-remote.sh`, which
+`./check.sh` starts, or `bash …/desktop/scripts/remote.sh`) counts as a
+landing in all of this: it waits its turn there just as silently. Any
+other quiet job of the thread's (a loop polling the landing's
 log, a sub-agent waiting on its own `tb land`) is left alone while that
 landing is within its three hours too: nothing ties the two together, and
 the agent was told once per copy of a sub-agent's repeated wait loop, so
@@ -766,6 +811,36 @@ description), how long it has run and what's running in it, asking
 the agent to stop any that are stuck and to ask Mike if it can't tell.
 Jobs it has been told about are kept in `stuck-jobs.json` in the data
 dir for a day, so a runner restart doesn't tell it again.
+
+### What a background job is doing
+
+A row under Running that said "1 job" read the same for a job at work,
+one queueing for a build machine and one that had hung. So every 30
+seconds the runner looks at the jobs of each thread whose turn is over
+(`job-state.ts`, with the same look at the Mac as stuck jobs above) and
+sets each `BackgroundTask`'s `state`:
+
+- `queued`: the newest thing it wrote is one of the lines our scripts
+  print while they wait (`heavy`, `remote.sh` and its locks, `tb land`), or
+  the landing queue says its landing hasn't had its turn. A line that
+  should have been repeated by now is over, as some scripts say nothing
+  when their turn comes. `since` is when it joined the line.
+- `working`: it has written output or used the CPU. `since` is when it
+  started, got its turn, or was last seen waiting for Mike in BrowserBear.
+  While it waits for him it has no state, whatever it wrote before.
+- `quiet`: 30 minutes of neither, where the runner could have seen
+  either. `since` is when it was last seen doing something. Never said
+  of output that goes through a pipe, which can be held back, a landing,
+  a monitor, a wait for Mike in BrowserBear, or a job waiting on another
+  machine (ssh, `remote.sh`, `check-remote.sh`, `heavy`), whose queue and
+  work this one can't see: without a line to read, that has no state.
+
+Anything else has no `state` and clients say "1 job", as before: a guess
+here would send someone to stop a job that's fine. Codex and Windows
+have none. The thread's update goes out only when a state changes, and
+clients count the minutes. What a job wrote and its command stay on the
+runner. This only tells; the message to the agent about a stuck job is the
+section above.
 
 ### Background wait loops
 
@@ -786,11 +861,27 @@ checks). Quoted text and a heredoc's body aren't read as code, except a
 shell's `-c` script (`bash -lc` too), ssh's remote command, a `"$(…)"`
 substitution and a heredoc a shell or ssh reads; a quoted number is kept,
 so `sleep "60"` is still a minute. The text is read in linear
-time, as the hook runs on the runner's event loop. The reason tells the agent to wait
+time, as the hook runs on the runner's event loop. The reason tells the two
+waits apart. For a job the turn itself started in the background (its own
+`tb land`, a build), the agent ends its turn without `snooze` and gets a
+turn when the job ends: snoozing would stop the job, and a `tb land` still
+waiting in the queue would leave it (on 18 Dec one was lost that way). For
+something outside the CLI (CI, a deploy, another thread, a time) it waits
 with `schedule_message` on a cron (a one-off whose check prints nothing is
 done for good, which would drop the wait) and a `check` that prints once
-it's ready, then end its turn with `snooze`, so the thread hibernates and
-the check wakes it. A
+it's ready, then ends its turn with `snooze`, so the thread hibernates and
+the check wakes it.
+
+Since 27 Dec 2026 a call that watches one of the session's own running
+background jobs is refused in the foreground as well, with or without the mark
+below (`pollsOwnJob`): one that names the job's id (its output file has it) or
+a file the job's command writes (`outputFiles`, whole paths only), and loops with a sleep of 5
+seconds or more or sleeps 20 or more. The CLI starts a turn when the job ends,
+so the reason (`OWN_JOB_REASON`) says to end the turn with needs "nothing" and
+no `snooze`. The jobs are the CLI's own list (`background_tasks_changed`). One
+look without a sleep goes through, as do a quick poll (a server coming up), a
+command carrying `# job stays up` (a server whose end won't come) and a
+sub-agent's call, as it has no turn to end. A
 short wait it will use within its turn (a server starting) goes through
 when the command carries `# short wait`. Codex's shell has no hook to
 refuse a call with, so Codex threads are left to the stuck-job check.
@@ -823,6 +914,19 @@ is Mike's as usual. Shells from an earlier turn, or left after an
 `end_turn`, don't count. The incident: 28 Nov 2026, c2df7d18, where OpenCode
 stopped `tb land` at 30 minutes, its wake came after 15 s, the handover let
 the CLI go, and the thread sat in the Inbox with no card.
+
+Likewise, if a background job wakes a thread (`wokeBy`, a completion note, or
+taking back a queued unread-shell nudge) and that wake turn finishes with no
+reply and no `end_turn` — with no other shells, sub-agents, wake grace,
+approvals, queued messages, held `afterJobs` asks, Stop, or denied approval
+card — the runner sends a fixed one-time nudge (`Its background wake ended
+without a reply`, up to 3 per thread until someone other than the runner
+writes, separate from `stoppedWorkWakes`). A queued silent-wake nudge stays
+out of Needs you, is withdrawn if Mike writes, the thread is put away, or a
+new job or card opens before dispatch, and stays in `queue` across handover
+and restart recovery rather than converting to `stoppedWork`. If the nudged
+turn also ends wordless, it does not loop: a `system.note` replaces the
+stale preview so the Inbox shows why the thread is there.
 
 ### A thread's CLI
 
@@ -899,6 +1003,34 @@ program, `Threadbear Runner.app`, for everything under it, CLI included, so
 answering once holds across CLI updates. Full Disk Access for that app stops
 the folder prompts altogether, which a Mac nobody sits at needs.
 
+### Runaway memory
+
+An experiment (`runawayMemory`), off by default.
+
+A program a thread starts can ask for more memory than the Mac has. macOS
+squeezes it, so nothing looks wrong until the squeezed memory reaches its own
+limit (about 409 GB on a 48 GB Mac), when macOS says the system has run out of
+application memory and starts ending other programs. On 24 and 25 December 2026
+that happened seven times on one Mac, each time from a single `node` holding 376
+to 396 GB. The one caught in the act was a failed `assert.equal` on a page
+element: Node's description of the difference takes memory by the square of its
+length, outside the heap limit that would have stopped it.
+
+So on a Mac with the experiment on, every 15 seconds the runner
+(runaway-memory.ts) lists what runs under its threads' CLIs. A program with 1 GB
+or more in RAM is measured with macOS's `top`, which counts squeezed and swapped
+memory too. One using more than the Mac's whole memory is ended (SIGKILL), only
+that process, and its thread gets a message with its name (not its arguments,
+which can hold a secret), how much it used and the usual cause. Measuring takes
+seconds, so it's ended only if the experiment is still on and it's still the same
+program (by start time), still with 1 GB or more in RAM, under the CLI of a thread
+that's neither archived nor hibernating. While a card waits on the user, the
+message goes after the turn. The CLI itself is never ended, unless a wrapper script
+that stays running starts it (`claudePath`), as then the wrapper is the one the
+runner knows. Not found: a program whose own parent has exited, and one
+macOS has squeezed below 1 GB in RAM. The switch is read at each look, so it
+needs no restart.
+
 ### A dialog on a Mac's screen
 
 Frozen CLIs only sees a CLI stuck in its own turn. A prompt isn't always that.
@@ -943,14 +1075,17 @@ dialogs, dialogsSince? }`, and `tb status` says so. What's been said is kept in
 the 5 minutes over. macOS has no way for a program to grant this itself, so
 it's a person's click in System Settings.
 
-Managed Codex archives are selected only from approved-main SHA-256 pins copied
-from OpenAI's GitHub release assets. A mutable npm version lookup never establishes
-trust for new bytes. Both wrapper and native archives must match before extraction;
-no lifecycle scripts run, and version/schema probes use an isolated home and minimal
-environment. A missing pin or failed digest leaves the prior version active.
+The runner checks npm for stable Codex releases every five minutes. For versions
+without built-in SHA-256 pins it verifies npm's Sigstore provenance for the launcher
+and native package against the bundled Sigstore root. Each must name OpenAI's
+Codex release workflow at the exact version tag and the right package. Both
+GitHub archives must match the signed SHA-512 digests before extraction. The
+runner saves the signed bundles for offline verification on restart. No npm
+lifecycle scripts run. Version and protocol checks run in an isolated home.
+A failed check leaves the prior version active.
 
 Existing unverified current copies are not executed or reported unchanged. They
 are reinstalled through the authenticated path before new managed sessions start.
 Each install keeps its pinned archives (`archives/<target>.tgz`). Before cached
-activation or schema probing, the archives are checked against the pins and every
+activation or schema probing, the archives are checked against the verified digests and every
 installed file against its archive's contents. There is no local signing key.

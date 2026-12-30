@@ -26,7 +26,9 @@ const REQUEST_WAIT_MIN = 60;
 
 // `askerMode`: the asking thread's mode as its card was shown, for the
 // ceiling of the replies (ceilingFor); never sent on.
-export type StartRequest = RunnerRequestInput & { runner: string; askerMode?: PermissionMode };
+// `nested: false`: create_thread's, the user asking for a thread of his own,
+// which isn't put away once finished there (no `passedBack`).
+export type StartRequest = RunnerRequestInput & { runner: string; askerMode?: PermissionMode; nested?: false };
 
 export type RequestAnswer =
   | { status: 'started'; runnerId: string; runnerName: string; threadId: string }
@@ -51,7 +53,9 @@ export type CrossRunnerDeps = {
   createHere: (p: RunnerRequestInput & { startedBy?: { kind: 'thread'; label: string; threadId?: string; why?: string } }) => Promise<{ id: string }>;
   // `startedBy`: the thread it's for, as relay.ts create reads it, so that
   // runner knows a thread started it and not the user.
-  createThere: (runnerId: string, p: RunnerRequestInput & { startedBy: { threadId: string } }) => Promise<{ id: string }>;
+  // `passedBack`: its replies come back here (far-reports.ts), so it can put
+  // itself away there once it's finished.
+  createThere: (runnerId: string, p: RunnerRequestInput & { startedBy: { threadId: string; passedBack?: true } }) => Promise<{ id: string }>;
   // A thread started there for one here, whose replies come back to it
   // (far-reports.ts).
   // `by`: ceilingFor's answer, taken before the thread was asked for.
@@ -64,9 +68,8 @@ export type CrossRunnerDeps = {
   // is on its way doesn't count: the brief was written under it.
   outsideOf?: (threadId: string) => string | undefined;
   // The ceiling for its replies (far-reports.ts, Rec.by), from the starter as
-  // it is when it asks and the mode it asks for: read before the request
-  // goes, so Mike raising the starter while it's on its way doesn't count.
-  ceilingFor?: (starter: string, mode: string | undefined, askerMode?: PermissionMode) => PermissionMode;
+  // it is when it asks: read before the request goes, so Mike raising the starter while it's on its way doesn't count.
+  ceilingFor?: (starter: string, askerMode?: PermissionMode) => PermissionMode;
   // A thread's saved mode here, to check the asker hasn't been lowered
   // below `askerMode` while the request waited (Daybreak finding 222).
   savedMode?: (threadId: string) => PermissionMode | undefined;
@@ -207,16 +210,16 @@ export class CrossRunner {
     const outside = this.deps.outsideOf?.(threadId);
     const backend = this.deps.backend();
     if (!backend) throw other("This runner isn't connected to Threadbear's Convex backend, so it can't reach another runner.");
-    const { runner, askerMode, outside: _said, ...request } = req;
+    const { runner, askerMode, outside: _said, nested, ...request } = req;
     if (backend.ownerKey()) {
       const target = await this.resolve(runner);
       if (!target) throw bad(`No runner called ${runner}. Runners: ${(await this.deps.runners()).map((r) => r.name).join(', ')}.`);
       if (target.self) return undefined;
-      const by = this.deps.ceilingFor?.(threadId, request.permissionMode, askerMode) ?? 'ask';
+      const by = this.deps.ceilingFor?.(threadId, askerMode) ?? 'ask';
       // Lowered while the runners were looked up: nothing starts there.
       // One deleted meanwhile counts as Ask.
       if (askerMode && this.deps.savedMode && raises(ceilingMode(askerMode), ceilingMode(this.deps.savedMode(threadId) ?? 'ask'))) throw new RpcError(ErrorCode.notAllowed, LOWERED_SINCE);
-      const t = await this.deps.createThere(target.id, { ...request, text: startedHeader(threadId, this.deps.self().name) + request.text, startedBy: { threadId }, ...(outside ? { outside } : {}) });
+      const t = await this.deps.createThere(target.id, { ...request, text: startedHeader(threadId, this.deps.self().name) + request.text, startedBy: { threadId, ...(nested === false ? {} : { passedBack: true as const }) }, ...(outside ? { outside } : {}) });
       this.deps.startedThere?.({ threadId: t.id, runnerId: target.id, runnerName: target.name, starter: threadId, by, ...(outside ? { outside } : {}) });
       return `Started thread ${t.id} on ${target.name}. Each reply it ends a turn with comes back here as a message, so it needn't send_message you. Use read_thread to see how it goes.`;
     }

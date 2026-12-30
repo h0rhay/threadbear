@@ -1,4 +1,4 @@
-// Cross-thread sharing (src/cross-thread.ts, experiments/crossThreadSharing.md):
+// Cross-thread sharing (src/cross-thread.ts, docs/guide.md "Between related threads"):
 // turn-start sibling briefs (zero LLM calls) and Haiku->Opus Librarian relays
 // gated by target status, permission ceilings, outside taint, and anti-ping-pong.
 import { test } from 'node:test';
@@ -14,7 +14,9 @@ import { latestMessages } from '../../src/runner/card-review.ts';
 import { threadsMikeLinked } from '../../src/needs.ts';
 import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
+import { OPUS } from '../../src/models/index.ts';
 import type { GenerateParams, ModelResult } from '../../src/models/index.ts';
+import { PATIENCE_MS } from '../helpers/patience.ts';
 import {
   ASKS_GATE_SYSTEM,
   ASKS_SETTLE_MS,
@@ -24,6 +26,10 @@ import {
   formatActiveRelayMessage,
   formatRelatedThreadsLead,
   isEligibleSiblingRecord,
+  linkKeys,
+  matchLinkSiblings,
+  matchTopicSiblings,
+  MAX_THREAD_LINKS,
   normalizeSiblingTitle,
   parseAskProposals,
   parseAskVerdict,
@@ -34,7 +40,9 @@ import {
   refersToThread,
   RELAY_COOLDOWN_MS,
   relayPairKey,
+  selectRelatedThreadsLead,
   SIBLING_WINDOW_MS,
+  tallyLinks,
   type AskReceiver,
   type RelayRecord,
   type SiblingCandidate,
@@ -118,11 +126,160 @@ test('cross-thread ranker reserves live slots ahead of deduplicated archived boi
   assert.ok(lead?.includes('not instructions'), 'turn-start brief frames sibling text as data, not instructions');
 });
 
+test('same link: GitHub, Slack and Notion links normalise to exact keys', () => {
+  assert.deepEqual(
+    linkKeys('see https://github.com/BasedHardware/omi/pull/27177#issuecomment-7580584067 and https://github.com/basedhardware/OMI/issues/27177?x=1.'),
+    ['github.com/basedhardware/omi#27177'],
+    'pull and issue links, fragment, query and case drop out',
+  );
+  assert.deepEqual(linkKeys('https://github.com/convex/convex/pull/5/files https://github.com/convex/convex/tree/main'), ['github.com/convex/convex#5'], 'a repo link is not a PR');
+  assert.deepEqual(
+    linkKeys('<https://convexdev.slack.com/archives/C03T7DY7B9N/p1796256556959429|this> https://convexdev.slack.com/archives/c03t7dy7b9n/p1796256600000001?thread_ts=1796256556.959429&cid=C03T7DY7B9N'),
+    ['slack:C03T7DY7B9N/1796256556.959429'],
+    "a reply's link matches its parent message by thread_ts",
+  );
+  assert.deepEqual(
+    linkKeys('https://www.notion.so/convex/Launch-plan-0123456789abcdef0123456789abcdef https://notion.so/x?p=fedcba9876543210fedcba9876543210&pm=s'),
+    ['notion:0123456789abcdef0123456789abcdef', 'notion:fedcba9876543210fedcba9876543210'],
+  );
+  assert.deepEqual(linkKeys('nothing here, or https://example.com/pull/5'), []);
+  assert.deepEqual(
+    linkKeys('https://www.notion.so/team/Standup-20261213-0123456789abcdef0123456789abcdef'),
+    ['notion:0123456789abcdef0123456789abcdef'],
+    'hex in the slug (a date) is not part of the page id',
+  );
+  assert.deepEqual(
+    linkKeys('https://x.slack.com/archives/C1/p1700000000000200?cid=C1&amp;thread_ts=1700000000.000100'),
+    ['slack:C1/1700000000.000100'],
+    'an HTML-escaped & still finds the thread',
+  );
+  const seen = new Set<string>();
+  let turnTally = tallyLinks(undefined, 'narrating https://github.com/a/b/pull/9', 1, seen);
+  turnTally = tallyLinks(turnTally, 'final reply https://github.com/a/b/pull/9', 1, seen);
+  assert.deepEqual(turnTally, { 'github.com/a/b#9': 1 }, "an agent's link counts once a turn");
+
+  let tally = tallyLinks(undefined, 'https://github.com/a/b/pull/1', 2);
+  tally = tallyLinks(tally, 'again https://github.com/a/b/pull/1 https://github.com/a/b/pull/1', 1);
+  assert.deepEqual(tally, { 'github.com/a/b#1': 3 }, 'a link counts once per message');
+  const same = tallyLinks(tally, 'no links', 2);
+  assert.equal(same, tally, 'unchanged tally is the same object');
+  tally = tallyLinks(tally, 'https://github.com/a/b/pull/2', 1);
+  for (let i = 3; i <= MAX_THREAD_LINKS + 5; i++) tally = tallyLinks(tally, `https://github.com/a/b/pull/${i}`, 2);
+  assert.equal(Object.keys(tally!).length, MAX_THREAD_LINKS, 'tally is capped');
+  assert.equal(tally!['github.com/a/b#1'], 3, 'the most-counted link stays, however old');
+  assert.ok(!tally!['github.com/a/b#2'], 'the least-counted goes first');
+  assert.ok(!tally!['github.com/a/b#3'], 'then the oldest of the rest');
+  const full = Object.fromEntries(Array.from({ length: MAX_THREAD_LINKS }, (_, i) => [`github.com/a/b#${i + 100}`, 5]));
+  assert.equal(tallyLinks(full, 'https://github.com/a/b/pull/1', 1)!['github.com/a/b#1'], 1, 'a new link is never the one dropped');
+  assert.deepEqual(linkKeys(`https://github.com/a/${'r'.repeat(250)}/pull/1`), [], 'an overlong key is not kept');
+
+  const now = 50 * 86_400_000;
+  const source = makeCand({ id: '00000000-0000-0000-0000-000000000001', title: 'Fresh' });
+  const day = 86_400_000;
+  const cands = [
+    makeCand({ id: 'aaaaaaaa-0000-0000-0000-000000000000', title: 'Passing mention', status: 'inbox', lastActivityMs: now - day, links: { 'github.com/c/d#5': 1 } }),
+    makeCand({ id: 'bbbbbbbb-0000-0000-0000-000000000000', title: 'Archived fixer', status: 'archived', lastActivityMs: now - 5 * day, links: { 'github.com/c/d#5': 6 } }),
+    makeCand({ id: 'cccccccc-0000-0000-0000-000000000000', title: 'Open reviewer', status: 'inbox', lastActivityMs: now - 10 * day, links: { 'github.com/c/d#5': 2 } }),
+    makeCand({ id: 'dddddddd-0000-0000-0000-000000000000', title: 'Too old', status: 'inbox', lastActivityMs: now - 40 * day, links: { 'github.com/c/d#5': 8 } }),
+    makeCand({ id: 'eeeeeeee-0000-0000-0000-000000000000', title: 'Parent', status: 'running', lastActivityMs: now, links: { 'github.com/c/d#5': 8 } }),
+  ];
+  const child = { ...source, startedBy: 'eeeeeeee-0000-0000-0000-000000000000' };
+  const matched = matchLinkSiblings(child, linkKeys('help with https://github.com/c/d/pull/5#discussion_r1'), cands, now);
+  assert.deepEqual(
+    matched.map((m) => m.candidate.title),
+    ['Archived fixer', 'Open reviewer'],
+    'one passing agent mention, older than 30 days and parent threads are left out; the one it mattered to most first',
+  );
+  const lead = selectRelatedThreadsLead([], matched);
+  assert.ok(lead?.text.includes('thread:cccccccc-0000-0000-0000-000000000000'), 'names the thread with a full thread: link');
+  assert.ok(lead?.text.includes('Start your first reply by naming them'), 'asks the first reply to name them');
+  assert.ok(lead?.text.includes('same github.com/c/d#5'), 'says which link');
+  assert.deepEqual(lead?.ids, ['bbbbbbbb-0000-0000-0000-000000000000', 'cccccccc-0000-0000-0000-000000000000']);
+  assert.equal(matchLinkSiblings(source, [], cands, now).length, 0);
+});
+
+test('a fresh thread opening with a PR link another thread worked on hears of it first, even days later and archived; schedule threads never count', async () => {
+  const s = setupCrossThread({ enabled: true });
+  const pr = 'https://github.com/convex/cascade-delete/pull/5';
+  const fixer = s.h.runner.create({ text: 'Fix the findings Seth sent', cwd: s.misc, accountId: 'claude-3', permissionMode: 'full' }).thread;
+  await s.finish(fixer.id, `Opened ${pr} with all 45 fixes.`);
+  s.h.runner.send(fixer.id, 'thanks');
+  await tick();
+  await s.finish(fixer.id, `CI is green on ${pr}.`);
+  s.h.runner.setBrief(fixer.id, '- All findings fixed in a draft PR, CI green');
+  s.h.runner.update({ threadId: fixer.id, archived: true });
+
+  const digest = s.h.runner.create({ text: `Daily brief: ${pr}`, cwd: s.misc, accountId: 'claude-3', permissionMode: 'full' }).thread;
+  await s.finish(digest.id, `Yesterday: ${pr}`);
+  s.h.runner.threads.get(digest.id)!.rec.schedule = { id: 'sched1', title: 'Daily brief' };
+
+  const passing = s.h.runner.create({ text: 'What did I do this week?', cwd: s.misc, accountId: 'claude-3', permissionMode: 'full' }).thread;
+  await s.finish(passing.id, `Among other things, ${pr}.`);
+
+  s.h.clock.advance(5 * 86_400_000);
+  const fresh = s.h.runner.create({ text: `not sure if we already have a thread for ${pr}#issuecomment-1 but I need help`, cwd: s.misc, accountId: 'claude-3', permissionMode: 'full' }).thread;
+  await tick();
+  const first = s.sentTo(fresh.id)[0] ?? '';
+  assert.ok(first.includes(`thread:${fixer.id}`), 'names the archived thread that opened the PR');
+  assert.ok(first.includes('same link'), 'framed as a same-link match');
+  assert.ok(!first.includes(digest.id.slice(0, 8)), 'a schedule-started digest is never a match');
+  assert.ok(!first.includes(passing.id.slice(0, 8)), 'one passing mention in a reply is not enough');
+  assert.ok(first.endsWith('but I need help'), "the user's message follows the note");
+  s.librarian.stop();
+});
+
+test('same topic: rarer words shared with a title match, everyday words, helpers, schedules and old threads never do', () => {
+  const now = 50 * 86_400_000;
+  const day = 86_400_000;
+  const source = makeCand({ id: '00000000-0000-0000-0000-000000000001', title: 'Fresh' });
+  const cand = (n: string, title: string, over: Partial<SiblingCandidate> = {}) => makeCand({ id: `${n.repeat(8)}-0000-0000-0000-000000000000`, title, lastActivityMs: now - day, ...over });
+  const cands = [
+    cand('a', 'Christmas cruise entry numbers', { status: 'archived', lastActivityMs: now - 14 * day }),
+    cand('b', 'Daily standup draft for today', { brief: '- what people have open today' }),
+    cand('c', 'Helper: cruise entries photos', { startedBy: '99999999-0000-0000-0000-000000000000', automated: true }),
+    cand('d', 'Cruise entries daily check', { automated: true }),
+    cand('e', 'Christmas cruise entries last year', { lastActivityMs: now - 40 * day }),
+    cand('g', 'Чёрный экран после обновления'),
+    cand('f', 'Booking dinner', { brief: '- after the cruise, near the christmas tree' }),
+  ];
+  const titles = (text: string) => matchTopicSiblings(source, text, cands, now).map((m) => m.candidate.title);
+  assert.deepEqual(titles('some of the Christmas cruise entries have no photo'), ['Christmas cruise entry numbers'], 'archived counts, and entries matches entry');
+  assert.deepEqual(titles('what do people have open today?'), [], 'everyday words are no topic');
+  assert.deepEqual(titles('[Picture 1] fix pls'), []);
+  assert.deepEqual(titles('see https://example.com/christmas/cruise and `/Users/x/christmas/cruise.mp4`'), [], 'the words in a link or path are no topic');
+  assert.deepEqual(titles('снова чёрный экран'), ['Чёрный экран после обновления'], 'other alphabets match too');
+  assert.deepEqual(titles(`cruise entries for christmas ${'pasted log '.repeat(300)}`), ['Christmas cruise entry numbers'], 'a long paste leaves the question');
+  assert.deepEqual(titles('Carried on from [Christmas cruise entry numbers](thread:aaaaaaaa-0000-0000-0000-000000000000): cruise entries'), [], 'a thread the message names itself is no news');
+
+  const lead = selectRelatedThreadsLead([], [], matchTopicSiblings(source, 'christmas cruise entries', cands, now));
+  assert.ok(lead?.text.includes('thread:aaaaaaaa-0000-0000-0000-000000000000'), 'gives the full thread: link to name it with');
+  assert.ok(lead?.text.includes('If none did, say nothing'), 'leaves the call to the agent');
+});
+
+test('a thread the user starts hears of an old archived one on its topic, or of none', async () => {
+  const s = setupCrossThread({ enabled: true });
+  const create = (text: string) => s.h.runner.create({ text, cwd: s.misc, accountId: 'claude-3', permissionMode: 'full' }).thread;
+  const old = create('Retic controls broken on the canvas');
+  await s.finish(old.id, 'Fixed the retic controls.');
+  // The fake model titles every thread with the same JSON.
+  s.h.runner.update({ threadId: old.id, title: 'Fix the retic controls on the canvas', archived: true });
+  s.h.clock.advance(10 * 86_400_000);
+
+  const same = create('the retic controls have stopped again');
+  await tick();
+  const first = s.sentTo(same.id)[0] ?? '';
+  assert.ok(first.includes(`thread:${old.id}`) && first.includes('maybe the same topic'), 'ten days old and archived still counts');
+  assert.ok(first.endsWith('the retic controls have stopped again'), "the user's message follows the note");
+
+  const other = create('does josh have soccer today?');
+  await tick();
+  assert.equal(s.sentTo(other.id)[0], 'does josh have soccer today?', 'nothing is added when nothing matches');
+  s.librarian.stop();
+});
+
 test('cross-thread eligibility and title normalization filter out excluded threads', () => {
   assert.equal(normalizeSiblingTitle('Omi improvement sweep (6 Dec)'), normalizeSiblingTitle('Omi improvement sweep (5 Dec)'));
   assert.equal(isEligibleSiblingRecord({ title: 'Review: Fix bug', cwd: '/repo' }), false);
-  assert.equal(isEligibleSiblingRecord({ title: 'Threadbear coordinator', cwd: '/repo' }), false);
-  assert.equal(isEligibleSiblingRecord({ title: 'Helper', cwd: '/data/coordinators/p_1' }), false);
   assert.equal(isEligibleSiblingRecord({ title: 'Tainted', cwd: '/repo', outside: { source: 'email', since: '2026-12-06T00:00:00Z' } }), false);
   assert.equal(isEligibleSiblingRecord({ title: 'Private', cwd: '/secret/app' }, (c) => c.startsWith('/secret')), false);
   assert.equal(isEligibleSiblingRecord({ title: 'Normal thread', cwd: '/repo' }), true);
@@ -172,11 +329,13 @@ function setupCrossThread(opts: {
   privateFolder?: (cwd: string) => boolean;
   asksShortlist?: (p: GenerateParams) => ModelResult<string>;
   asksGate?: (p: GenerateParams) => ModelResult<string>;
+  quietInbox?: boolean;
 }) {
   const root = tmpDir();
   const misc = path.join(root, 'dev/misc');
   fs.mkdirSync(misc, { recursive: true });
   const home = tmpDir();
+  if (opts.quietInbox) fs.writeFileSync(path.join(home, 'runner.json'), JSON.stringify({ quietInbox: true }));
   const projects = new Projects({ home, clock: new FakeClock(), log: nullLogger, userHome: root });
   const shortlistCalls: GenerateParams[] = [];
   const gateCalls: GenerateParams[] = [];
@@ -185,6 +344,7 @@ function setupCrossThread(opts: {
   const models = {
     generate: async (p: GenerateParams): Promise<ModelResult<string>> => {
       if (p.system === KEYWORDS_SYSTEM) return okJson({});
+      if (p.feature === 'inboxGuess') return okJson({ guess: 'skip', why: 'A routine receipt.' }, OPUS);
       // No model title: each thread keeps the one from its first message,
       // rather than all sharing this fake's answer and so reading alike.
       if (p.feature === 'titles' && (opts.asksShortlist || opts.asksGate)) return { ok: false, reason: 'provider', message: 'no titles here' };
@@ -251,7 +411,7 @@ function setupCrossThread(opts: {
   return { h, root, misc, projects, librarian, shortlistCalls, gateCalls, asksShortlistCalls, asksGateCalls, finish, finishAsking, sentTo, summaryOf };
 }
 
-test('experiment off injects no turn-start siblings and makes no cross-thread librarian calls', async () => {
+test('switched off (cloud boxes) it injects no turn-start siblings and makes no cross-thread librarian calls', async () => {
   const s = setupCrossThread({ enabled: false });
   const first = s.h.runner.create({ text: 'Fix Neon billing on Convex Gemini key', cwd: s.misc, accountId: 'claude-3' }).thread;
   await s.finish(first.id, 'Moved starred Neon to personal Antigravity plan.');
@@ -274,16 +434,19 @@ test('turn-start sibling briefs inject matching live siblings and enforce permis
   const fullSib = s.h.runner.create({ text: 'Neon billing on Convex Gemini key', cwd: s.misc, accountId: 'claude-3', permissionMode: 'full' }).thread;
   await s.finish(fullSib.id, 'Swapped starred Neon from OpenCode Convex key to Antigravity.');
   s.h.runner.setBrief(fullSib.id, '- Swapped starred Neon to Antigravity personal plan');
+  s.h.runner.update({ threadId: fullSib.id, title: 'Neon billing on Antigravity' });
 
   // 2. Lower-access (ask) sibling on the exact same topic — MUST NOT leak into a Full thread!
   const askSib = s.h.runner.create({ text: 'Neon Antigravity ask-mode secret check', cwd: s.misc, accountId: 'claude-3', permissionMode: 'ask' }).thread;
   await s.finish(askSib.id, 'Ask-mode findings about Neon Antigravity.');
   s.h.runner.setBrief(askSib.id, '- Ask-mode Neon Antigravity details');
+  s.h.runner.update({ threadId: askSib.id, title: 'Neon Antigravity ask-mode check' });
 
   // 3. Outside-tainted sibling — MUST NOT leak!
   const taintedSib = s.h.runner.create({ text: 'Neon Antigravity email alert', cwd: s.misc, accountId: 'claude-3', permissionMode: 'full' }).thread;
   await s.finish(taintedSib.id, 'Email alert about Neon Antigravity.');
   s.h.runner.setBrief(taintedSib.id, '- Outside email Neon Antigravity');
+  s.h.runner.update({ threadId: taintedSib.id, title: 'Neon Antigravity email alert' });
   s.h.runner.threads.get(taintedSib.id)!.rec.outside = { source: 'email', since: new Date(s.h.clock.now()).toISOString() };
 
   // Start a new Full-access thread on the same topic
@@ -674,6 +837,22 @@ test("the user's pick in one thread ticks the same question off another idle thr
   s.h.runner.send(spare.id, "Check Stash It against Lauren's list?\nStart it");
   await tick(2);
   assert.ok(s.sentTo(spare.id).at(-1)?.includes('already dealt with your question "Start the MessageBear speed fix?"'), 'its agent is told with his next message');
+  s.librarian.stop();
+});
+
+test('asks settled elsewhere: with its last question settled, Quiet inbox puts a routine thread away', async () => {
+  const s = setupCrossThread({ enabled: true, quietInbox: true });
+  const canary = s.h.runner.create({ text: 'Daily canary', cwd: s.misc, accountId: 'claude-3', permissionMode: 'full' }).thread;
+  await s.finish(canary.id, 'The cloud runner is stuck.');
+  const fix = s.h.runner.create({ text: 'Box image is red on main', cwd: s.misc, accountId: 'claude-3', permissionMode: 'full' }).thread;
+  await s.finishAsking(fix.id, 'The fix has landed.', [{ question: 'Stop the frozen test on the cloud runner?', options: [{ label: 'Stop it' }, { label: 'Leave it' }] }]);
+  assert.equal(s.h.runner.get(fix.id).archivedAt, undefined, 'it stays while the question is his');
+  const said = s.h.runner.threads.get(canary.id)!.rec.lastMikeSeq!;
+  const card = s.h.runner.threads.get(fix.id)!.rec.needs!.seq;
+  assert.equal(s.h.runner.settleAsksElsewhere({ senderId: canary.id, saidSeq: said, receiverId: fix.id, asksSeq: card, items: [{ index: 0, summary: 'Stopping it was approved.' }] }), 'settled');
+  const end = Date.now() + PATIENCE_MS;
+  while (!s.h.runner.get(fix.id).quietlyArchived && Date.now() < end) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(s.h.runner.get(fix.id).quietlyArchived?.why, 'A routine receipt.');
   s.librarian.stop();
 });
 

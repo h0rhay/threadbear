@@ -18,7 +18,6 @@ use crate::style::{self, px};
 use crate::tips::Tip as _;
 use crate::{call, now_ms};
 use gpui_kit::base::TextViewState;
-use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _, StyledExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -26,9 +25,32 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 use threadbear_core::inbox::{ago, parse_ms, ThreadSummary};
+use threadbear_core::pr_activity::BodyBlock;
 use threadbear_core::pull_requests::{
     self as rules, CachedPr, CheckState, MergeMethod, PrFiles, PrRef, PrState, PrTab, PrView,
 };
+use threadbear_core::thread_mentions::KnownPr;
+use threadbear_dock::DockModel;
+
+mod activity;
+mod body;
+mod code;
+mod dock;
+mod drafting;
+#[cfg(feature = "automation")]
+mod drive;
+mod entry;
+mod heading;
+mod kept;
+mod parts;
+mod pictures;
+mod reply;
+mod reply_state;
+mod select;
+
+pub(crate) use dock::own_keys;
+pub(crate) use entry::EntryAct;
+pub(crate) use heading::ListAct;
 
 /// The tip on a PR's buttons while the copy kept from an earlier run is
 /// read again.
@@ -51,11 +73,27 @@ pub(crate) struct PrUi {
     /// spinning, with every action button holding off until it lands.
     pub(crate) busy: Option<&'static str>,
     pub(crate) error: Option<String>,
+    /// The error's about a comment, so it shows over the reply box.
+    error_at_box: bool,
     /// Read again after an action or Refresh, with the old one still showing.
     refreshing: bool,
-    body: Option<(String, Entity<TextViewState>)>,
-    notes: HashMap<usize, (String, Entity<TextViewState>)>,
-    comment: Option<Entity<TextareaState>>,
+    /// Markdown views by what they draw (the description's blocks, an
+    /// entry's), each made again only when its words change, and only once
+    /// it shows: a folded bot's entry has none.
+    notes: HashMap<String, (String, Entity<TextViewState>)>,
+    /// Words split into blocks (`split_body_blocks`) and bots' one-line
+    /// summaries, by the same keys, kept until the words change.
+    blocks: HashMap<String, (String, Arc<Vec<BodyBlock>>)>,
+    summaries: HashMap<String, (String, SharedString)>,
+    /// Folded Activity rows and `<details>` blocks clicked open, by a key
+    /// that holds across a refresh (`activity_key`).
+    flipped: std::collections::HashSet<String>,
+    /// What Activity shows, till he leaves the PR.
+    filter: threadbear_core::pr_code::ActivityFilter,
+    /// Threads on lines of code whose Resolve is spinning.
+    resolving: std::collections::HashSet<String>,
+    /// The reply box and what's kept with it (pr_view/reply.rs).
+    reply: reply_state::ReplyUi,
     /// Diff files folded shut, by path.
     folded: std::collections::HashSet<String>,
     scroll: ScrollHandle,
@@ -75,7 +113,11 @@ pub(crate) struct PrPanes {
     /// Each PR link's state, for its colour in Highlights' Links, and the
     /// links already asked about (`github.prStates`).
     states: HashMap<String, PrState>,
-    asked: std::collections::HashSet<String>,
+    /// Each PR link's title, from the same answer, for its pill in a reply
+    /// and a link with no title of its own (`pr_link_title`).
+    titles: HashMap<String, String>,
+    /// When each was last asked about.
+    asked: HashMap<String, i64>,
     /// Each PR's status for Highlights' Pull requests, with when it came, and
     /// the PRs being asked about.
     status: HashMap<String, (rules::PrStatus, i64)>,
@@ -92,9 +134,27 @@ pub(crate) struct PrPanes {
     /// When each PR showing was read from GitHub, for reading it again
     /// behind it once that's a while ago (`rules::PR_FRESH_MS`).
     read_at: HashMap<String, i64>,
+    /// How many reads of PRs have begun, and by PR the first whose answer
+    /// still counts: one begun before that is older than what's showing.
+    reads_begun: u64,
+    first_read: HashMap<String, u64>,
     /// The PRs showing as the cache kept them from an earlier run, until
     /// GitHub's answer replaces them: their buttons wait for that.
     from_cache: std::collections::HashSet<String>,
+    /// The text styles PR words are drawn in (as a reply's, and small
+    /// print's), built once per look: a new one each frame would have the
+    /// kit lay every view out again.
+    text_styles: Option<(style::ReadingStyleKey, body::TextStyles)>,
+    /// The reply boxes' file, read the first time it's wanted: the order of
+    /// Activity, what drafts read, last looks and unsent comments.
+    kept: Option<threadbear_core::pr_reply::KeptReplies>,
+    keep_soon: Option<Task<()>>,
+    /// The last write of it failed, and it's been said.
+    keep_failed: bool,
+    /// A press in a PR's words, and the bar over what it selected
+    /// (pr_view/select.rs).
+    press: Option<select::Press>,
+    bar: Option<select::Bar>,
     /// The PR the pane drew last, for a script's click to scroll to a
     /// button below its bottom.
     #[cfg(feature = "automation")]
@@ -126,13 +186,19 @@ impl PrPanes {
                             crate::rows::diff::diff_highlight_stats(&format!("pr-diff-{url}-{i}"));
                         (syn + s.syntax_lines, word + s.word_diff_lines)
                     });
-                json!({ "title": pr.title, "state": pr.state.words(), "status": rules::status_words(pr), "checks": checks, "failed": failed, "files": pr.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>(), "filesLater": pr.files_later, "activity": pr.activity.iter().map(|a| a.body.clone()).collect::<Vec<_>>(), "canMerge": pr.can_merge, "fromCache": self.from_cache.contains(url), "diffHighlights": { "syntaxLines": syntax_lines, "wordDiffLines": word_diff_lines } })
+                json!({ "title": pr.title, "state": pr.state.words(), "status": rules::status_words(pr), "checks": checks, "failed": failed, "files": pr.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>(), "filesLater": pr.files_later, "activity": drive::describe_words(pr, ui), "activityRows": drive::describe_rows(self, pr, ui), "reply": drive::describe_reply(self, ui), "sort": self.sort().id(), "filter": ui.map(|u| u.filter.id()), "newLine": drive::describe_new_line(self, pr, ui), "folds": activity::describe_folds(pr, ui), "canMerge": pr.can_merge, "fromCache": self.from_cache.contains(url), "diffHighlights": { "syntaxLines": syntax_lines, "wordDiffLines": word_diff_lines } })
             }
             Some(PrLoad::Failed(e)) => json!({ "error": e }),
             _ => json!("loading"),
         };
         json!({ "url": url, "pr": load, "tab": ui.map(|u| u.tab.title()), "busy": ui.and_then(|u| u.busy), "error": ui.and_then(|u| u.error.clone()) })
     }
+}
+
+/// Just under a click, for its menu.
+fn under(e: &ClickEvent) -> Point<Pixels> {
+    let at = e.position();
+    point(at.x, at.y + px(12.))
 }
 
 /// The canonical URL of a PR link, if it's one that opens here.
@@ -156,12 +222,30 @@ impl SidePane {
         }
     }
 
-    /// The PR's title once loaded, for the dock tab's tooltip.
+    /// The PR's title, from its full read if ready else from
+    /// `github.prStates`: for the dock tab's tooltip and its pill in a reply.
     pub(crate) fn pr_title(&self, url: &str) -> Option<String> {
         match self.prs.loads.get(url) {
             Some(PrLoad::Ready(pr)) => Some(pr.title.clone()),
-            _ => None,
+            _ => self.prs.titles.get(url).cloned(),
         }
+    }
+
+    /// What GitHub calls the PR a link goes to, for a link whose own `title`
+    /// only says which PR it is (`rules::only_names_pr`). None for any other
+    /// link, and until GitHub has said (`ask_pr_states`): the link shows as
+    /// it is then. Only ever drawn: it's somebody else's words, so it's never
+    /// saved as the link's title, where agents and the librarian read it.
+    pub(crate) fn pr_link_title(&self, title: &str, url: &str) -> Option<String> {
+        if !rules::only_names_pr(title, url) {
+            return None;
+        }
+        let url = pr_url(url)?;
+        let status = self.prs.status.get(&url).map(|(s, _)| s.title.clone());
+        status
+            .filter(|t| !t.is_empty())
+            .or_else(|| self.pr_title(&url))
+            .filter(|t| !t.is_empty())
     }
 
     pub(crate) fn pr_refreshing(&self, url: &str) -> bool {
@@ -236,6 +320,9 @@ impl SidePane {
             }
         }
         self.prs.early_files.remove(url);
+        let began = now_ms();
+        self.prs.reads_begun += 1;
+        let read = self.prs.reads_begun;
         let (client, url) = (self.client.clone(), url.to_owned());
         cx.spawn({
             let (client, url) = (client.clone(), url.clone());
@@ -249,6 +336,10 @@ impl SidePane {
         cx.spawn(async move |this, cx| {
             let res = call(client, "github.pr", json!({ "url": url, "files": false })).await;
             this.update(cx, |this, cx| {
+                // A later one is in, or on its way.
+                if this.prs.first_read.get(&url).is_some_and(|n| read < *n) {
+                    return;
+                }
                 let load = match res {
                     Ok(v) => match serde_json::from_value::<PrView>(v) {
                         Ok(mut pr) => {
@@ -264,6 +355,9 @@ impl SidePane {
                                     pr = pr.keeping_files_of(before);
                                 }
                             }
+                            if let Some(before) = this.prs.ready(&url) {
+                                pr = pr.keeping_lines_of(before);
+                            }
                             PrLoad::Ready(Arc::new(pr))
                         }
                         Err(e) => PrLoad::Failed(format!("Couldn't read the PR: {e}")),
@@ -278,11 +372,18 @@ impl SidePane {
                 let ui = this.prs.ui.entry(url.clone()).or_default();
                 ui.refreshing = false;
                 match (load, this.prs.loads.get(&url)) {
-                    (PrLoad::Failed(e), Some(PrLoad::Ready(_))) => ui.error = Some(e),
+                    // Why a comment didn't go says more than this does.
+                    (PrLoad::Failed(_), Some(PrLoad::Ready(_)))
+                        if ui.error_at_box && ui.error.is_some() => {}
+                    (PrLoad::Failed(e), Some(PrLoad::Ready(_))) => {
+                        (ui.error, ui.error_at_box) = (Some(e), false)
+                    }
                     (load, _) => {
-                        if matches!(load, PrLoad::Ready(_)) {
+                        if let PrLoad::Ready(pr) = &load {
                             this.prs.read_at.insert(url.clone(), now_ms());
+                            this.prs.first_read.insert(url.clone(), read);
                             this.prs.from_cache.remove(&url);
+                            this.drop_posted(&url, pr, began);
                         }
                         this.prs.loads.insert(url.clone(), load);
                         this.keep_pr(&url, cx);
@@ -384,15 +485,22 @@ impl SidePane {
         self.prs.states.get(&url).copied()
     }
 
-    /// Asks the runner once for the states of the links in `urls` it hasn't
-    /// been asked about, in one `github.prStates`. The answer redraws every
-    /// window, as the marks in replies are drawn from it too.
+    /// Asks the runner for the states of the links in `urls` it doesn't know,
+    /// in one `github.prStates`. One GitHub didn't give (offline, `gh`
+    /// signed out, someone else's private repo) is asked about again only
+    /// after `rules::PR_ASK_AGAIN_MS`. The answer redraws every window, as the
+    /// marks in replies are drawn from it too.
     pub(crate) fn ask_pr_states(&mut self, urls: &[String], cx: &mut Context<Self>) {
-        let new: Vec<String> = urls
-            .iter()
-            .filter_map(|u| pr_url(u))
-            .filter(|u| !self.prs.states.contains_key(u) && self.prs.asked.insert(u.clone()))
-            .collect();
+        let now = now_ms();
+        let mut new: Vec<String> = Vec::new();
+        for url in urls.iter().filter_map(|u| pr_url(u)) {
+            let lately = |at: &i64| now - at < rules::PR_ASK_AGAIN_MS;
+            if self.prs.states.contains_key(&url) || self.prs.asked.get(&url).is_some_and(lately) {
+                continue;
+            }
+            self.prs.asked.insert(url.clone(), now);
+            new.push(url);
+        }
         if new.is_empty() {
             return;
         }
@@ -405,6 +513,9 @@ impl SidePane {
                 for url in &new {
                     if let Some(s) = v["states"][url].as_str().and_then(PrState::parse) {
                         this.prs.states.insert(url.clone(), s);
+                    }
+                    if let Some(title) = v["titles"][url].as_str() {
+                        this.prs.titles.insert(url.clone(), title.to_owned());
                     }
                 }
                 cx.refresh_windows();
@@ -498,6 +609,95 @@ impl SidePane {
             .collect()
     }
 
+    /// Asks for the titles and states of the PRs a thread links to, for the
+    /// # menu (thread_palette.rs).
+    pub(crate) fn ask_thread_prs(
+        &mut self,
+        thread: Option<&str>,
+        linked: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        let mut seen = std::collections::HashSet::new();
+        let urls: Vec<String> = thread
+            .into_iter()
+            .flat_map(|t| self.thread_pr_links(t))
+            .map(|r| r.url())
+            .chain(linked.iter().cloned())
+            .filter(|u| seen.insert(u.clone()))
+            .take(rules::PR_STATUS_MAX)
+            .collect();
+        self.pr_statuses(&urls, cx);
+    }
+
+    fn thread_pr_links<'a>(&'a self, thread: &str) -> impl Iterator<Item = PrRef> + 'a {
+        self.highlights
+            .get(thread)
+            .into_iter()
+            .flat_map(|h| &h.highlights)
+            .filter_map(|h| PrRef::parse(h.url.as_deref()?))
+    }
+
+    /// The PRs the app knows of, once each: the ones `thread` links to
+    /// (`linked` too, from its messages), newest first, then those of other threads opened and any read or
+    /// listed (`listed`) since, highest number first.
+    pub(crate) fn known_prs(
+        &self,
+        thread: Option<&str>,
+        linked: &[String],
+        listed: &[&rules::RepoPr],
+    ) -> Vec<KnownPr> {
+        let here: Vec<PrRef> = thread
+            .into_iter()
+            .flat_map(|t| self.thread_pr_links(t))
+            .chain(linked.iter().filter_map(|u| PrRef::parse(u)))
+            .collect();
+        let mut rest: Vec<PrRef> = self
+            .highlights
+            .keys()
+            .flat_map(|t| self.thread_pr_links(t))
+            .chain(self.prs.loads.keys().filter_map(|u| PrRef::parse(u)))
+            .chain(listed.iter().filter_map(|p| PrRef::parse(&p.url)))
+            .collect();
+        rest.sort_by(|a, b| (b.number, &a.owner, &a.repo).cmp(&(a.number, &b.owner, &b.repo)));
+        let own = here.len();
+        let mut seen = std::collections::HashSet::new();
+        here.into_iter()
+            .chain(rest)
+            .enumerate()
+            // GitHub reads Acme/App and acme/app as one.
+            .filter(|(_, pr)| seen.insert(pr.url().to_lowercase()))
+            .map(|(i, pr)| {
+                let url = pr.url();
+                let status = self.prs.status.get(&url).map(|(s, _)| s);
+                let read = match self.prs.loads.get(&url) {
+                    Some(PrLoad::Ready(pr)) => Some(pr),
+                    _ => None,
+                };
+                let row = listed.iter().find(|p| p.url.eq_ignore_ascii_case(&url));
+                KnownPr {
+                    title: [
+                        status.map(|s| &s.title),
+                        read.map(|r| &r.title),
+                        // What its pill in a reply says (pr_pills.rs).
+                        self.prs.titles.get(&url),
+                        row.map(|r| &r.title),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .find(|t| !t.is_empty())
+                    .cloned(),
+                    state: status
+                        .map(|s| s.state)
+                        .or(read.map(|r| r.state))
+                        .or_else(|| self.prs.states.get(&url).copied())
+                        .or(row.map(|r| r.state)),
+                    here: i < own,
+                    pr,
+                }
+            })
+            .collect()
+    }
+
     /// A PR's status as last heard, asking nothing (the specs' dump).
     #[cfg(feature = "automation")]
     pub(crate) fn pr_status_heard(&self, url: &str) -> Option<rules::PrStatus> {
@@ -511,6 +711,35 @@ impl SidePane {
             Some(on) => (on, true),
             None => (watched, false),
         }
+    }
+
+    /// The auto-fix wand of the PR's own tab: the thread beside it, and the
+    /// wand as its Highlights row shows it (on, still switching). None when
+    /// that thread's Highlights has no row for the PR (a tab kept open across
+    /// threads, a project's list), so there's one place a wand is turned off,
+    /// and none for another machine's thread or a PR that's merged or closed.
+    pub(crate) fn pr_tab_watch(
+        &self,
+        url: &str,
+        thread: Option<ThreadSummary>,
+    ) -> Option<(String, bool, bool)> {
+        let open = matches!(self.prs.loads.get(url), Some(PrLoad::Ready(pr)) if matches!(pr.state, PrState::Open | PrState::Draft));
+        if !open {
+            return None;
+        }
+        let url = pr_url(url)?;
+        let thread = thread.filter(|t| !t.is_remote())?;
+        let row = self
+            .highlights
+            .get(&thread.id)?
+            .highlights
+            .iter()
+            .find(|h| {
+                h.kind == threadbear_core::highlights::HighlightKind::Pr
+                    && h.url.as_deref().and_then(pr_url).as_deref() == Some(url.as_str())
+            })?;
+        let (on, pending) = self.pr_watch_shown(&url, row.watched);
+        Some((thread.id, on, pending))
     }
 
     /// The wand pressed: the runner watches the PR for this thread, or stops
@@ -586,8 +815,8 @@ impl SidePane {
             return;
         }
         ui.busy = Some(key);
-        ui.error = None;
-        let comment = ui.comment.clone();
+        (ui.error, ui.error_at_box) = (None, false);
+        let sent = params["body"].as_str().map(str::to_owned);
         let mut params = params;
         params["url"] = json!(url);
         let url = url.to_owned();
@@ -595,7 +824,7 @@ impl SidePane {
         crate::activity::menu_chosen(Some(format!("PR > {key}")), None);
         cx.spawn_in(window, async move |this, cx| {
             let res = going.await;
-            this.update_in(cx, |this, window, cx| {
+            this.update(cx, |this, cx| {
                 // Highlights' status asks again on its next draw.
                 this.prs.status.remove(&url);
                 let ui = this.prs.ui.entry(url.clone()).or_default();
@@ -603,10 +832,8 @@ impl SidePane {
                 match res {
                     Ok(_) => {
                         // What was typed went with it: the box empties.
-                        if matches!(key, "comment" | "approve" | "requestChanges") {
-                            if let Some(c) = comment {
-                                c.update(cx, |s, cx| s.set_value("", window, cx));
-                            }
+                        if let Some(sent) = sent {
+                            this.review_sent(&url, &sent, cx);
                         }
                         this.load_pr(&url, cx);
                     }
@@ -692,11 +919,24 @@ impl SidePane {
         }
         let ui_tab = self.prs.ui[url].tab;
         let scroll = self.prs.ui[url].scroll.clone();
+        self.look_at_pr(url);
         let body = match ui_tab {
-            PrTab::Overview => self.pr_overview(&cwd, url, &pr, p, window, cx),
+            PrTab::Overview => self.pr_overview(&cwd, url, &pr, p, cx),
             PrTab::Diff => self.pr_diff(url, &pr, p, cx),
             PrTab::Checks => pr_checks(&pr, p, cx),
         };
+        // The reply box stays in view under Overview, whatever's scrolled
+        // to (Mike's pick of three places for it, 22 Dec 2026).
+        let dock = (ui_tab == PrTab::Overview).then(|| {
+            let place = parts::Place {
+                cwd: &cwd,
+                url,
+                p,
+                now: now_ms(),
+            };
+            self.reply_dock(place, &pr, window, cx)
+        });
+        let bar = self.selection_bar(url, window, cx);
         let menu = self
             .menu
             .as_ref()
@@ -716,6 +956,10 @@ impl SidePane {
                     .track_scroll(&scroll)
                     .child(v_flex().px(px(18.)).pt(px(4.)).pb(px(24.)).child(body)),
             )
+            .children(dock)
+            .child(self.reply_height(url, cx))
+            .child(select::watch(cx.weak_entity(), url.to_owned()))
+            .children(bar)
             .when_some(menu, |s, (position, view)| {
                 s.child(
                     deferred(
@@ -786,7 +1030,11 @@ impl SidePane {
                 })),
             );
         }
-        let mut right = h_flex().gap(px(6.)).items_center();
+        // Wrapping, so a narrow pane puts Merge under the others, not off its edge.
+        let mut right = h_flex().flex_wrap().gap(px(6.)).items_center();
+        if let Some((_, on, pending)) = self.pr_tab_watch(url, self.thread(cx)) {
+            right = right.child(self.auto_fix_button(url, on, pending, p, cx));
+        }
         if pr.can_merge {
             let review_url = url.to_owned();
             right = right.child(self.menu_button(
@@ -870,6 +1118,161 @@ impl SidePane {
                         )),
                 )
             })
+    }
+
+    /// Auto-fix, the wand of the PR's row in Highlights, saying which way it
+    /// is: green and "on", or plain and "off" (Mike took a plain "Auto-fix"
+    /// for on, 11 Dec 2026). It opens a menu, as Merge does: on or off for
+    /// this PR, and the default for PRs a thread opens. Faint, and taking no
+    /// clicks, while the runner answers.
+    fn auto_fix_button(
+        &self,
+        url: &str,
+        on: bool,
+        pending: bool,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (fill, text) = if on {
+            (
+                Hsla {
+                    a: 0.16,
+                    ..style::tick_green(cx)
+                },
+                style::added_text(cx),
+            )
+        } else {
+            (style::button_fill(cx), p.fg)
+        };
+        let mut b = div()
+            .id("pr-auto-fix")
+            .h(px(24.))
+            .px(px(10.))
+            .gap(px(5.))
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .bg(fill)
+            .text_size(px(style::size::LABEL))
+            .text_color(text)
+            .font_medium()
+            .child(icon("wand.and.stars", 12., text))
+            .child(if on { "Auto-fix on" } else { "Auto-fix off" })
+            .child(icon("chevron.down", 9., text));
+        if pending {
+            b = b.opacity(0.6);
+        } else {
+            b = b.cursor_pointer();
+        }
+        let url = url.to_owned();
+        tipped(b, auto_fix_tip(on, pending).to_owned()).on_click(cx.listener(
+            move |this, e: &ClickEvent, window, cx| {
+                if pending {
+                    return;
+                }
+                let at = e.position();
+                let items = this.auto_fix_menu(&url, cx);
+                this.open_pr_menu(&url, items, point(at.x, at.y + px(14.)), window, cx);
+            },
+        ))
+    }
+
+    /// The Auto-fix button's menu: on or off for this PR, with a tick on
+    /// which it is, then the default for PRs a thread opens, set from the
+    /// same menu (AGENTS.md's rule for menus with a default; the runner's
+    /// `prAutoFix`, left out for a runner that doesn't say).
+    pub(crate) fn auto_fix_menu(&self, url: &str, cx: &App) -> Vec<crate::highlights::MenuItem> {
+        use crate::highlights::{MenuAction, MenuItem};
+        let Some((thread_id, on, _)) = self.pr_tab_watch(url, self.thread(cx)) else {
+            return vec![];
+        };
+        let pick = |title: &str, to: bool| MenuItem {
+            title: title.to_owned(),
+            symbol: Some("wand.and.stars"),
+            action: Some(MenuAction::PrAutoFix {
+                url: url.to_owned(),
+                thread_id: thread_id.clone(),
+                on: to,
+            }),
+            checked: on == to,
+            children: vec![],
+            chrome_window: None,
+        };
+        let mut items = vec![
+            pick(AUTO_FIX_ON, true),
+            pick("Off for this pull request", false),
+        ];
+        let default = self.app.upgrade().and_then(|app| {
+            app.read(cx)
+                .runner_settings_state
+                .displayed()
+                .and_then(|s| s["prAutoFix"].as_bool())
+        });
+        if let Some(default) = default {
+            let choice = |title: &str, to: bool| MenuItem {
+                title: title.to_owned(),
+                symbol: Some("star"),
+                action: Some(MenuAction::PrAutoFixDefault { on: to }),
+                checked: default == to,
+                children: vec![],
+                chrome_window: None,
+            };
+            items.push(MenuItem::separator());
+            items.push(MenuItem::submenu(
+                "Default",
+                "star",
+                vec![
+                    choice("On for pull requests a thread opens", true),
+                    choice("Off unless I turn it on", false),
+                    MenuItem::separator(),
+                    // Which repos that's in: your own, and the ones named
+                    // in Settings > Code review > Pull requests.
+                    MenuItem::action("Choose repos…", "gearshape", MenuAction::PrAutoFixRepos),
+                ],
+            ));
+        }
+        items
+    }
+
+    /// The specs' way into the Auto-fix menu of the PR on show: what it
+    /// offers (a tick before what's picked), or with `click` one of its
+    /// items chosen, the Default's among them.
+    #[cfg(feature = "automation")]
+    pub(crate) fn auto_fix_command(
+        &mut self,
+        click: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        let url = self.prs.shown.clone().ok_or("no PR is showing")?;
+        let offers: Vec<crate::highlights::MenuItem> = self
+            .auto_fix_menu(&url, cx)
+            .into_iter()
+            .flat_map(|item| {
+                if item.children.is_empty() {
+                    vec![item]
+                } else {
+                    item.children
+                }
+            })
+            .filter(|item| item.action.is_some())
+            .collect();
+        let Some(click) = click else {
+            let lines: Vec<String> = offers
+                .iter()
+                .map(|i| format!("{}{}", if i.checked { "✓ " } else { "" }, i.title))
+                .collect();
+            return Ok(format!("ok {}", lines.join(" | ")));
+        };
+        let action = offers
+            .into_iter()
+            .find(|i| i.title == click)
+            .and_then(|i| i.action)
+            .ok_or_else(|| format!("the Auto-fix menu has no {click:?}"))?;
+        let thread = self.thread(cx).ok_or("no thread is open")?;
+        self.menu = None;
+        self.run_menu_action(action, &thread, window, cx);
+        Ok("ok".into())
     }
 
     /// Ready for review on a draft, in Merge's fill as it's what moves the
@@ -1020,6 +1423,7 @@ impl SidePane {
                 }),
                 checked: Some(*m) == starred,
                 children: vec![],
+                chrome_window: None,
             })
             .collect();
         items.push(crate::highlights::MenuItem::submenu(
@@ -1036,7 +1440,30 @@ impl SidePane {
         cx: &mut Context<Self>,
     ) {
         use crate::highlights::{MenuAction, MenuItem};
-        let items = vec![
+        // Greyed, as it only says what will happen.
+        let says = |words: &str| MenuItem {
+            title: words.to_owned(),
+            symbol: Some("text.bubble"),
+            action: None,
+            checked: false,
+            children: vec![],
+            chrome_window: None,
+        };
+        let reply = self.reply(url);
+        let note = if reply.editing.is_some() {
+            Some(says("Save or stop your edit first"))
+        } else if reply.is_on_line() && !reply.is_empty() {
+            Some(says("Post your reply on the line first"))
+        } else if !reply.pictures.is_empty() {
+            Some(says("Pictures only go with a comment"))
+        } else {
+            (!reply.is_empty()).then(|| says("Your unsent comment goes with it"))
+        };
+        let mut items: Vec<MenuItem> = note
+            .into_iter()
+            .flat_map(|note| [note, MenuItem::separator()])
+            .collect();
+        items.extend([
             MenuItem::action(
                 "Approve",
                 "checkmark",
@@ -1053,7 +1480,7 @@ impl SidePane {
                     action: "requestChanges".into(),
                 },
             ),
-        ];
+        ]);
         self.open_pr_menu(url, items, position, window, cx);
     }
 
@@ -1080,21 +1507,10 @@ impl SidePane {
                 );
             }
             "approve" | "requestChanges" => {
-                let body = self
-                    .prs
-                    .ui
-                    .get(url)
-                    .and_then(|u| u.comment.as_ref())
-                    .map(|c| c.read(cx).value().to_string())
-                    .unwrap_or_default();
-                if action == "requestChanges" && body.trim().is_empty() {
-                    let ui = self.prs.ui.entry(url.to_owned()).or_default();
-                    ui.error =
-                        Some("Say what to change in the comment box, then Request changes.".into());
-                    ui.tab = PrTab::Overview;
-                    cx.notify();
+                let needs_words = action == "requestChanges";
+                let Some(body) = self.review_words(url, needs_words, cx) else {
                     return;
-                }
+                };
                 let key = if action == "approve" {
                     "approve"
                 } else {
@@ -1112,17 +1528,12 @@ impl SidePane {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "baselined at 286 lines when the lint was turned on (20 Nov 2026); split it when it's next worked on"
-    )]
     fn pr_overview(
         &mut self,
         cwd: &str,
         url: &str,
         pr: &Arc<PrView>,
         p: Palette,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let now = now_ms();
@@ -1146,7 +1557,8 @@ impl SidePane {
                 .text_color(p.secondary)
                 .child(format!("{}{when}", pr.author)),
         );
-        if let Some(e) = self.prs.ui.get(url).and_then(|u| u.error.clone()) {
+        let error = self.prs.ui.get(url).filter(|u| !u.error_at_box);
+        if let Some(e) = error.and_then(|u| u.error.clone()) {
             col = col.child(
                 div()
                     .mt(px(10.))
@@ -1159,7 +1571,36 @@ impl SidePane {
                     .child(e),
             );
         }
-        // The fields.
+        col = col.child(self.pr_fields(url, pr, p, cx));
+        col = col.child(self.pr_claude_buttons(cwd, pr, cx));
+        let place = parts::Place { cwd, url, p, now };
+        // The description, its <details> folded as on GitHub.
+        if !pr.body.trim().is_empty() {
+            let body = self.pr_body(place, body::DESCRIPTION, &pr.body, 0, cx);
+            col = col.child(
+                div()
+                    .mt(px(16.))
+                    .pt(px(12.))
+                    .border_t_1()
+                    .border_color(p.hairline)
+                    .child(self.selectable(url, None, body, cx)),
+            );
+        }
+        // What's happened on it.
+        if !pr.activity.is_empty() || pr.lines_error.is_some() || self.has_sent(url) {
+            col = col.child(self.pr_activity(place, pr, cx));
+        }
+        col.children(self.pr_footer(url, pr, cx)).into_any_element()
+    }
+
+    /// Branch, Status and Checks.
+    fn pr_fields(
+        &mut self,
+        url: &str,
+        pr: &Arc<PrView>,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let (checks_words, failed) = rules::checks_summary(&pr.checks);
         let mut fields = v_flex().mt(px(14.)).gap(px(7.));
         let mono = cx.theme().mono_font_family.clone();
@@ -1207,7 +1648,7 @@ impl SidePane {
             p,
         ));
         let to_checks = url.to_owned();
-        fields = fields.child(field(
+        fields.child(field(
             "Checks",
             tipped(
                 div().id("pr-checks-row").cursor_pointer().child(
@@ -1230,228 +1671,124 @@ impl SidePane {
             }))
             .into_any_element(),
             p,
-        ));
-        col = col.child(fields);
-        // Claude: a thread to review it, or to work on it.
+        ))
+    }
+
+    /// Claude: a thread to review it, or to work on it. Two buttons that
+    /// wrap onto a second line in a narrow pane, rather than words saying
+    /// what they're for: their tips say that.
+    fn pr_claude_buttons(
+        &mut self,
+        cwd: &str,
+        pr: &Arc<PrView>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let starting = self.prs.starting.is_some();
         let (review_pr, work_pr, review_cwd, work_cwd) =
             (pr.clone(), pr.clone(), cwd.to_owned(), cwd.to_owned());
-        // Two buttons that wrap onto a second line in a narrow pane, rather
-        // than words saying what they're for: their tips say that.
-        col = col.child(
-            h_flex()
-                .mt(px(14.))
-                .flex_wrap()
-                .gap(px(8.))
-                .items_center()
-                .child(
-                    crate::push_button::PushButton::new(
-                        "pr-claude-work",
-                        "Start a thread",
-                        "A new thread in this folder, with the PR in its message box",
-                    )
-                    .small()
-                    .render(cx, {
-                        let side = cx.entity().downgrade();
-                        move |_, window, cx| {
-                            let _ = side.update(cx, |this, cx| {
-                                this.start_pr_draft(&work_pr, &work_cwd, window, cx)
-                            });
-                        }
-                    }),
+        h_flex()
+            .mt(px(14.))
+            .flex_wrap()
+            .gap(px(8.))
+            .items_center()
+            .child(
+                crate::push_button::PushButton::new(
+                    "pr-claude-work",
+                    "Start a thread",
+                    "A new thread in this folder, with the PR in its message box",
                 )
-                .child(
-                    crate::push_button::PushButton::new(
-                        "pr-claude-review",
-                        "Ask Claude to review",
-                        "Starts a thread in this folder that reads it and says whether to merge",
-                    )
-                    .small()
-                    .busy(starting)
-                    .render(cx, {
-                        let side = cx.entity().downgrade();
-                        move |_, window, cx| {
-                            let _ = side.update(cx, |this, cx| {
-                                this.start_pr_review(&review_pr, &review_cwd, window, cx)
-                            });
-                        }
-                    }),
-                ),
-        );
-        // The description.
-        if !pr.body.trim().is_empty() {
-            let doc = self.pr_markdown(url, None, &pr.body, cx);
-            col = col.child(
-                div()
-                    .mt(px(16.))
-                    .pt(px(12.))
-                    .border_t_1()
-                    .border_color(p.hairline)
-                    .text_size(px(style::size::LABEL))
-                    .line_height(px(20.))
-                    .child(self.pr_text(&doc, cwd, cx)),
-            );
-        }
-        // What's happened on it.
-        if !pr.activity.is_empty() {
-            col = col.child(
-                div()
-                    .mt(px(18.))
-                    .mb(px(6.))
-                    .text_size(px(style::size::LABEL))
-                    .font_semibold()
-                    .text_color(p.fg)
-                    .child("Activity"),
-            );
-            for (i, a) in pr.activity.iter().enumerate() {
-                let what = match a.review.as_deref() {
-                    Some("approved") => "approved",
-                    Some("changes") => "asked for changes",
-                    _ if a.kind == "review" => "reviewed",
-                    _ => "commented",
-                };
-                let when = parse_ms(&a.at)
-                    .map(|ms| format!(" · {}", ago(ms, now)))
-                    .unwrap_or_default();
-                let mut entry = v_flex().py(px(6.)).gap(px(3.)).child(
-                    div()
-                        .text_size(px(style::size::DETAIL))
-                        .text_color(p.secondary)
-                        .child(format!("{} {what}{when}", a.author)),
-                );
-                if !a.body.trim().is_empty() {
-                    let doc = self.pr_markdown(url, Some(i), &a.body, cx);
-                    entry = entry.child(
-                        div()
-                            .text_size(px(style::size::LABEL))
-                            .line_height(px(20.))
-                            .child(self.pr_text(&doc, cwd, cx)),
-                    );
-                }
-                col = col.child(entry);
-            }
-        }
-        // A comment to GitHub, and Request changes' words.
-        let box_ = self.pr_comment_box(url, window, cx);
-        let busy = self.prs.ui.get(url).and_then(|u| u.busy);
-        let send_url = url.to_owned();
-        col = col.child(
-            v_flex()
-                .mt(px(14.))
-                .rounded(px(9.))
-                .border_1()
-                .border_color(p.card_border)
-                .bg(style::composer_fill(cx))
-                .child(
-                    div()
-                        .px(px(4.))
-                        .pt(px(2.))
-                        .child(Textarea::new(&box_).h(px(64.)).appearance(false)),
+                .small()
+                .render(cx, {
+                    let side = cx.entity().downgrade();
+                    move |_, window, cx| {
+                        let _ = side.update(cx, |this, cx| {
+                            this.start_pr_draft(&work_pr, &work_cwd, window, cx)
+                        });
+                    }
+                }),
+            )
+            .child(
+                crate::push_button::PushButton::new(
+                    "pr-claude-review",
+                    "Ask Claude to review",
+                    "Starts a thread in this folder that reads it and says whether to merge",
                 )
-                .child(
-                    h_flex().px(px(8.)).pb(px(8.)).child(div().flex_1()).child(
-                        crate::push_button::PushButton::new(
-                            "pr-comment",
-                            "Comment",
-                            "Posts it on the PR on GitHub, as your gh account",
-                        )
-                        .small()
-                        .busy(busy == Some("comment"))
-                        .render(cx, {
-                            let side = cx.entity().downgrade();
-                            let input = box_.clone();
-                            move |_, window, cx| {
-                                let text = input.read(cx).value().to_string();
-                                let _ = side.update(cx, |this, cx| {
-                                    if text.trim().is_empty() {
-                                        return;
-                                    }
-                                    this.pr_act(
-                                        &send_url,
-                                        "comment",
-                                        json!({ "action": "comment", "body": text }),
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            }
-                        }),
-                    ),
-                ),
-        );
-        // Closing (or opening it again) is rare and final enough to sit
-        // at the bottom, not beside Merge.
-        if pr.can_merge || pr.state == PrState::Closed {
-            let (label, action) = if pr.state == PrState::Closed {
-                ("Reopen", "reopen")
-            } else {
-                ("Close without merging", "close")
-            };
-            if pr.state != PrState::Merged {
-                let act_url = url.to_owned();
-                col = col.child(
-                    h_flex().mt(px(10.)).child(div().flex_1()).child(
-                        crate::push_button::PushButton::new(
-                            "pr-close",
-                            label,
-                            if action == "close" {
-                                "Closes the PR on GitHub"
-                            } else {
-                                "Opens the PR again on GitHub"
-                            },
-                        )
-                        .small()
-                        .busy(busy == Some(if action == "close" { "close" } else { "reopen" }))
-                        .render(cx, {
-                            let side = cx.entity().downgrade();
-                            move |_, window, cx| {
-                                let _ = side.update(cx, |this, cx| {
-                                    this.pr_act(
-                                        &act_url,
-                                        if action == "close" { "close" } else { "reopen" },
-                                        json!({ "action": action }),
-                                        window,
-                                        cx,
-                                    )
-                                });
-                            }
-                        }),
-                    ),
-                );
-            }
-        }
-        col.into_any_element()
+                .small()
+                .busy(starting)
+                .render(cx, {
+                    let side = cx.entity().downgrade();
+                    move |_, window, cx| {
+                        let _ = side.update(cx, |this, cx| {
+                            this.start_pr_review(&review_pr, &review_cwd, window, cx)
+                        });
+                    }
+                }),
+            )
     }
 
-    fn pr_comment_box(
+    /// Close or Reopen, which is rare and final enough to sit at the bottom
+    /// of the scroll, not beside Merge.
+    fn pr_footer(
         &mut self,
         url: &str,
-        window: &mut Window,
+        pr: &Arc<PrView>,
         cx: &mut Context<Self>,
-    ) -> Entity<TextareaState> {
-        if let Some(c) = self.prs.ui.get(url).and_then(|u| u.comment.clone()) {
-            return c;
+    ) -> Option<impl IntoElement> {
+        if !(pr.can_merge || pr.state == PrState::Closed) || pr.state == PrState::Merged {
+            return None;
         }
-        let c = cx.new(|cx| TextareaState::new(window, cx).placeholder("Comment on GitHub"));
-        self.prs.ui.entry(url.to_owned()).or_default().comment = Some(c.clone());
-        c
+        let (label, action, tip) = if pr.state == PrState::Closed {
+            ("Reopen", "reopen", "Opens the PR again on GitHub")
+        } else {
+            ("Close without merging", "close", "Closes the PR on GitHub")
+        };
+        let busy = self.prs.ui.get(url).and_then(|u| u.busy);
+        let act_url = url.to_owned();
+        let side = cx.weak_entity();
+        Some(
+            h_flex().mt(px(14.)).child(div().flex_1()).child(
+                crate::push_button::PushButton::new("pr-close", label, tip)
+                    .small()
+                    .busy(busy == Some(action))
+                    .render(cx, move |_, window, cx| {
+                        let _ = side.update(cx, |this, cx| {
+                            this.pr_act(&act_url, action, json!({ "action": action }), window, cx)
+                        });
+                    }),
+            ),
+        )
     }
 
-    /// A markdown view kept for the description (`None`) or a comment, made
-    /// again only when its words change.
+    /// How tall the panel is, for the reply box's share of it.
+    fn reply_height(&mut self, url: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let height = self.reply(url).height.clone();
+        let side = cx.weak_entity();
+        canvas(
+            move |bounds, _, cx| {
+                let now = f32::from(bounds.size.height);
+                if (height.replace(now) - now).abs() > 1. {
+                    cx.defer(move |cx| {
+                        side.update(cx, |_, cx| cx.notify()).ok();
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    /// A markdown view kept under `key` (a block of the description or of
+    /// a comment), made again only when its words change.
     fn pr_markdown(
         &mut self,
         url: &str,
-        at: Option<usize>,
+        key: &str,
         text: &str,
         cx: &mut Context<Self>,
     ) -> Entity<TextViewState> {
         let ui = self.prs.ui.entry(url.to_owned()).or_default();
-        let kept = match at {
-            None => ui.body.as_ref(),
-            Some(i) => ui.notes.get(&i),
-        };
-        if let Some((was, doc)) = kept {
+        if let Some((was, doc)) = ui.notes.get(key) {
             if was == text {
                 return doc.clone();
             }
@@ -1459,25 +1796,21 @@ impl SidePane {
         let source = text.to_owned();
         let doc = cx.new(|cx| TextViewState::markdown(&source, cx));
         let ui = self.prs.ui.entry(url.to_owned()).or_default();
-        match at {
-            None => ui.body = Some((source, doc.clone())),
-            Some(i) => {
-                ui.notes.insert(i, (source, doc.clone()));
-            }
-        }
+        ui.notes.insert(key.to_owned(), (source, doc.clone()));
         doc
     }
 
-    /// PR words, drawn as a reply's, their links going where a reply's go
-    /// from the pane (another PR opens as its own panel).
+    /// PR words, drawn as a reply's (`style`, from `text_styles`), their
+    /// links going where a reply's go from the pane (another PR opens as
+    /// its own panel).
     fn pr_text(
         &self,
         doc: &Entity<TextViewState>,
         cwd: &str,
+        style: gpui_kit::base::TextViewStyle,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let side = cx.entity().downgrade();
-        let style = crate::rows::reading_style(cx);
         // Through the open gate's view, its click handler replaced by the
         // pane's, which still opens only through the gate (or as a PR panel).
         crate::open_gate::text_view(doc, crate::open_gate::Origin::ThisMac, cwd)
@@ -1489,6 +1822,7 @@ impl SidePane {
                     let _ = side.update(cx, |this, cx| this.follow_link(&url, cx));
                 },
             )
+            .image_source(pr_picture)
     }
 
     fn pr_diff(
@@ -1632,10 +1966,22 @@ impl SidePane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.start_pr_thread(&pr.url, rules::work_prompt(pr), cwd, window, cx);
+    }
+
+    /// The new-thread box with `text` in it, and the PR open beside it.
+    fn start_pr_thread(
+        &mut self,
+        url: &str,
+        text: String,
+        cwd: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(app) = self.app.upgrade() else {
             return;
         };
-        let (text, cwd, url) = (rules::work_prompt(pr), cwd.to_owned(), pr.url.clone());
+        let (cwd, url) = (cwd.to_owned(), url.to_owned());
         app.update(cx, |app, cx| {
             app.new_thread(cx);
             app.choose_new_thread_runner(None, true, cx);
@@ -1709,16 +2055,32 @@ impl SidePane {
 pub(crate) struct PrPanelView {
     side: Entity<SidePane>,
     url: String,
-    _watch: Subscription,
+    _subs: [Subscription; 3],
 }
 
 impl PrPanelView {
-    fn new(side: Entity<SidePane>, url: String, cx: &mut Context<Self>) -> Self {
+    fn new(
+        side: Entity<SidePane>,
+        url: String,
+        panel: String,
+        dock: &Entity<DockModel>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let watch = cx.observe(&side, |_, _, cx| cx.notify());
+        // He's gone to another tab, or closed it: what was read is seen
+        // ("New since you last looked").
+        let left = cx.observe(dock, move |this: &mut Self, dock, cx| {
+            if !dock.read(cx).is_showing(&panel) {
+                this.side.update(cx, |s, cx| s.leave_pr(&this.url, cx));
+            }
+        });
+        let closed = cx.on_release(|this, cx| {
+            this.side.update(cx, |s, cx| s.leave_pr(&this.url, cx));
+        });
         PrPanelView {
             side,
             url,
-            _watch: watch,
+            _subs: [watch, left, closed],
         }
     }
 }
@@ -1867,12 +2229,14 @@ impl Threadbear {
             return div().size_full().into_any_element();
         };
         let side = self.side.clone();
-        let url = url.to_owned();
+        let (url, dock) = (url.to_owned(), self.dock.clone());
         let view = self
             .thread_panels
             .pr_views
             .entry(panel.to_owned())
-            .or_insert_with(|| cx.new(|cx| PrPanelView::new(side, url, cx)))
+            .or_insert_with(|| {
+                cx.new(|cx| PrPanelView::new(side, url, panel.to_owned(), &dock, cx))
+            })
             .clone();
         AnyView::from(view).into_any_element()
     }
@@ -1896,6 +2260,7 @@ impl Threadbear {
                     "floating": dock.layout().is_floating(id),
                     "perThread": self.thread_panels.thread_tabs.contains_key(id),
                     "pr": side.prs.describe(url),
+                    "autoFix": side.pr_tab_watch(url, self.pane_thread()).map(|(_, on, pending)| json!({ "on": on, "pending": pending, "default": self.runner_settings_state.displayed().and_then(|s| s["prAutoFix"].as_bool()) })),
                 }))
             })
             .collect();
@@ -1916,6 +2281,20 @@ fn field(name: &'static str, value: AnyElement, p: Palette) -> impl IntoElement 
                 .child(name),
         )
         .child(div().flex_1().min_w_0().text_color(p.fg).child(value))
+}
+
+/// The Auto-fix menu's first item, which turns it on for the PR.
+const AUTO_FIX_ON: &str = "On for this pull request";
+
+/// What the PR tab's Auto-fix button says on hover, and the name the specs
+/// press it by.
+fn auto_fix_tip(on: bool, pending: bool) -> &'static str {
+    match (pending, on) {
+        (true, true) => "Auto-fix: switching on…",
+        (true, false) => "Auto-fix: switching off…",
+        (false, true) => "Auto-fix is on for this pull request: a conflict, failing CI or new review comments are sent to this thread to fix. Click to turn it off or change the default.",
+        (false, false) => "Auto-fix is off for this pull request. Click to have this thread fix its conflicts, failing CI and review comments as they come, or to change the default.",
+    }
 }
 
 /// A PR's colour by state: green while open, grey as a draft, purple
@@ -1983,6 +2362,16 @@ fn pr_checks(pr: &PrView, p: Palette, cx: &mut App) -> AnyElement {
         }
     }
     col.into_any_element()
+}
+
+/// A picture in a PR's words: fetched when it's one of GitHub's own, as
+/// github.com would show it, and otherwise nothing, as in a reply
+/// (pr_pictures.rs says why).
+fn pr_picture(uri: &gpui_kit::SharedUri) -> gpui_kit::ImageSource {
+    match threadbear_core::pr_pictures::picture_url(uri.as_ref()) {
+        Some(url) => crate::fit_picture::web_source(url),
+        None => crate::rows::markdown::picture_source(uri, false),
+    }
 }
 
 /// The markdown plugin that draws `[\u{2060}](tbpr:<url>)` before a PR link

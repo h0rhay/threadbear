@@ -17,8 +17,10 @@ pub mod preview_rules;
 pub use download::Progress;
 
 #[cfg(target_os = "macos")]
+pub use mac::early_zone::reserve_malloc_zone;
+#[cfg(target_os = "macos")]
 pub use mac::host::{bundle_identifier, initialize_called, retry, start, status, Launch, Status};
-/// A web panel's page: a patch's site or the Convex dashboard (mac/panel.rs),
+/// A web panel's page: a plugin's site or the Convex dashboard (mac/panel.rs),
 /// and the native menu for controls over one.
 #[cfg(target_os = "macos")]
 pub use mac::host::{
@@ -235,6 +237,9 @@ mod elsewhere {
         pub fn loads(&self) -> u32 {
             0
         }
+        pub fn reaches_this_mac(&self) -> bool {
+            false
+        }
         pub fn title(&self) -> String {
             String::new()
         }
@@ -255,6 +260,9 @@ mod elsewhere {
         pub fn set_hidden(&self, _hidden: bool) {}
         pub fn hidden(&self) -> bool {
             true
+        }
+        pub fn last_input_was_click(&self) -> bool {
+            false
         }
         pub fn muted(&self) -> bool {
             false

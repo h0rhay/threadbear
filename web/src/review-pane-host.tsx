@@ -8,16 +8,18 @@
 // (desktop/gpui/src/review_window/html_canvas.rs), with the same bridge:
 //   Host -> Pane: window.__tbCanvas.sync(payload)
 //   Pane -> Host: { type: 'ready' }, { type: 'at', option, shot, time? }
-import { StrictMode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { StrictMode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { markStrokes, part, pathData, seedOf, type AgentMark, type DesignReview, type ReviewOption, type ReviewShot } from './review-model';
+import { fitWidth, pageLayout } from './review-pane-fit';
+import { FITTED, isPageZoomed, isZoomed, overflows, panBy, place, step as zoomStep, toggleAt, zoomAt, type Space, type Zoom } from './picture-zoom';
 import './review-pane.css';
 
 /** Why the app stopped a page (html_canvas.rs, card_watch.rs): it's sent as its still from then on. */
 type Stopped = 'froze' | 'cpu' | 'memory' | 'crashed';
-type HostPicture = { src: string; url: string; width?: number; height?: number; cardUrl?: string; stopped?: Stopped };
+type HostPicture = { src: string; url: string; width?: number; height?: number; pageWidth?: number; pageHeight?: number; cardUrl?: string; stopped?: Stopped };
 
 /** What a stopped page's still says. The pages running when it happened are all stopped, as the app can't tell which did it. */
 const STOPPED: Record<Stopped, string> = {
@@ -29,7 +31,7 @@ const STOPPED: Record<Stopped, string> = {
 const STOPPED_ALL = "This review's pages were stopped because reviews froze or overran several times.";
 
 type PaneSync = {
-  review: DesignReview;
+  review: DesignReview & { tabbed?: boolean };
   pictures: HostPicture[];
   theme: 'dark' | 'light';
   /** The app's own colours, so the page sits in the pane without a seam. */
@@ -65,8 +67,6 @@ const host = window as unknown as { __tbCanvas?: PaneApi };
 // The agent's three inks, as the board draws them.
 const INK: Record<string, string> = { yellow: '#F3B01C', green: '#6FD08C', rose: '#F07A9A' };
 const inkOf = (ink?: string) => INK[ink ?? ''] ?? INK.yellow!;
-/** A page is laid out this wide and scaled to the pane, as on the board. */
-const PAGE_WIDTH = 1024;
 
 function formatTime(secs: number): string {
   const s = Math.max(0, Math.floor(secs));
@@ -112,6 +112,7 @@ function Shot(props: {
   index: number;
   shot: ReviewShot;
   count: number;
+  positions?: Map<string, number>;
   pictures: Map<string, HostPicture>;
   marksOn: boolean;
   liveHtml: boolean;
@@ -121,23 +122,63 @@ function Shot(props: {
   onTime: (shot: number, time: number | undefined) => void;
   /** A clip or sound was started: it's the one being looked at. */
   onStart: (shot: number) => void;
+  /** The pane's height inside its padding, for an option's only shot: it
+   *  and its words fit in that rather than scroll. */
+  room?: number;
 }) {
   const { option, index, shot, pictures, marksOn, liveHtml, lead, onTime, onStart } = props;
   const pic = pictures.get(shot.src);
   const mediaUrl = shot.media ? pictures.get(shot.media)?.url : undefined;
   const [hot, setHot] = useState<number | null>(null);
   const [size, setSize] = useState({ w: 0, h: 0 });
-  const [natural, setNatural] = useState<number | undefined>(pic?.width && pic.height ? pic.width / pic.height : undefined);
-  const [started, setStarted] = useState(false);
+  const [decoded, setDecoded] = useState({ w: 0, h: 0 });
+  const width = pic?.width || decoded.w;
+  const height = pic?.height || decoded.h;
+  // Preserve a paused frame across question changes, without retaining
+  // hidden players or allowing a clip to keep playing on another tab.
+  const { positions } = props;
+  const [resumeAt] = useState(() => positions?.get(shot.src) ?? 0);
+  const [started, setStarted] = useState(resumeAt > 0);
+  const resumePlayback = (el: HTMLMediaElement) => {
+    if (resumeAt > 0 && resumeAt < el.duration) el.currentTime = resumeAt;
+  };
   const [frameLoaded, setFrameLoaded] = useState(false);
   const [sound, setSound] = useState({ playing: false, time: 0, duration: 0 });
   const box = useRef<HTMLDivElement>(null);
+  const section = useRef<HTMLElement>(null);
+  // The section's width, and how tall its words are (all but the box).
+  const [frame, setFrame] = useState({ w: 0, words: 0 });
   const media = useRef<HTMLMediaElement | null>(null);
+  // A picture or page zooms and pans (picture-zoom.ts): a pinch or ⌘-scroll about
+  // the point under the fingers, a drag or a plain scroll once zoomed, a
+  // double-click between fitting and actual size, ⌘0, ⌘= and ⌘- once it's
+  // been clicked. Another option starts again, as its shots are new.
+  const [zoom, setZoom] = useState<Zoom>(FITTED);
+  // The wheel's listener reads it as it is, not as it was when added.
+  const zoomRef = useRef(zoom);
+  useLayoutEffect(() => {
+    zoomRef.current = zoom;
+  }, [zoom]);
+  const drag = useRef<{ x: number; y: number } | null>(null);
+  const [panning, setPanning] = useState(false);
 
   useLayoutEffect(() => {
     const el = box.current;
     if (!el) return;
     const read = () => setSize((s) => (s.w === el.clientWidth && s.h === el.clientHeight ? s : { w: el.clientWidth, h: el.clientHeight }));
+    read();
+    const watch = new ResizeObserver(read);
+    watch.observe(el);
+    return () => watch.disconnect();
+  }, []);
+  useLayoutEffect(() => {
+    const el = section.current;
+    if (!el) return undefined;
+    const read = () => {
+      const w = el.clientWidth;
+      const words = el.offsetHeight - (box.current?.offsetHeight ?? 0);
+      setFrame((f) => (f.w === w && f.words === words ? f : { w, words }));
+    };
     read();
     const watch = new ResizeObserver(read);
     watch.observe(el);
@@ -154,14 +195,28 @@ function Shot(props: {
   if (!live && frameLoaded) setFrameLoaded(false);
   const stopped = isPage ? (pic?.stopped ? STOPPED[pic.stopped] : props.stoppedAll && pic?.cardUrl ? STOPPED_ALL : undefined) : undefined;
   // A sound's still is its waveform: a strip, not a picture's height.
-  const aspect = isAudio ? 5 : (natural ?? 16 / 10);
-  const frameHeight = Math.max(320, Math.round(PAGE_WIDTH / aspect));
+  const shape = width && height ? width / height : 16 / 10;
+  const pageWidth = pic?.pageWidth;
+  const pageHeight = pic?.pageHeight;
+  const page = useMemo(() => pageLayout(shape, pageWidth, pageHeight), [shape, pageWidth, pageHeight]);
+  // Its still, while that's what shows, in its own shape if that's another
+  // one (a page whose size came after its still, or that couldn't be drawn).
+  const alike = !width || !height || Math.abs(shape / page.aspect - 1) < 0.02;
+  const aspect = isAudio ? 5 : live || alike ? page.aspect : shape;
+  // An option's only shot fits the pane with its words, narrowed to its
+  // shape, so a page that fits doesn't scroll by the height of its note.
+  const fitW = props.room === undefined ? frame.w : fitWidth(frame.w, props.room - frame.words - 1, aspect);
+  const fit = fitW < frame.w ? { width: fitW, marginInline: 'auto' } : undefined;
 
   const take = useCallback(
     (el: HTMLMediaElement | null) => {
+      if (!el && media.current && positions) {
+        positions.set(shot.src, media.current.currentTime);
+        media.current.pause();
+      }
       media.current = el;
     },
-    [],
+    [positions, shot.src],
   );
   const start = () => {
     stopPlaying();
@@ -197,22 +252,126 @@ function Shot(props: {
     onTime(index, el.currentTime);
   };
 
+  // A picture, or a page (live or its still), not a clip or a sound. While
+  // a live page is zoomed its clicks, drags and scrolls are the pane's, to
+  // move around it with; back at fitting, they're the page's again.
+  const zoomable = live || (!!pic?.url && !isVideo && !isAudio && shot.preview !== false);
+  const naturalW = live ? page.width : width;
+  const naturalH = live ? page.height : height;
+  const space = useCallback(
+    (): Space => ({ natural: { w: naturalW, h: naturalH }, view: { w: size.w, h: size.h }, upscale: true }),
+    [naturalW, naturalH, size.w, size.h],
+  );
+  const local = (e: { clientX: number; clientY: number }) => {
+    const r = box.current?.getBoundingClientRect();
+    return { x: e.clientX - (r?.left ?? 0), y: e.clientY - (r?.top ?? 0) };
+  };
+  // The wheel and the host's pinch, which React's own (passive) listeners can't hold back from the page.
+  useEffect(() => {
+    const el = box.current;
+    if (!el || !zoomable) return undefined;
+    const wheel = (e: WheelEvent) => {
+      const unit = e.deltaMode === 1 ? 16 : 1;
+      if (e.metaKey || e.ctrlKey) {
+        e.preventDefault();
+        setZoom((z) => zoomAt(z, space(), Math.exp(-e.deltaY * unit * 0.008), local(e)));
+        return;
+      }
+      if (!isZoomed(zoomRef.current)) return;
+      e.preventDefault();
+      setZoom((z) => panBy(z, space(), -e.deltaX * unit, -e.deltaY * unit));
+    };
+    const pinch = (e: Event) => {
+      e.preventDefault();
+      const { x, y, factor } = (e as CustomEvent<{ x: number; y: number; factor: number }>).detail;
+      setZoom((z) => zoomAt(z, space(), factor, local({ clientX: x, clientY: y })));
+    };
+    el.addEventListener('wheel', wheel, { passive: false });
+    el.addEventListener('rp-zoom', pinch);
+    return () => {
+      el.removeEventListener('wheel', wheel);
+      el.removeEventListener('rp-zoom', pinch);
+    };
+  }, [zoomable, space]);
+  const placed = zoomable && size.w > 0 ? place(zoom, space()) : undefined;
+  const zoomed = zoomable && (live ? isPageZoomed(zoom) : isZoomed(zoom));
+  // A live page clicked into had the keys: ⌘0 and the rest are the pane's now.
+  useEffect(() => {
+    const el = box.current;
+    if (live && zoomed && el?.contains(document.activeElement)) el.focus({ preventScroll: true });
+  }, [live, zoomed]);
+  const scale = placed && size.w > 0 ? placed.width / size.w : 1;
+  const drawn = zoomed && placed ? { transform: `translate(${placed.left}px, ${placed.top}px) scale(${scale})`, transformOrigin: '0 0' } : undefined;
+  const zoomKeys = (e: ReactKeyboardEvent) => {
+    if (!zoomable || !e.metaKey || e.ctrlKey || e.altKey) return;
+    const how = e.key === '=' || e.key === '+' ? 'closer' : e.key === '-' ? 'further' : e.key === '0' ? 'fit' : undefined;
+    if (!how) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setZoom((z) => zoomStep(z, space(), how));
+  };
+
   const name = shot.title ?? (props.count > 1 ? `${index + 1} of ${props.count}` : '');
   const label = `${name || 'picture'}${isVideo ? ', video' : isAudio ? ', sound' : isPage ? ', page' : ''}`;
 
   return (
-    <section className="rp-shot" data-shot={index}>
+    <section ref={section} className="rp-shot" data-shot={index}>
       {shot.title ? <div className="rp-title">{shot.title}</div> : null}
-      <div ref={box} className={`rp-media${isAudio ? ' rp-sound' : ''}`} style={{ aspectRatio: String(aspect) }} role="img" aria-label={label}>
+      <div
+        ref={box}
+        className={`rp-media${isAudio ? ' rp-sound' : ''}${zoomed ? (panning ? ' rp-panning' : ' rp-zoomed') : ''}`}
+        style={{ aspectRatio: String(aspect), ...fit }}
+        role="img"
+        aria-label={label}
+        tabIndex={zoomable ? -1 : undefined}
+        title={
+          !zoomable
+            ? undefined
+            : live
+              ? zoomed
+                ? 'Double-click or pinch back out to use the page'
+                : undefined
+              : 'Pinch or ⌘-scroll to zoom, double-click for actual size'
+        }
+        onKeyDown={zoomKeys}
+        onDoubleClick={(e) => {
+          if (!zoomable) return;
+          const at = local(e);
+          setZoom((z) => toggleAt(z, space(), at));
+        }}
+        onPointerDown={(e) => {
+          if (!zoomable || e.button !== 0) return;
+          e.currentTarget.focus({ preventScroll: true });
+          if (!placed || !overflows(placed, space())) return;
+          drag.current = { x: e.clientX, y: e.clientY };
+          setPanning(true);
+          e.currentTarget.setPointerCapture(e.pointerId);
+        }}
+        onPointerMove={(e) => {
+          const last = drag.current;
+          if (!last) return;
+          drag.current = { x: e.clientX, y: e.clientY };
+          setZoom((z) => panBy(z, space(), e.clientX - last.x, e.clientY - last.y));
+        }}
+        onPointerUp={() => {
+          drag.current = null;
+          setPanning(false);
+        }}
+        onPointerCancel={() => {
+          drag.current = null;
+          setPanning(false);
+        }}
+      >
         {pic?.url && !isAudio && shot.preview !== false && !(live && frameLoaded) ? (
           <img
             className={isPage ? 'rp-top' : undefined}
             src={pic.url}
             alt=""
             draggable={false}
+            style={drawn}
             onLoad={(e) => {
               const img = e.currentTarget;
-              if (!pic.width && img.naturalWidth && img.naturalHeight) setNatural(img.naturalWidth / img.naturalHeight);
+              if ((!pic.width || !pic.height) && img.naturalWidth && img.naturalHeight) setDecoded({ w: img.naturalWidth, h: img.naturalHeight });
             }}
           />
         ) : null}
@@ -222,10 +381,16 @@ function Shot(props: {
             src={pic!.cardUrl}
             sandbox="allow-scripts"
             title={label}
-            style={{ width: PAGE_WIDTH, height: frameHeight, transform: `scale(${size.w / PAGE_WIDTH})`, opacity: frameLoaded ? 1 : 0 }}
+            style={{
+              width: page.width,
+              height: page.height,
+              transform: zoomed && placed ? `translate(${placed.left}px, ${placed.top}px) scale(${placed.width / page.width})` : `scale(${size.w / page.width})`,
+              opacity: frameLoaded ? 1 : 0,
+            }}
             onLoad={() => setFrameLoaded(true)}
           />
         ) : null}
+        {live && zoomed ? <div className="rp-shield" aria-hidden /> : null}
         {stopped ? <div className="rp-stopped">{stopped}</div> : null}
         {isVideo && mediaUrl && started ? (
           <video
@@ -233,7 +398,8 @@ function Shot(props: {
             className="rp-video"
             src={mediaUrl}
             controls
-            autoPlay
+            autoPlay={resumeAt === 0}
+            onLoadedMetadata={(e) => resumePlayback(e.currentTarget)}
             loop
             playsInline
             onPlay={() => nowPlaying(true)}
@@ -266,6 +432,7 @@ function Shot(props: {
                 onTime(index, e.currentTarget.currentTime);
               }}
               onLoadedMetadata={(e) => {
+                resumePlayback(e.currentTarget);
                 const d = e.currentTarget.duration;
                 setSound((s) => ({ ...s, duration: Number.isFinite(d) ? d : 0 }));
               }}
@@ -296,7 +463,7 @@ function Shot(props: {
           </>
         ) : null}
         {size.w > 0 && marks.length && !(isVideo && started) ? (
-          <svg className="rp-ink" width={size.w} height={size.h} aria-hidden>
+          <svg className="rp-ink" width={size.w} height={size.h} aria-hidden style={drawn}>
             {marks.map((m, i) => {
               const shown = hot === i || (marksOn && (hot === null || !marks[hot]?.note));
               const faint = marksOn && hot !== null && hot !== i;
@@ -369,8 +536,24 @@ function Pane({ state }: { state: PaneSync }) {
   const option: ReviewOption | undefined = state.review.options[state.option];
   const pictures = useMemo(() => new Map(state.pictures.map((p) => [p.src, p])), [state.pictures]);
   const scroller = useRef<HTMLDivElement>(null);
+  const [positions] = useState(() => new Map<string, number>());
   const at = useRef({ shot: 0, times: new Map<number, number>() });
   const said = useRef('');
+  // The pane's height inside its padding, for an option with one shot.
+  const shown = option !== undefined;
+  const [room, setRoom] = useState(0);
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!el) return undefined;
+    const read = () => {
+      const pad = getComputedStyle(el);
+      setRoom(el.clientHeight - parseFloat(pad.paddingTop) - parseFloat(pad.paddingBottom));
+    };
+    read();
+    const watch = new ResizeObserver(read);
+    watch.observe(el);
+    return () => watch.disconnect();
+  }, [shown]);
 
   const say = useCallback(() => {
     const { shot, times } = at.current;
@@ -465,6 +648,7 @@ function Pane({ state }: { state: PaneSync }) {
       index={i}
       shot={shot}
       count={option.shots.length}
+      positions={state.review.tabbed ? positions : undefined}
       pictures={pictures}
       marksOn={state.marks}
       liveHtml={state.liveHtml}
@@ -472,6 +656,7 @@ function Pane({ state }: { state: PaneSync }) {
       lead={i === 0 ? option.note : undefined}
       onTime={onTime}
       onStart={onStart}
+      room={option.shots.length === 1 && room > 0 ? room : undefined}
     />
   ));
   return (
@@ -493,11 +678,19 @@ function App() {
         setState(payload);
       },
       command(cmd: unknown) {
-        const c = cmd as { kind?: string; on?: boolean } | null;
+        const c = cmd as { kind?: string; on?: boolean; x?: number; y?: number; factor?: number; dy?: number } | null;
         if (c?.kind === 'pause') stopPlaying();
         // Out of sight a while: its pages come down (their workers end with
         // them) and load again once it's back.
         if (c?.kind === 'park') setParked(c.on === true);
+        // A trackpad pinch or a ⌘-scroll, from the host (canvas_webkit.m), as a
+        // live page would keep both to itself: the picture or page under it zooms.
+        // A ⌘-scroll (`dy`) over anything else scrolls, as it would have.
+        if (c?.kind === 'zoomAt' && typeof c.x === 'number' && typeof c.y === 'number' && typeof c.factor === 'number') {
+          const at = document.elementFromPoint(c.x, c.y)?.closest('.rp-media');
+          const free = at?.dispatchEvent(new CustomEvent('rp-zoom', { cancelable: true, detail: { x: c.x, y: c.y, factor: c.factor } })) ?? true;
+          if (free && c.dy) document.querySelector('.rp')?.scrollBy(0, -c.dy);
+        }
       },
     };
     postToHost({ type: 'ready' });
@@ -505,7 +698,7 @@ function App() {
       delete host.__tbCanvas;
     };
   }, []);
-  return state ? <Pane state={parked ? { ...state, liveHtml: false } : state} /> : null;
+  return state ? <Pane key={state.review.id} state={parked ? { ...state, liveHtml: false } : state} /> : null;
 }
 
 const root = document.getElementById('root');

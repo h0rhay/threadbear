@@ -52,8 +52,12 @@ pub fn timeout_for(method: &str, params: &Value) -> Duration {
     match method {
         "actions.run" if params["actionId"] == "worktree.land" => Duration::from_secs(61 * 60),
         "actions.run" => Duration::from_secs(11 * 60),
-        // claude setup-token waits on Mike in the browser, 10 minutes at most.
-        "cloudTokens.make" => Duration::from_secs(11 * 60),
+        // Fly makes the app and its key, and the backend may first need a
+        // key of its own set, a minute or two each (cloud-runner.ts).
+        "cloudRunner.create" => Duration::from_secs(6 * 60),
+        // Run here first has Cloud promise it won't start the thread too,
+        // which takes a minute or two when it has to wake (cloud-start.md).
+        "threads.cloudStart" => Duration::from_secs(4 * 60),
         // A slow parse of "when" on the pool's CLI, a Convex CLI's first key.
         "threads.hibernateWhen" | "panels.convexDeployments" | "panels.convexKey" => {
             Duration::from_secs(150)
@@ -63,6 +67,15 @@ pub fn timeout_for(method: &str, params: &Value) -> Duration {
         // and still take it (19 Nov: four minutes, then it went). Better a
         // long wait than a box that says it wasn't sent when it was.
         "threads.send" => Duration::from_secs(5 * 60),
+        // A comment's pictures upload first, for up to three minutes
+        // (github-pr.ts, prAct): given up on sooner, it could say it failed
+        // and still go up.
+        "github.prAct" => Duration::from_secs(4 * 60),
+        // The PR is read, then a model writes for up to 90 s (pr-draft.ts).
+        "github.prDraft" => Duration::from_secs(150),
+        // The runner gives this one 1.5 s, and the sidebar says "Searching
+        // messages" until it's answered.
+        "threads.said" => Duration::from_secs(5),
         _ => Duration::from_secs(120),
     }
 }
@@ -78,6 +91,12 @@ pub const TIMED_OUT: i64 = -3;
 pub const THREAD_NOT_FOUND: i64 = -32004;
 /// The runner's: busy, or handing over to a new one (`RPCError.busy`).
 pub const BUSY: i64 = -32020;
+/// The runner's: a method it doesn't have (an older runner).
+pub const METHOD_NOT_FOUND: i64 = -32601;
+/// The runner's: the params don't hold (`RPCError.badParams`).
+pub const BAD_PARAMS: i64 = -32602;
+/// The runner's: the caller hasn't the access for it (`RPCError.notAllowed`).
+pub const NOT_ALLOWED: i64 = -32060;
 
 /// What the app was built from, for hello's `build` (docs/protocol/updates.md, "App
 /// restarts"): set once at launch by the installed app, so the runner can
@@ -180,6 +199,19 @@ impl RpcError {
     /// shows it as a connection error, which goes once it's back.
     pub fn gone_on_reconnect(&self, connected_now: bool) -> bool {
         !connected_now && matches!(self.code, NOT_CONNECTED | CLOSED)
+    }
+
+    /// This Mac's runner handed it to Convex for another runner and never
+    /// heard whether it was taken (`data.mayHaveArrived`, relay.ts).
+    pub fn is_unconfirmed_by_convex(&self) -> bool {
+        self.data
+            .as_ref()
+            .is_some_and(|d| d["mayHaveArrived"] == true)
+    }
+
+    /// It may have gone through all the same, so it isn't a no.
+    pub fn may_have_arrived(&self) -> bool {
+        matches!(self.code, CLOSED | TIMED_OUT) || self.is_unconfirmed_by_convex()
     }
 
     /// A send (or `threads.update`) the restarting runner refused before
@@ -1177,6 +1209,10 @@ mod tests {
             Duration::from_secs(11 * 60)
         );
         assert_eq!(
+            timeout_for("threads.said", &json!({})),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
             timeout_for("threads.hibernateWhen", &json!({})),
             Duration::from_secs(150)
         );
@@ -1191,11 +1227,6 @@ mod tests {
         assert_eq!(
             timeout_for("threads.send", &json!({})),
             Duration::from_secs(300)
-        );
-        assert_eq!(
-            timeout_for("cloudTokens.make", &json!({ "login": "a@b" })),
-            Duration::from_secs(11 * 60),
-            "it waits on claude.ai in the browser"
         );
     }
 
@@ -1246,5 +1277,28 @@ mod tests {
         assert!(!e(NOT_CONNECTED).gone_on_reconnect(true));
         assert!(!e(TIMED_OUT).gone_on_reconnect(false));
         assert!(!e(THREAD_NOT_FOUND).gone_on_reconnect(false));
+    }
+
+    #[test]
+    fn a_send_nobody_confirmed_may_have_arrived() {
+        let e = |code, data: Option<Value>| RpcError {
+            code,
+            message: "x".into(),
+            data,
+        };
+        let unconfirmed = e(-32000, Some(serde_json::json!({ "mayHaveArrived": true })));
+        assert!(unconfirmed.is_unconfirmed_by_convex() && unconfirmed.may_have_arrived());
+        for code in [CLOSED, TIMED_OUT] {
+            assert!(e(code, None).may_have_arrived());
+            assert!(!e(code, None).is_unconfirmed_by_convex());
+        }
+        for no in [
+            e(NOT_CONNECTED, None),
+            e(-32000, None),
+            e(-32000, Some(serde_json::json!({ "mayHaveArrived": false }))),
+            e(-32000, Some(serde_json::json!("mayHaveArrived"))),
+        ] {
+            assert!(!no.may_have_arrived());
+        }
     }
 }

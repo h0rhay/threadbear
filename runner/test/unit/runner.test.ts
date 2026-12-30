@@ -3,12 +3,17 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { FakeAccounts, FakeAdapter, makeHarness, tick, tmpDir, withCodex } from '../helpers/fakes.ts';
+import { nullLogger } from '../../src/log.ts';
 import { checkSequence, checkSummary } from '../helpers/protocol-check.ts';
 import { makePng } from '../helpers/png.ts';
-import { AGENT_MESSAGE_PREFIX, RpcError, type ModelChoice } from '../../src/protocol.ts';
-import { MODEL_LIST_RETRY_MS, MODEL_LIST_TIMEOUT_MS, SessionNotFoundError } from '../../src/adapters/types.ts';
+import { pluginsFor } from '../helpers/plugins.ts';
+import { AGENT_MESSAGE_PREFIX, CARRY_ON_MOVING, ErrorCode, RpcError, type ModelChoice } from '../../src/protocol.ts';
+import { MODEL_LIST_REFRESH_MS, MODEL_LIST_RETRY_MS, MODEL_LIST_TIMEOUT_MS, SessionNotFoundError } from '../../src/adapters/types.ts';
 import { askedLine, onMissingDisk, UNTIL_RESTART, WROTE_INSTEAD } from '../../src/runner.ts';
 import { PATIENCE_MS } from '../helpers/patience.ts';
+import { Projects } from '../../src/projects.ts';
+import { FakeClock } from '../../src/clock.ts';
+import { ModelListsPending } from '../../src/runner/models.ts';
 
 const MIN = 60_000;
 
@@ -531,10 +536,109 @@ test('snooze releases the CLI, hides the thread, and brings it back unread', asy
   assert.equal(t.needsYou, true);
   // It says it woke, and for how long it was away, until he looks.
   assert.equal(h.events(thread.id).at(-1).text, 'Woke up after hibernating for an hour.');
+  assert.equal(h.events(thread.id).at(-1).woke, true, 'the phone shows it too');
   assert.deepEqual(t.woke, { at: new Date(h.clock.now()).toISOString(), since: new Date(h.clock.now() - 60 * MIN).toISOString() });
   const seen = h.runner.markSeen(thread.id, t.lastSeq).thread;
   assert.equal(seen.needsYou, false);
   assert.equal(seen.woke, undefined);
+});
+
+// Cloud wakes to what was asked while it slept (docs/cloud-runner.md,
+// "Tidying while it's asleep") with a hibernation of its own that has run out.
+test("a Cloud just started ends no hibernation that ran out until it has done what was asked meanwhile", () => {
+  const h = makeHarness();
+  const { thread } = create(h);
+  h.adapter.last.init();
+  h.adapter.last.result();
+  h.runner.markSeen(thread.id, 99);
+  h.runner.holdSnoozes = true;
+  h.runner.update({ threadId: thread.id, snoozedUntil: new Date(h.clock.now() + 60 * MIN).toISOString() });
+  h.clock.advance(3 * 60 * MIN);
+  assert.ok(h.runner.get(thread.id).snoozedUntil, 'not before it has looked');
+  // Looked at on the phone before that ran out, or after: it comes back all the same.
+  h.runner.markSeen(thread.id, h.runner.get(thread.id).lastSeq, h.clock.now() - 60 * MIN);
+  h.runner.letSnoozesEnd();
+  const t = h.runner.get(thread.id);
+  assert.deepEqual([t.snoozedUntil, t.needsYou, t.lastSeq > t.lastSeenSeq], [undefined, true, true]);
+});
+
+test('looked at a while ago, as a Cloud hears of it: only what had come by then is seen', () => {
+  const h = makeHarness();
+  const { thread } = create(h);
+  h.adapter.last.init();
+  h.adapter.last.result();
+  const seen = () => { const t = h.runner.get(thread.id); return [t.needsYou, t.lastSeq > t.lastSeenSeq]; };
+  const first = h.runner.get(thread.id).lastSeq;
+  h.clock.advance(MIN);
+  const looked = h.clock.now();
+  h.clock.advance(MIN);
+  h.runner.send(thread.id, 'and the hinges?');
+  h.adapter.last.result();
+  h.runner.markSeen(thread.id, h.runner.get(thread.id).lastSeq, looked);
+  assert.deepEqual([...seen(), h.runner.get(thread.id).lastSeenSeq], [true, true, first]);
+  h.runner.markSeen(thread.id, h.runner.get(thread.id).lastSeq, h.clock.now());
+  assert.deepEqual(seen(), [false, false]);
+  // Its hibernation ended since.
+  h.runner.update({ threadId: thread.id, snoozedUntil: new Date(h.clock.now() + 60 * MIN).toISOString() });
+  h.clock.advance(61 * MIN);
+  h.runner.markSeen(thread.id, h.runner.get(thread.id).lastSeq, h.clock.now() - 30 * MIN);
+  assert.ok(h.runner.get(thread.id).woke);
+  assert.deepEqual(seen(), [true, true]);
+  // A note for its user since, which is no turn and leaves its last activity as it was.
+  h.runner.markSeen(thread.id, h.runner.get(thread.id).lastSeq);
+  h.clock.advance(MIN);
+  h.runner.withhold(h.runner.threads.get(thread.id)!, 'a thread it started finished', 'Read it, and send a message here to carry on.');
+  h.runner.markSeen(thread.id, h.runner.get(thread.id).lastSeq, h.clock.now() - 1000);
+  assert.deepEqual(seen(), [true, true]);
+  h.runner.markSeen(thread.id, h.runner.get(thread.id).lastSeq, h.clock.now());
+  assert.deepEqual(seen(), [false, false]);
+});
+
+test("a thread's record is said to be on disk only once it is", () => {
+  const h = makeHarness();
+  const { thread } = create(h);
+  h.adapter.last.init();
+  h.adapter.last.result();
+  const onDisk = () => (JSON.parse(fs.readFileSync(path.join(h.cfg.home, 'threads', thread.id, 'thread.json'), 'utf8')) as { title: string }).title;
+  h.runner.update({ threadId: thread.id, title: 'One' });
+  assert.equal(h.runner.savedNow(thread.id), true);
+  assert.equal(onDisk(), 'One');
+  const save = h.runner.store.save.bind(h.runner.store);
+  h.runner.store.save = () => { throw new Error('disk full'); };
+  h.runner.update({ threadId: thread.id, title: 'Two' });
+  assert.equal(h.runner.savedNow(thread.id), false);
+  h.runner.store.save = save;
+  assert.equal(h.runner.savedNow(thread.id), true);
+  assert.equal(onDisk(), 'Two');
+});
+
+test("a Cloud catching up wakes what slept until it started, unless what was asked meanwhile ended that", () => {
+  const h = makeHarness();
+  const ids = ['left', 'archived', 'later', 'again', 'cut off'].map((text) => {
+    const { thread } = create(h, { text });
+    h.adapter.last.init();
+    if (text !== 'cut off') h.adapter.last.result();
+    return thread.id;
+  });
+  const [left, archived, later, again, cut] = ids as [string, string, string, string, string];
+  for (const id of ids) h.runner.update({ threadId: id, snoozedUntil: 'restart' });
+  h.runner.threads.get(cut)!.rec.stoppedMidTurn = { turnId: 't', at: new Date(h.clock.now()).toISOString() };
+  h.runner.flush();
+  const next = h.restart((r) => (r.holdSnoozes = true));
+  const sleeping = (id: string) => Boolean(next.runner.get(id).snoozedUntil);
+  assert.deepEqual([left, archived, later].map(sleeping), [true, true, true], 'not before it has looked');
+  assert.equal(sleeping(cut), false, 'its turn goes on from where it was');
+  const tomorrow = new Date(h.clock.now() + 24 * 60 * MIN).toISOString();
+  next.runner.update({ threadId: archived, archived: true });
+  next.runner.update({ threadId: later, snoozedUntil: tomorrow });
+  // Until it next starts, asked for since it started.
+  next.runner.update({ threadId: again, snoozedUntil: 'restart' });
+  next.runner.letSnoozesEnd();
+  assert.equal(sleeping(left), false);
+  assert.ok(next.runner.get(left).woke);
+  assert.equal(next.runner.get(archived).woke, undefined);
+  assert.equal(next.runner.get(later).snoozedUntil, tomorrow);
+  assert.equal(sleeping(again), true);
 });
 
 // Archived while hibernating, it woke in the archive anyway: a "Woke up"
@@ -1163,6 +1267,58 @@ test("a model list that couldn't be read is read again a while later, and again 
   await tick();
   assert.equal(calls, 3, 'its install changed');
   assert.deepEqual(models(), [opus, sonnet]);
+});
+
+test("Antigravity refusing its sign-in on a locked Mac isn't a warning; unlocked it still is", async () => {
+  const agy = new FakeAdapter('antigravity');
+  const warned: string[] = [];
+  const told: string[] = [];
+  let locked = true;
+  agy.models = async () => {
+    throw Object.assign(new Error('Authentication required'), { name: 'AcpRpcError' });
+  };
+  const h = makeHarness(undefined, {}, {
+    adapters: { antigravity: agy },
+    accounts: new FakeAccounts([{ id: 'antigravity-main', provider: 'antigravity', title: 'Gemini', configDir: '/tmp/agy' }]),
+    log: { ...nullLogger, warn: (m) => warned.push(m), info: (m) => told.push(m) },
+    screenLocked: async () => locked,
+  });
+  await h.runner.probeModels();
+  assert.deepEqual(warned, []);
+  assert.ok(told.some((m) => /model list/.test(m)));
+  locked = false;
+  h.clock.advance(MODEL_LIST_RETRY_MS);
+  await h.runner.probeModels();
+  assert.deepEqual(warned, ['could not read the model list']);
+});
+
+test("a login's model list is read again an hour on, so a model the lab adds turns up without a restart", async () => {
+  const h = makeHarness(undefined, {}, { accounts: new FakeAccounts([{ id: 'claude-main', provider: 'claude', title: 'Claude', configDir: '/tmp/claude' }]) });
+  const opus = { id: 'opus', model: 'claude-opus-5-5', title: 'Opus' };
+  const newer = { id: 'fable', model: 'claude-fable-5-2', title: 'Fable' };
+  let calls = 0;
+  let list = [opus];
+  h.adapter.models = async () => {
+    calls++;
+    return list;
+  };
+  const models = () => h.runner.hello().accounts.find((a) => a.id === 'claude-main')?.models;
+  await h.runner.probeModels();
+  assert.deepEqual(models(), [opus]);
+  list = [newer, opus];
+  h.clock.advance(MODEL_LIST_REFRESH_MS - 1);
+  h.runner.rescanAccounts();
+  await tick();
+  assert.equal(calls, 1, 'not before the hour');
+  h.clock.advance(1);
+  h.runner.rescanAccounts();
+  await tick();
+  await tick();
+  assert.equal(calls, 2);
+  assert.deepEqual(models(), [newer, opus]);
+  h.runner.rescanAccounts();
+  await tick();
+  assert.equal(calls, 2, 'then not again until the next hour');
 });
 
 test('a CLI that dies mid-turn fails the turn with an error event', () => {
@@ -2099,44 +2255,44 @@ test('panels.convexKey makes a deploy key in the project folder, for the panel o
   await assert.rejects(h.runner.convexPanelLogin(thread.id, 'nope'), /no panel called nope/);
 });
 
-test('patch files give a thread actions; a command action runs in the folder and lands in the transcript', async () => {
-  const root = tmpDir();
-  const project = path.join(root, 'app');
-  fs.mkdirSync(path.join(project, '.threadbear/patches'), { recursive: true });
-  fs.writeFileSync(path.join(project, '.threadbear/patches/tools.ts'), `export default { actions: [
-    { title: "Say hi", run: "echo hi from $PWD; echo thread $THREADBEAR_THREAD_ID" },
-    { title: "Fail", run: "echo bad >&2; exit 2" },
-    { title: "Explain", prompt: "Explain this folder." },
-    { title: "Docs", url: "https://example.com/docs" },
-  ] };`);
+test("a plugin's buttons: a command runs in the folder and lands in the transcript, a page opens, and words are sent", { skip: process.platform === 'win32' }, async () => {
+  const project = fs.realpathSync(tmpDir());
   const opened: string[] = [];
-  const h = makeHarness(undefined, {}, { panelsRoot: root, actionShell: ['/bin/sh', '-c'], actionTimeoutMs: 5000, openUrl: async (u: string) => void opened.push(u) });
+  const h = makeHarness(undefined, {}, { actionShell: ['/bin/sh', '-c'], actionTimeoutMs: 5000, openUrl: async (u: string) => void opened.push(u) });
+  // Left from when plugins were an experiment: nothing reads it.
+  fs.writeFileSync(path.join(h.home, 'runner.json'), JSON.stringify({ experiments: { plugins: false } }));
+  const plugins = pluginsFor(h);
+  const id = plugins.turnOn('tools', {
+    contributions: [
+      { id: 'hi', kind: 'button', title: 'Say hi', run: ['sh', 'hi.sh'] },
+      { id: 'fail', kind: 'button', title: 'Fail', run: ['sh', 'fail.sh'] },
+      { id: 'explain', kind: 'button', title: 'Explain', prompt: 'Explain this folder.' },
+      { id: 'docs', kind: 'button', title: 'Docs', url: 'https://example.com/docs' },
+      { id: 'wait', kind: 'button', title: 'Wait', run: ['sleep', '1'] },
+    ],
+  });
+  fs.writeFileSync(path.join(project, 'hi.sh'), 'echo hi from $PWD');
+  fs.writeFileSync(path.join(project, 'fail.sh'), 'echo bad >&2; exit 2');
   const { thread } = create(h, { cwd: project });
-  // The first summary has the built-in bits only; the files follow.
-  assert.equal(thread.actions, undefined);
   await tick();
   await h.runner.patchesIdle();
   const loaded = h.runner.get(thread.id);
   assert.deepEqual(checkSummary(loaded), []);
-  assert.deepEqual(loaded.actions?.map((a) => a.id), ['tools.say-hi', 'tools.fail', 'tools.explain', 'tools.docs']);
-  assert.deepEqual(loaded.patches, [{ id: 'tools', source: 'project', file: path.join(project, '.threadbear/patches/tools.ts') }]);
-  // No note for patches found on the first read.
+  assert.deepEqual(loaded.actions?.map((a) => a.id), ['hi', 'fail', 'explain', 'docs', 'wait'].map((a) => `plugin.${id}.${a}`));
   assert.ok(!h.events(thread.id).some((e) => e.type === 'system.note'));
+  const press = (a: string) => h.runner.runAction(thread.id, `plugin.${id}.${a}`);
 
-  const r = await h.runner.runAction(thread.id, 'tools.say-hi');
+  const r = await press('hi');
   assert.equal(r.ok, true);
   assert.equal(r.exitCode, 0);
   const run = h.events(thread.id).find((e) => e.type === 'action.run');
   assert.ok(run);
   assert.equal(run.seq, r.seq);
   assert.deepEqual(checkSequence(h.events(thread.id).filter((e) => !e.type.endsWith('.delta'))), []);
-  assert.equal(run.actionId, 'tools.say-hi');
-  assert.equal(run.title, 'Say hi');
-  assert.equal(run.patch, 'tools');
-  assert.match(run.text, new RegExp(`hi from ${fs.realpathSync(project)}\nthread ${thread.id}`));
-  assert.equal(run.ok, true);
+  assert.deepEqual([run.actionId, run.title, run.patch, run.ok], [`plugin.${id}.hi`, 'Say hi', `plugin:${id}`, true]);
+  assert.equal(run.text.trim(), `hi from ${project}`);
 
-  const bad = await h.runner.runAction(thread.id, 'tools.fail');
+  const bad = await press('fail');
   assert.equal(bad.ok, false);
   assert.equal(bad.exitCode, 2);
   const failed = h.events(thread.id).filter((e) => e.type === 'action.run').at(-1);
@@ -2146,267 +2302,72 @@ test('patch files give a thread actions; a command action runs in the folder and
   // A url action is opened (for an older app that asks the runner), with
   // nothing added to the transcript.
   const before = h.events(thread.id).length;
-  const page = await h.runner.runAction(thread.id, 'tools.docs');
+  const page = await press('docs');
   assert.equal(page.ok, true);
   assert.equal(page.seq, undefined);
   assert.deepEqual(opened, ['https://example.com/docs']);
   assert.equal(h.events(thread.id).length, before);
 
+  const first = press('wait');
+  await tick();
+  await assert.rejects(press('wait'), (e: RpcError) => e.code === -32020 && /already running/.test(e.message));
+  assert.equal((await first).ok, true);
+
   // A prompt action is a message.
-  const sent = await h.runner.runAction(thread.id, 'tools.explain');
+  const sent = await press('explain');
   assert.ok(sent.turnId);
   const messages = h.events(thread.id).filter((e) => e.type === 'user.message');
   assert.equal(messages.at(-1).text, 'Explain this folder.');
 
-  await assert.rejects(h.runner.runAction(thread.id, 'tools.nope'), (e: RpcError) => e.code === -32602);
+  await assert.rejects(press('nope'), (e: RpcError) => e.code === -32602);
 });
 
-test('a patch file written later is noticed within the TTL and said in the transcript; two runs of one action at once are refused', async () => {
-  const root = tmpDir();
-  const project = path.join(root, 'app');
-  fs.mkdirSync(project, { recursive: true });
-  const h = makeHarness(undefined, {}, { panelsRoot: root, actionShell: ['/bin/sh', '-c'], actionTimeoutMs: 5000 });
+test("a plugin's check that keeps failing is told to the agent twice at most, until a person says something", { skip: process.platform === 'win32' }, async () => {
+  const project = fs.realpathSync(tmpDir());
+  const h = makeHarness(undefined, {}, { actionShell: ['/bin/sh', '-c'], actionTimeoutMs: 5000 });
+  const plugins = pluginsFor(h);
+  const id = plugins.turnOn('checks', { contributions: [{ id: 'types', kind: 'afterTurn', title: 'Typecheck', run: ['sh', 'types.sh'], edited: '**/*.ts' }, { id: 'count', kind: 'afterTurn', title: 'Count', run: ['echo', 'counted'], tell: 'never' }] });
+  fs.writeFileSync(path.join(project, 'types.sh'), "echo 'a.ts(1,1): error TS1' >&2; exit 1");
+  plugins.start(id, project);
   const { thread } = create(h, { cwd: project });
   await tick();
   await h.runner.patchesIdle();
-  assert.equal(h.runner.get(thread.id).patches, undefined);
-  fs.mkdirSync(path.join(project, '.threadbear/patches'), { recursive: true });
-  fs.writeFileSync(path.join(project, '.threadbear/patches/slow.ts'), `export default { actions: [{ title: "Wait", run: "sleep 1" }], panels: [{ title: "Docs", url: "http://localhost:8000" }] };`);
-  h.clock.advance(16_000);
-  h.runner.get(thread.id);
-  await tick();
-  await h.runner.patchesIdle();
-  const notes = h.events(thread.id).filter((e) => e.type === 'system.note').map((e) => e.text);
-  assert.deepEqual(notes, ['Patch slow added: action Wait, panel Docs.']);
-  assert.equal(h.runner.get(thread.id).panels?.[0].id, 'slow.docs');
-
-  const first = h.runner.runAction(thread.id, 'slow.wait');
-  await tick();
-  await h.runner.patchesIdle();
-  await assert.rejects(h.runner.runAction(thread.id, 'slow.wait'), (e: RpcError) => e.code === -32020 && /already running/.test(e.message));
-  assert.equal((await first).ok, true);
-
-  // Broken later: said once, not on every read.
-  fs.writeFileSync(path.join(project, '.threadbear/patches/slow.ts'), `export default 42;`);
-  const later = new Date(Date.now() + 5000);
-  fs.utimesSync(path.join(project, '.threadbear/patches/slow.ts'), later, later);
-  for (let i = 0; i < 2; i++) {
-    h.clock.advance(16_000);
-    h.runner.get(thread.id);
-    await tick();
-    await h.runner.patchesIdle();
-  }
-  const after = h.events(thread.id).filter((e) => e.type === 'system.note').map((e) => e.text);
-  assert.deepEqual(after.slice(1), ['Patch slow couldn\'t load: The default export should be an object with actions and/or panels.']);
-  assert.equal(h.runner.get(thread.id).actions, undefined);
-});
-
-test('live state: threads in the same folder share one run of a command, and a slow one is joined, not started again', async () => {
-  const root = tmpDir();
-  const project = path.join(root, 'app');
-  fs.mkdirSync(path.join(project, '.threadbear/patches'), { recursive: true });
-  fs.writeFileSync(path.join(project, 'count'), '2');
-  // Each run adds a line to runs, so the test can count them.
-  fs.writeFileSync(path.join(project, '.threadbear/patches/review.ts'), `
-    const count = async ({ sh }) => Number((await sh("echo run >> runs; cat count")).trim());
-    export default { actions: [{ title: "Your turn", prompt: "Do my comments.", badge: count }] };`);
-  const h = makeHarness(undefined, {}, { panelsRoot: root, actionShell: ['/bin/sh', '-c'], actionTimeoutMs: 5000 });
-  const a = create(h, { cwd: project }).thread;
-  const b = create(h, { cwd: project }).thread;
-  const settle = async () => {
-    for (let i = 0; i < 50; i++) {
-      await new Promise((r) => setTimeout(r, 10));
-      await tick();
-    }
-    await h.runner.patchesIdle();
-  };
-  await settle();
-  const runs = () => fs.readFileSync(path.join(project, 'runs'), 'utf8').trim().split('\n').length;
-  assert.deepEqual([a, b].map((t) => h.runner.get(t.id).actions?.[0].badge), [2, 2]);
-  assert.equal(runs(), 1, 'one run for both threads');
-  h.clock.advance(21_000);
-  await settle();
-  assert.equal(runs(), 2, 'the next poll runs it again, once');
-});
-
-test('live state: a when chip comes and goes by itself on the poll, with its badge', async () => {
-  const root = tmpDir();
-  const project = path.join(root, 'app');
-  fs.mkdirSync(path.join(project, '.threadbear/patches'), { recursive: true });
-  // A comment count in a file stands in for tandem comments --json.
-  fs.writeFileSync(path.join(project, 'count'), '0');
-  fs.writeFileSync(path.join(project, '.threadbear/patches/review.ts'), `
-    const count = async ({ sh }) => Number((await sh("cat count")).trim());
-    export default { actions: [{ title: "Your turn", prompt: "Do my comments.", when: async (c) => (await count(c)) > 0, badge: count }] };`);
-  const h = makeHarness(undefined, {}, { panelsRoot: root, actionShell: ['/bin/sh', '-c'], actionTimeoutMs: 5000 });
-  const { thread } = create(h, { cwd: project });
-  const settle = async () => {
-    for (let i = 0; i < 50; i++) {
-      await new Promise((r) => setTimeout(r, 10));
-      await tick();
-    }
-  };
-  await settle();
-  assert.equal(h.runner.get(thread.id).actions, undefined);
-  fs.writeFileSync(path.join(project, 'count'), '3');
-  // No summary asked for: the poll reads it again by itself.
-  h.clock.advance(21_000);
-  // The poll runs a real shell, which a busy Mac can take seconds to start.
-  await until(() => h.runner.get(thread.id).actions !== undefined, 'the chip to show');
-  const shown = h.runner.get(thread.id);
-  assert.deepEqual(shown.actions?.map((a) => [a.title, a.badge]), [['Your turn', 3]]);
-  assert.deepEqual(checkSummary(shown), []);
-  // A chip coming and going isn't a patch change worth a note.
-  assert.ok(!h.events(thread.id).some((e) => e.type === 'system.note'));
-  fs.writeFileSync(path.join(project, 'count'), '0');
-  h.clock.advance(21_000);
-  await until(() => h.runner.get(thread.id).actions === undefined, 'the chip to go');
-});
-
-test('live state: a command action that changes what its chips ask swaps them straight away, without waiting for the poll', async () => {
-  const root = tmpDir();
-  const project = path.join(root, 'app');
-  fs.mkdirSync(path.join(project, '.threadbear/patches'), { recursive: true });
-  fs.writeFileSync(path.join(project, '.threadbear/patches/server.ts'), `
-    import fs from "node:fs";
-    const on = async ({ cwd }) => fs.existsSync(cwd + "/running");
-    export default { actions: [
-      { title: "Start", run: "touch running", when: async (c) => !(await on(c)) },
-      { title: "Stop", run: "rm running", when: on },
-    ] };`);
-  const h = makeHarness(undefined, {}, { panelsRoot: root, actionShell: ['/bin/sh', '-c'], actionTimeoutMs: 5000 });
-  const { thread } = create(h, { cwd: project });
-  const titles = () => h.runner.get(thread.id).actions?.map((a) => a.title);
-  await until(() => titles()?.length === 1, 'the patch to load');
-  assert.deepEqual(titles(), ['Start']);
-  await h.runner.runAction(thread.id, 'server.start');
-  await h.runner.patchesIdle();
-  assert.deepEqual(titles(), ['Stop'], 'no clock advanced: read again because the action ran');
-  await h.runner.runAction(thread.id, 'server.stop');
-  await h.runner.patchesIdle();
-  assert.deepEqual(titles(), ['Start']);
-});
-
-// The turn's end asks for live state again (the agent may have resolved
-// comments or started a server). It went through refreshPatches, which
-// drops the ask while a read is going, so a poll's read that looked before
-// the turn's change stood until the next poll, 20 s later (13 Nov 2026,
-// the implicit state machines scan; the same shape as 589c357f4).
-test("live state: a turn's end while a poll's read is going reads again once that read ends", async () => {
-  const root = tmpDir();
-  const project = path.join(root, 'app');
-  const gate = tmpDir();
-  fs.mkdirSync(path.join(project, '.threadbear/patches'), { recursive: true });
-  // The chip shows while `on` exists. With `hold` there, a read notes what
-  // it saw, then waits for `go` before answering with it.
-  fs.writeFileSync(path.join(project, '.threadbear/patches/server.ts'), `
-    import fs from "node:fs";
-    const gate = ${JSON.stringify(gate)};
-    const on = async ({ cwd }) => {
-      const seen = fs.existsSync(cwd + "/on");
-      if (fs.existsSync(gate + "/hold")) {
-        fs.writeFileSync(gate + "/entered", "");
-        while (!fs.existsSync(gate + "/go")) await new Promise((r) => setTimeout(r, 10));
-      }
-      return seen;
-    };
-    export default { actions: [{ title: "Stop", run: "rm on", when: on }] };`);
-  const h = makeHarness(undefined, {}, { panelsRoot: root, actionShell: ['/bin/sh', '-c'], actionTimeoutMs: 5000 });
-  const { thread } = create(h, { cwd: project });
-  await until(() => h.adapter.last !== undefined && h.runner.get(thread.id).patches?.length === 1, 'the CLI to start and the patch to load');
   const s = h.adapter.last;
   s.init();
-  await h.runner.patchesIdle();
-  assert.equal(h.runner.get(thread.id).actions, undefined);
-
-  // The poll's read starts, and looks before the turn starts the server.
-  fs.writeFileSync(path.join(gate, 'hold'), '');
-  h.clock.advance(21_000);
-  await until(() => fs.existsSync(path.join(gate, 'entered')), "the poll's read to start");
-  fs.writeFileSync(path.join(project, 'on'), '');
+  const runs = () => h.events(thread.id).filter((e) => e.type === 'action.run');
+  const told = () => h.events(thread.id).filter((e) => e.type === 'user.message' && e.origin === 'runner');
+  // A turn that edits nothing: only the one for every turn runs, and says nothing.
   s.result('completed');
-  await tick();
-  fs.rmSync(path.join(gate, 'hold'));
-  fs.writeFileSync(path.join(gate, 'go'), '');
-  await until(() => h.runner.get(thread.id).actions !== undefined, "the turn's change to show without another poll");
-  assert.deepEqual(h.runner.get(thread.id).actions?.map((a) => a.title), ['Stop']);
-});
-
-test('a turn.end hook runs after a turn that edited a matching file, and a failure is told to the agent twice at most', async () => {
-  const root = tmpDir();
-  const project = path.join(root, 'app');
-  fs.mkdirSync(path.join(project, '.threadbear/patches'), { recursive: true });
-  fs.writeFileSync(path.join(project, '.threadbear/patches/checks.ts'), `export default { hooks: [
-    { title: "Typecheck", on: "turn.end", run: "echo 'a.ts(1,1): error TS1' >&2; exit 1", edited: "**/*.ts" },
-    { title: "Count", on: "turn.end", run: "echo counted", tell: "never" },
-  ] };`);
-  const h = makeHarness(undefined, {}, { panelsRoot: root, actionShell: ['/bin/sh', '-c'], actionTimeoutMs: 5000 });
-  const { thread } = create(h, { cwd: project });
-  await tick();
-  await h.runner.patchesIdle();
-  assert.equal(h.runner.get(thread.id).hooks?.length, 2);
-
-  // A turn that edits nothing: only the unfiltered hook runs, and says nothing.
-  let s = h.adapter.last;
-  s.init();
-  s.text('m1', 'Looked around.');
-  s.result('completed');
-  const runsSoFar = () => h.events(thread.id).filter((e) => e.type === 'action.run');
-  await until(() => runsSoFar().length >= 1, 'the first hook run');
-  let runs = runsSoFar();
-  assert.deepEqual(runs.map((e) => [e.actionId, e.ok, e.trigger]), [['checks.count', true, 'turn.end']]);
-  assert.equal(h.events(thread.id).filter((e) => e.type === 'user.message').length, 1);
-  assert.deepEqual(checkSequence(h.events(thread.id).filter((e) => !e.type.endsWith('.delta'))), []);
-
-  // A turn that edits a .ts file: Typecheck runs, fails, and the agent hears.
-  h.runner.send(thread.id, 'Edit a.ts');
-  s.out({ kind: 'event', event: { type: 'tool.call', itemId: 'c1', name: 'Edit', kind: 'edit', title: 'Edit a.ts', input: { file_path: path.join(project, 'a.ts') } } });
-  s.out({ kind: 'event', event: { type: 'tool.result', itemId: 'c1', ok: true, text: '', truncated: false, images: [] } });
-  s.result('completed');
-  await until(() => runsSoFar().length >= 3, 'both hooks after the edit');
-  runs = runsSoFar();
-  assert.equal(runs.length, 3);
-  const typecheck = runs.find((e) => e.actionId === 'checks.typecheck');
-  assert.equal(typecheck.ok, false);
-  assert.equal(typecheck.exitCode, 1);
-  assert.match(typecheck.text, /error TS1/);
-  let told = h.events(thread.id).filter((e) => e.type === 'user.message' && e.origin === 'runner');
-  assert.equal(told.length, 1);
-  assert.match(told[0].text, /^\[Threadbear hook\] Typecheck \(patch checks\) ran after your turn and failed \(exit 1\):\n\n```\na\.ts\(1,1\): error TS1\n```/);
-  assert.equal(h.runner.get(thread.id).status, 'running', 'the hook message started a turn');
-
-  // The agent "fixes" it, editing the file again; the hook fails again and
-  // is told again, then after the limit it's only posted.
-  // Two more turns: the second told run, then one past the limit, after
-  // which no turn starts (so there's no third to try in).
-  for (let i = 0; i < 2; i++) {
-    const before = runsSoFar().length;
-    s.out({ kind: 'event', event: { type: 'edit.diff', itemId: `e${i}`, path: 'a.ts', hunks: [] } });
-    s.result('completed');
-    await until(() => runsSoFar().length >= before + 2, `hook run ${i}`);
-    await tick(5);
-  }
-  told = h.events(thread.id).filter((e) => e.type === 'user.message' && e.origin === 'runner');
-  assert.equal(told.length, 2, 'told twice, then left in the transcript');
-  assert.equal(h.events(thread.id).filter((e) => e.actionId === 'checks.typecheck').length, 3, 'but it still ran every time');
+  await until(() => runs().length === 1, 'the check for every turn');
+  assert.deepEqual(runs().map((e) => [e.actionId, e.ok, e.trigger]), [[`plugin.${id}.count`, true, 'turn.end']]);
   assert.equal(h.runner.get(thread.id).status, 'idle');
 
-  // A message from a person resets the count.
+  const edit = (itemId: string) => s.out({ kind: 'event', event: { type: 'edit.diff', itemId, path: 'a.ts', hunks: [] } });
+  h.runner.send(thread.id, 'Edit a.ts');
+  for (const turn of [1, 2, 3]) {
+    edit(`e${turn}`);
+    s.result('completed');
+    await until(() => runs().length === 1 + turn * 2, `the checks after turn ${turn}`);
+    await tick(5);
+    // The third time it's only in the transcript.
+    assert.equal(told().length, Math.min(turn, 2));
+    assert.equal(h.runner.get(thread.id).status, turn < 3 ? 'running' : 'idle');
+  }
+  assert.match(told()[0].text, /^\[Threadbear hook\] Typecheck \(plugin checks\) ran after your turn and failed \(exit 1\):\n\n```\na\.ts\(1,1\): error TS1\n```/);
+
   h.runner.send(thread.id, 'Try once more');
-  s.out({ kind: 'event', event: { type: 'edit.diff', itemId: 'e9', path: 'a.ts', hunks: [] } });
-  const before = runsSoFar().length;
+  edit('e4');
   s.result('completed');
-  await until(() => runsSoFar().length >= before + 2, 'the last hook run');
+  await until(() => runs().length === 9, 'the last checks');
   await tick(5);
-  assert.equal(h.events(thread.id).filter((e) => e.type === 'user.message' && e.origin === 'runner').length, 3);
+  assert.equal(told().length, 3);
 });
 
-test('hooks don\'t run after an interrupted or failed turn, or a turn the runner opened for background work', async () => {
-  const root = tmpDir();
-  const project = path.join(root, 'app');
-  fs.mkdirSync(path.join(project, '.threadbear/patches'), { recursive: true });
-  fs.writeFileSync(path.join(project, '.threadbear/patches/h.ts'), `export default { hooks: [{ title: "Every", on: "turn.end", run: "echo ran", tell: "never" }] };`);
-  const h = makeHarness(undefined, {}, { panelsRoot: root, actionShell: ['/bin/sh', '-c'], actionTimeoutMs: 5000 });
+test("a plugin's checks don't run after an interrupted or failed turn", { skip: process.platform === 'win32' }, async () => {
+  const project = fs.realpathSync(tmpDir());
+  const h = makeHarness(undefined, {}, { actionShell: ['/bin/sh', '-c'], actionTimeoutMs: 5000 });
+  const plugins = pluginsFor(h);
+  plugins.start(plugins.turnOn('every', { contributions: [{ id: 'every', kind: 'afterTurn', title: 'Every', run: ['echo', 'ran'], tell: 'never' }] }), project);
   const { thread } = create(h, { cwd: project });
   await tick();
   const s = h.adapter.last;
@@ -2419,7 +2380,7 @@ test('hooks don\'t run after an interrupted or failed turn, or a turn the runner
   assert.equal(h.events(thread.id).filter((e) => e.type === 'action.run').length, 0);
   h.runner.send(thread.id, 'and again');
   s.result('completed');
-  await until(() => h.events(thread.id).some((e) => e.type === 'action.run'), 'the hook after a completed turn');
+  await until(() => h.events(thread.id).some((e) => e.type === 'action.run'), 'the check after a completed turn');
   assert.equal(h.events(thread.id).filter((e) => e.type === 'action.run').length, 1);
 });
 
@@ -2772,6 +2733,15 @@ test('sharing: a link that stays across off and on, and a new link on request', 
   t = h.runner.share(thread.id, { access: 'link', newLink: true }).thread;
   assert.notEqual(t.share!.slug, slug);
 
+  // Pictures go with it until they're turned off, and stay off across off and on.
+  assert.equal(t.share!.pictures, true);
+  t = h.runner.share(thread.id, { pictures: false }).thread;
+  assert.deepEqual([t.share!.access, t.share!.pictures], ['link', false]);
+  h.runner.share(thread.id, { access: 'off' });
+  t = h.runner.share(thread.id, { access: 'link' }).thread;
+  assert.deepEqual([t.share!.access, t.share!.pictures], ['link', false]);
+  assert.throws(() => h.runner.share(create(h).thread.id, { pictures: false }), /isn't shared/);
+
   // Sharing with specific people went on 29 Oct.
   assert.throws(() => h.runner.share(thread.id, { access: 'people' as 'link' }), RpcError);
   assert.equal(h.runner.get(thread.id).share!.access, 'link');
@@ -3012,6 +2982,197 @@ test('carry-on follow-ups survive non-Mike wakes unless replaced, cleared, switc
   assert.equal(lastDone(h2).next, undefined);
 });
 
+// The Done card's "Start it in a new thread" (threads.carryOn): a row the
+// card no longer has, by text or by place, makes nothing, so a stale click
+// from a slow app can't start the wrong follow-up.
+test("carrying a follow-up on in a new thread is refused when the row isn't on the card any more, and nothing is made", async () => {
+  const h = makeHarness();
+  const { thread } = create(h);
+  const s = h.adapter.last;
+  s.init();
+  endTurnCall(s, 'e1', { needs: 'nothing', next: ['Ship the iPhone build', 'Check the website'] });
+  s.result('completed');
+  const count = h.runner.list().length;
+  const gone = (p: { threadId: string; index: number; text: string }) =>
+    assert.rejects(h.runner.startFollowUp(p), (e: unknown) => e instanceof RpcError && e.code === -32602 && e.message === "That follow-up isn't on the card any more.");
+  await gone({ threadId: thread.id, index: 0, text: 'Ship the Android build' });
+  await gone({ threadId: thread.id, index: 1, text: 'Ship the iPhone build' });
+  await gone({ threadId: thread.id, index: 2, text: 'Check the website' });
+  await gone({ threadId: thread.id, index: -1, text: 'Ship the iPhone build' });
+  await gone({ threadId: thread.id, index: 0.5, text: 'Ship the iPhone build' });
+  // Mike's message clears the card's follow-ups.
+  h.runner.send(thread.id, 'Something else first');
+  await gone({ threadId: thread.id, index: 0, text: 'Ship the iPhone build' });
+  assert.equal(h.runner.list().length, count);
+  assert.equal(h.events(thread.id).filter((e) => e.type === 'system.note' && e.startedThreadId).length, 0);
+});
+
+test("carrying a follow-up on: Mike's own thread in the source's main checkout, login, model, effort, mode and projects, with a line back and a note linking it", async () => {
+  const root = tmpDir();
+  const main = path.join(root, 'app');
+  const wt = path.join(root, 'slot-1');
+  for (const d of [path.join(main, 'runner'), path.join(wt, 'runner')]) fs.mkdirSync(d, { recursive: true });
+  const projects = new Projects({ home: tmpDir(), clock: new FakeClock(), log: nullLogger, userHome: root });
+  const h = makeHarness(undefined, {}, { projects, panelsRoot: root });
+  projects.start(h.runner);
+  const p = projects.create({ title: 'Pantry', folders: [main], by: 'mike' });
+  const { thread } = create(h, { cwd: path.join(wt, 'runner'), permissionMode: 'ask', effort: 'high', projectIds: [p.id] });
+  const src = h.runner.mustGet(thread.id);
+  // As a worktree of its own would be (worktrees.ts).
+  src.rec.worktree = { repo: 'app', mainCheckout: main, path: wt, branch: `thread/${thread.id.slice(0, 8)}`, base: 'abc' };
+  h.runner.update({ threadId: thread.id, title: 'Fix the jump' });
+  const s = h.adapter.last;
+  s.init();
+  endTurnCall(s, 'e1', { needs: 'nothing', next: ['Ship the iPhone build', 'Check the website'] });
+  s.result('completed');
+  const card = structuredClone(src.rec.needs);
+  assert.deepEqual(card?.next, ['Ship the iPhone build', 'Check the website']);
+
+  const { thread: made } = await h.runner.startFollowUp({ threadId: thread.id, index: 0, text: 'Ship the iPhone build' });
+  assert.notEqual(made.id, thread.id);
+  const rec = h.runner.mustGet(made.id).rec;
+  assert.equal(rec.cwd, path.join(main, 'runner'), 'the main checkout, at the same subfolder');
+  assert.equal(rec.accountId, src.rec.accountId);
+  assert.equal(rec.model, src.rec.model);
+  assert.equal(rec.effort, 'high');
+  assert.equal(rec.permissionMode, 'ask');
+  assert.equal(rec.startedBy, undefined, "Mike's own: it neither nests nor goes in the quiet inbox");
+  assert.deepEqual(made.projects?.map((m) => m.title), ['Pantry']);
+  const first = h.adapter.last.sent.at(-1)!.text;
+  assert.equal(first, `Ship the iPhone build\n\n(Carried on from "Fix the jump", thread ${thread.id.slice(0, 8)}. Use read_thread on it for the context.)`);
+
+  // The source keeps its card, and gets a note naming the new thread.
+  const note = h.events(thread.id).at(-1);
+  assert.equal(note.type, 'system.note');
+  assert.equal(note.startedThreadId, made.id);
+  assert.equal(note.text, 'Started a new thread from a follow-up: "Ship the iPhone build".');
+  assert.equal(note.turnId, undefined);
+  assert.deepEqual([src.rec.needs?.seq, src.rec.needs?.next], [card?.seq, card?.next]);
+  assert.deepEqual(src.rec.needs?.carried, [{ index: 0, text: 'Ship the iPhone build', threadId: made.id }]);
+  assert.equal(h.runner.get(thread.id).needs, 'nothing');
+
+  // A second, and the card still has both rows.
+  await h.runner.startFollowUp({ threadId: thread.id, index: 1, text: 'Check the website' });
+  assert.equal(h.adapter.last.sent.at(-1)!.text, `Check the website\n\n(Carried on from "Fix the jump", thread ${thread.id.slice(0, 8)}. Use read_thread on it for the context.)`);
+  assert.deepEqual(src.rec.needs?.next, card?.next);
+  assert.equal(src.rec.needs?.carried?.length, 2);
+});
+
+// Cross-lab review of threads.carryOn (Codex, 21 Dec 2026): the source was
+// read once, before the model lists loaded, so a card cleared or a mode
+// lowered meanwhile still made a thread at the old reach; and its first
+// message had no ceiling, as a thread-started create's has.
+test('carrying a follow-up on reads the source again as the thread is made, and holds its first message to the mode the source had', async () => {
+  const h = makeHarness();
+  const { thread } = create(h, { permissionMode: 'full' });
+  const s = h.adapter.last;
+  s.init();
+  endTurnCall(s, 'e1', { needs: 'nothing', next: ['Ship it', 'Check it'] });
+  s.result('completed');
+  const src = h.runner.mustGet(thread.id);
+  // The model lists are still loading once: whatever happens meanwhile happens then.
+  let meanwhile: (() => void) | undefined;
+  const make = h.runner.create.bind(h.runner);
+  h.runner.create = ((p: Parameters<typeof make>[0], o?: Parameters<typeof make>[1]) => {
+    if (meanwhile) throw new ModelListsPending([h.runner.accounts.get('claude-3')!]);
+    return make(p, o);
+  }) as typeof make;
+  h.runner.probeModels = async () => {
+    meanwhile?.();
+    meanwhile = undefined;
+  };
+  // Lowered to Ask while it waited: the new thread starts on Ask, its first message held there.
+  meanwhile = () => h.runner.update({ threadId: thread.id, permissionMode: 'ask' });
+  const { thread: made } = await h.runner.startFollowUp({ threadId: thread.id, index: 0, text: 'Ship it' });
+  const rec = h.runner.mustGet(made.id).rec;
+  assert.equal(rec.permissionMode, 'ask');
+  assert.equal(rec.scheduleStartCeiling, 'ask');
+  assert.equal(rec.startedBy, undefined);
+  // The card went while it waited (Mike wrote): nothing is made.
+  meanwhile = () => { delete src.rec.needs!.next; };
+  const count = h.runner.list().length;
+  await assert.rejects(h.runner.startFollowUp({ threadId: thread.id, index: 1, text: 'Check it' }), (e: unknown) => e instanceof RpcError && e.code === -32602);
+  assert.equal(h.runner.list().length, count);
+});
+
+// Both reviewers: an iPhone that timed out and was tapped again, or the
+// website's Stop waiting then Start again, made a second thread each time.
+test('carrying the same follow-up on again gives back the thread it made, at once or later, until the card changes', async () => {
+  const home = tmpDir();
+  const h = makeHarness(home);
+  const { thread } = create(h);
+  const s = h.adapter.last;
+  s.init();
+  endTurnCall(s, 'e1', { needs: 'nothing', next: ['Ship it', 'Check it'] });
+  s.result('completed');
+  const count = h.runner.list().length;
+  const [a, b] = await Promise.all([
+    h.runner.startFollowUp({ threadId: thread.id, index: 0, text: 'Ship it' }),
+    h.runner.startFollowUp({ threadId: thread.id, index: 0, text: 'Ship it' }),
+  ]);
+  assert.equal(a.thread.id, b.thread.id, 'two taps at once make one thread');
+  const again = await h.runner.startFollowUp({ threadId: thread.id, index: 0, text: 'Ship it' });
+  assert.equal(again.thread.id, a.thread.id, 'a retry gives back the same thread');
+  assert.equal(h.runner.list().length, count + 1);
+  assert.equal(h.events(thread.id).filter((e) => e.type === 'system.note' && e.startedThreadId).length, 1, 'one note for one thread');
+  // Another row is another thread.
+  const other = await h.runner.startFollowUp({ threadId: thread.id, index: 1, text: 'Check it' });
+  assert.notEqual(other.thread.id, a.thread.id);
+  // Kept across a restart.
+  h.runner.flush?.();
+  const h2 = h.restart();
+  assert.equal((await h2.runner.startFollowUp({ threadId: thread.id, index: 0, text: 'Ship it' })).thread.id, a.thread.id);
+  assert.equal(h2.runner.list().length, count + 2);
+  // A new card with the same row is a new follow-up.
+  h2.runner.send(thread.id, 'Go on');
+  const s2 = h2.adapter.last;
+  s2.init();
+  endTurnCall(s2, 'e2', { needs: 'nothing', next: ['Ship it'] });
+  s2.result('completed');
+  const fresh = await h2.runner.startFollowUp({ threadId: thread.id, index: 0, text: 'Ship it' });
+  assert.notEqual(fresh.thread.id, a.thread.id);
+});
+
+// Gemini (round two): a Full thread held back by an email started its
+// follow-up at Full, its first message's ceiling the higher of the two, so
+// lifting the child's hold before that message went let the email's words
+// reach an agent at Full. It starts at the mode the source works at, as a
+// held thread's create_thread does (threadbear-mcp.ts, caller.mode).
+test('a follow-up from a Full thread held back by outside content starts held back, at the mode the source works at', async () => {
+  const h = makeHarness();
+  const { thread } = create(h, { permissionMode: 'full' });
+  const s = h.adapter.last;
+  s.init();
+  endTurnCall(s, 'e1', { needs: 'nothing', next: ['Reply to the email'] });
+  s.result('completed');
+  h.runner.mustGet(thread.id).rec.outside = { source: 'email', since: new Date(h.clock.now()).toISOString() };
+  const { thread: made } = await h.runner.startFollowUp({ threadId: thread.id, index: 0, text: 'Reply to the email' });
+  const rec = h.runner.mustGet(made.id).rec;
+  assert.equal(rec.permissionMode, 'auto');
+  assert.equal(rec.scheduleStartCeiling, 'auto');
+  assert.equal(rec.outside?.source, 'email');
+});
+
+// Round two, both reviewers: the new release making the thread for a
+// draining runner left holes (a handover mid-create, no re-read across its
+// probe, the phone's origin lost). A thread on its way to the new release
+// refuses instead, with words the apps show; handovers are short.
+test('a draining runner refuses to carry a follow-up on until the thread has moved', async () => {
+  const h = makeHarness();
+  const { thread } = create(h, { permissionMode: 'auto' });
+  const s = h.adapter.last;
+  s.init();
+  endTurnCall(s, 'e1', { needs: 'nothing', next: ['Ship it'] });
+  s.result('completed');
+  // Kept there (a job still running, say), not let go yet.
+  await h.runner.beginDrain([thread.id], { onHandedOver: () => {}, backgroundMs: 30 * MIN, ready: () => false });
+  const count = h.runner.list().length;
+  await assert.rejects(h.runner.startFollowUp({ threadId: thread.id, index: 0, text: 'Ship it' }), (e: unknown) => e instanceof RpcError && e.code === ErrorCode.busy && e.message === CARRY_ON_MOVING);
+  assert.equal(h.runner.list().length, count);
+  assert.equal(h.runner.mustGet(thread.id).rec.needs?.carried, undefined);
+  assert.ok(!h.events(thread.id).some((e: { startedThreadId?: string }) => e.startedThreadId));
+});
+
 test('quiet archived threads defer opening event logs until opened while threadIds and sharedSummaries avoid loading patches', async () => {
   const root = tmpDir();
   const project = path.join(root, 'app');
@@ -3087,3 +3248,174 @@ test('markSeen on an already-seen thread is a no-op and does not emit thread.upd
 });
 
 
+
+test('Persistent once follows one local Codex message, never a steering message or another provider', () => {
+  const accounts = new FakeAccounts(withCodex([{ id: 'astra', model: 'astra', title: 'Astra', effortLevels: ['high', 'persistent'] }]));
+  const h = makeHarness(tmpDir(), {}, { accounts });
+  const { thread } = create(h, { accountId: 'codex-main', model: 'astra', effort: 'high', persistentOnce: true });
+  const s = h.codex.last;
+  assert.equal(s.sent[0].persistentOnce, true);
+  s.init();
+  assert.throws(() => h.runner.send(thread.id, 'steer', [], { persistentOnce: true }), /running/);
+  s.result('interrupted');
+  h.runner.send(thread.id, 'ordinary');
+  assert.equal(s.sent.at(-1)?.persistentOnce, undefined);
+  assert.equal(h.runner.get(thread.id).effort, 'high');
+  s.result();
+  h.runner.send(thread.id, 'one more', [], { persistentOnce: true });
+  assert.equal(s.sent.at(-1)?.persistentOnce, true);
+  const other = create(h, { persistentOnce: true });
+  assert.equal(h.adapter.last.sent[0].persistentOnce, undefined);
+  assert.ok(h.events(other.thread.id).some(e => e.type === 'system.note' && e.text.includes('Persistent')));
+});
+
+test('Persistent once checks the new default after clearing an explicit model', () => {
+  const accounts = new FakeAccounts(withCodex([
+    { id: 'astra', model: 'astra', title: 'Astra', effortLevels: ['high', 'persistent'] },
+    { id: 'gpt-6.1-sol', model: 'gpt-6.1-sol', title: 'Sol', effortLevels: ['high'] },
+  ]));
+  const h = makeHarness(tmpDir(), {}, { accounts });
+  const { thread } = create(h, { accountId: 'codex-main', model: 'astra' });
+  const s = h.codex.last;
+  s.init(undefined, 'astra');
+  s.result();
+  h.runner.update({ threadId: thread.id, model: null });
+  h.runner.send(thread.id, 'ordinary', [], { persistentOnce: true });
+  assert.equal(s.sent.at(-1)?.persistentOnce, undefined);
+});
+
+test('Persistent once survives a fresh retry of the same message after a missing Codex session', async () => {
+  const accounts = new FakeAccounts(withCodex([{ id: 'astra', model: 'astra', title: 'Astra', effortLevels: ['high', 'persistent'] }]));
+  const h = makeHarness(tmpDir(), {}, { accounts });
+  const { thread } = await folderGone(h, { accountId: 'codex-main', model: 'astra' }, h.codex);
+  h.runner.send(thread.id, 'keep checking', [], { persistentOnce: true });
+  await tick();
+  const resumed = h.codex.last;
+  assert.equal(resumed.sent[0].persistentOnce, true);
+  resumed.sink.exited(new SessionNotFoundError('gone'));
+  await tick();
+  assert.notEqual(h.codex.last, resumed);
+  assert.equal(h.codex.last.sent[0].persistentOnce, true);
+});
+
+test('Send fast once follows only the requested turn and provider', () => {
+  const home = tmpDir();
+  const accounts = new FakeAccounts();
+  accounts.learn('claude-3', { models: [{ id: 'opus', model: 'claude-opus-5-5', title: 'Opus', supportsFastMode: true }] });
+  const h = makeHarness(home, {}, { accounts });
+  const { thread } = create(h, { model: 'opus', fastOnce: 'claude' });
+  const s = h.adapter.last;
+  assert.equal(s.sent[0].fastOnce, true);
+  s.init();
+  assert.throws(() => h.runner.send(thread.id, 'steer', [], { fastOnce: 'claude' }), /running/);
+  s.result('interrupted');
+  h.runner.send(thread.id, 'ordinary');
+  assert.equal(s.sent.at(-1)?.fastOnce, undefined);
+  s.result();
+  h.runner.send(thread.id, 'other billing', [], { fastOnce: 'codex' });
+  assert.equal(s.sent.at(-1)?.fastOnce, undefined);
+  assert.ok(h.events(thread.id).some(e => e.type === 'system.note' && e.text.includes('Fast')));
+  s.result();
+  h.runner.send(thread.id, 'fast again', [], { fastOnce: 'claude' });
+  assert.equal(s.sent.at(-1)?.fastOnce, true);
+});
+
+test('Send fast once cannot enable paid speed on a model without Fast', () => {
+  const accounts = new FakeAccounts();
+  accounts.learn('claude-3', { models: [{ id: 'opus', model: 'claude-opus-5-5', title: 'Opus' }] });
+  const h = makeHarness(tmpDir(), {}, { accounts });
+  create(h, { model: 'opus', fastOnce: 'claude' });
+  assert.equal(h.adapter.last.sent[0].fastOnce, undefined);
+});
+
+test('opening the picker refreshes Claude and Codex in the background and shares recent reads', async () => {
+  const h = makeHarness(undefined, {}, { accounts: new FakeAccounts(withCodex()) });
+  let reads = 0;
+  const claude: string[] = [];
+  h.adapter.models = async (a) => (claude.push(a.id), [{ id: 'opus', model: 'opus', title: 'Opus' }]);
+  h.codex.models = async () => { reads++; return [{ id: 'new', title: 'New', model: 'new' }]; };
+  h.runner.refreshPickerModels();
+  h.runner.refreshPickerModels();
+  await tick();
+  await tick();
+  assert.equal(reads, 1);
+  assert.equal(h.runner.hello().accounts.find((a) => a.provider === 'codex')?.models?.[0].id, 'new');
+  h.clock.advance(MIN - 1);
+  h.runner.refreshPickerModels();
+  await tick();
+  assert.equal(reads, 1);
+  h.clock.advance(1);
+  h.runner.refreshPickerModels();
+  await tick();
+  assert.equal(reads, 2);
+  assert.deepEqual(claude, ['claude-main', 'claude-3', 'claude-main', 'claude-3']);
+  assert.equal(h.runner.hello().accounts.find((a) => a.id === 'claude-3')?.models?.[0].id, 'opus');
+});
+
+test('OpenCode choices reach the picker while the same probe is still reading effort levels', async () => {
+  const opencode = new FakeAdapter('opencode');
+  const h = makeHarness(undefined, {}, {
+    adapters: { opencode },
+    accounts: new FakeAccounts([{ id: 'opencode-main', provider: 'opencode', title: 'OpenCode', configDir: '/tmp/open' }]),
+  });
+  // Another account update just went out, as happens during startup.
+  h.runner.learnAccount('opencode-main', { defaultModel: 'open/new' });
+  h.notes.length = 0;
+  const choice = { id: 'open/new', model: 'open/new', title: 'New' };
+  const levels = Promise.withResolvers<ModelChoice[]>();
+  const unchecked = new Set([choice.id, 'later']);
+  const later: ModelChoice = { id: 'later', model: 'later', title: 'Later', effortLevels: ['low'] };
+  let reads = 0;
+  opencode.models = async (_a, _signal, publish) => {
+    reads++;
+    publish?.([choice, later], new Set(unchecked));
+    const result = await levels.promise;
+    publish?.(result, unchecked);
+    return result;
+  };
+  h.runner.refreshPickerModels();
+  await tick();
+  const login = () => h.runner.hello().accounts[0];
+  assert.deepEqual(login().models?.[0], choice);
+  assert.equal(h.runner.checkSettings(login(), choice.id, 'high').effort, 'high');
+  assert.equal(h.runner.checkSettings(login(), choice.id, 'persistent').effort, undefined);
+  const updates = () => h.notes.filter((n) => n.method === 'accounts.updated');
+  assert.equal(updates().length, 1);
+  const sameProbe = h.runner.probeModels();
+  unchecked.delete(choice.id);
+  levels.resolve([{ ...choice, effortLevels: ['high'] }, later]);
+  await sameProbe;
+  assert.equal(reads, 1);
+  assert.equal(updates().length, 2);
+  assert.deepEqual(login().models?.[0].effortLevels, ['high']);
+  assert.equal(h.runner.checkSettings(login(), choice.id, 'low').effort, undefined);
+  // The probe ended before checking the other model's cached options.
+  assert.equal(h.runner.checkSettings(login(), later.id, 'high').effort, 'high');
+});
+
+// Project coordinators were removed on 16 Dec 2026. What they left in the
+// data dir still loads: a coordinator's own thread as an ordinary one, with
+// the fields only they wrote ignored, and a hidden helper's not at all.
+test("threads left by project coordinators: the coordinator's is an ordinary thread, a hidden helper's stays on disk unloaded", () => {
+  const h = makeHarness();
+  const coordinator = h.runner.create({ text: 'Keep the project moving', accountId: 'claude-3' }).thread;
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  const helper = h.runner.create({ text: 'Check pantry stock', accountId: 'claude-3' }).thread;
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  h.runner.flush();
+  const file = (id: string) => path.join(h.store.threadDir(id), 'thread.json');
+  const edit = (id: string, extra: Record<string, unknown>) => fs.writeFileSync(file(id), JSON.stringify({ ...JSON.parse(fs.readFileSync(file(id), 'utf8')), ...extra }));
+  edit(coordinator.id, { carriedFrom: 3, queue: [], coordinatorProjectId: 'p_pantry' });
+  edit(helper.id, { coordinatorHelperFor: 'p_pantry' });
+  fs.writeFileSync(path.join(h.home, 'coordinators.json'), '{"coordinators":[]}');
+  const back = h.restart();
+  assert.deepEqual(back.runner.list(['inbox', 'snoozed', 'archived']).map((t) => t.id), [coordinator.id]);
+  assert.equal('coordinatorProjectId' in back.runner.get(coordinator.id), false);
+  back.runner.send(coordinator.id, 'still there?');
+  assert.equal(back.adapter.last.sent.at(-1)!.text.endsWith('still there?'), true, 'it takes a message like any thread');
+  assert.throws(() => back.runner.get(helper.id));
+  assert.equal(JSON.parse(fs.readFileSync(file(helper.id), 'utf8')).coordinatorHelperFor, 'p_pantry', 'left as it was');
+  assert.equal(fs.readFileSync(path.join(h.home, 'coordinators.json'), 'utf8'), '{"coordinators":[]}', 'nothing reads or clears it');
+});

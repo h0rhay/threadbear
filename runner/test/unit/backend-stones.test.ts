@@ -15,7 +15,7 @@ import { tmpDir } from '../helpers/tmp.ts';
 import { load } from '../helpers/convex-memory.ts';
 
 // Plain .mjs (Node built-ins only, as deploy-backend.mjs), loaded as deploy-steps' tests load theirs.
-const { backfillsAt, lastJson, rearmCursor, withStepping } = await import(pathToFileURL(path.join(import.meta.dirname, '..', '..', 'scripts', 'backend-stones.mjs')).href);
+const { backfillsAt, isBackfillDone, lastJson, rearmAll, rearmCursor, REARM_GROW, REARM_TRIES, withStepping } = await import(pathToFileURL(path.join(import.meta.dirname, '..', '..', 'scripts', 'backend-stones.mjs')).href);
 const ROOT = path.join(import.meta.dirname, '..', '..', '..');
 
 function repo() {
@@ -67,6 +67,26 @@ test("the stepping stone is this repo's own stepping.ts with the names in, and t
   for (const name of listed) assert.match(migrations, new RegExp(`\\b${name}\\b`), `${name} has a backfill`);
 });
 
+test('only a confirmed pending backfill or a deployment without migrations:done needs a stepping stone', () => {
+  const cwd = tmpDir();
+  const cli = path.join(cwd, 'node_modules', 'convex', 'bin', 'main.js');
+  fs.mkdirSync(path.dirname(cli), { recursive: true });
+  const check = (body: string, timeoutMs?: number) => {
+    fs.writeFileSync(cli, body);
+    return isBackfillDone('tokenState', ['--prod'], { cwd, env: {} }, timeoutMs);
+  };
+  assert.equal(check(`console.log(JSON.stringify(process.argv.slice(2)) === JSON.stringify(['run', 'migrations:done', '{"name":"tokenState"}', '--prod']))`), true);
+  assert.equal(check('console.log(false)'), false);
+  assert.equal(check(`console.error("Could not find function for 'migrations:done'"); process.exit(1)`), false);
+  assert.equal(check(`console.error("No functions found."); process.exit(1)`), false);
+  assert.throws(() => check('console.error("request timed out"); process.exit(1)'), /could not check tokenState/i);
+  assert.throws(() => check('console.error("Invalid authorization header: private-value"); process.exit(1)'), (e: Error) =>
+    /check the Convex deploy key/i.test(e.message) && !e.message.includes('private-value'));
+  assert.throws(() => check('console.log("no answer")'), /could not check tokenState/i);
+  // Even a CLI that printed true and then hung must release the deploy lock.
+  assert.throws(() => check('console.log(true); process.on("SIGTERM", () => {}); setTimeout(() => {}, 1500)', 150), /timed out/i);
+});
+
 test("convex run's answer is read from its last line of JSON", () => {
   assert.deepEqual(lastJson('Running migrations:run...\n{"done":true}\n'), { done: true });
   assert.equal(lastJson('true'), true);
@@ -81,6 +101,37 @@ test("rearmFailed's answer is the next page's cursor, or null after the last", (
   assert.equal(rearmCursor('null\n'), null);
   assert.throws(() => rearmCursor('3\n'), /other than a cursor/);
   assert.throws(() => rearmCursor('Something went wrong'), /other than a cursor/);
+});
+
+test('a page of failed timers that fails is tried again smaller, and only a run of failures gives up', () => {
+  const asked: { cursor: string | null; numItems: number }[] = [];
+  const answers = [{ status: 1 }, { status: 1 }, { status: 0, stdout: '"p2"\n' }, { status: 1 }, { status: 0, stdout: '' }];
+  let waits = 0;
+  const io = { wait: () => void waits++, describe: () => 'timed out' };
+  rearmAll((args: (typeof asked)[number]) => (asked.push(args), answers.shift()), io);
+  assert.deepEqual(asked, [
+    { cursor: null, numItems: 500 },
+    { cursor: null, numItems: 100 },
+    { cursor: null, numItems: 20 },
+    { cursor: 'p2', numItems: 20 },
+    { cursor: 'p2', numItems: 4 },
+  ]);
+  assert.equal(waits, 3);
+  let runs = 0;
+  waits = 0;
+  assert.throws(() => rearmAll(() => (runs++, { status: 1 }), io), /timers that failed while a machine was off, in 6 tries: timed out/);
+  assert.equal(runs, REARM_TRIES);
+  assert.equal(waits, REARM_TRIES - 1, 'no wait after the last try');
+  assert.throws(() => rearmAll(() => ({ status: 0, stdout: '3' }), io), /other than a cursor/);
+});
+
+test('a backend that only manages small pages is asked for a bigger one now and then, not after each', () => {
+  const PAGES = 3 * REARM_GROW;
+  let done = 0;
+  let waits = 0;
+  rearmAll(({ numItems }: { numItems: number }) => (numItems > 20 ? { status: 1 } : { status: 0, stdout: ++done < PAGES ? `"p${done}"\n` : '' }), { wait: () => void waits++, describe: () => 'timed out' });
+  assert.equal(done, PAGES);
+  assert.equal(waits, 2 + 2, '500 and 100 at the start, then 100 once in every REARM_GROW pages');
 });
 
 // The schema and machines as the stepping stone deploys them: the field

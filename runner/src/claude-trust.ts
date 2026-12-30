@@ -14,7 +14,7 @@
 // them with the scripts they reach; and says what Claude should be started
 // with while they aren't trusted: the folder's settings without any of it.
 //
-// Trust itself is kept with the patches' (patch-trust.ts), per folder,
+// Trust itself is kept with the worktree setups' (patch-trust.ts), per folder,
 // under the same folder key, so a worktree counts as its main checkout.
 import fs, { digestOf } from './trusted-fs.ts';
 import type { Dirent } from 'node:fs';
@@ -23,9 +23,9 @@ import path from 'node:path';
 import { followOptions } from './module-scan.ts';
 import type { PermissionMode } from './protocol.ts';
 import { untrustedGitSync } from './safe-git.ts';
-import { dirKey, hashFileCached, inspectPathEntry, isStandardRuntimeBinary, looksRunnable, reachOf, reachOfCommand, Reads, trustedProgramDirs } from './script-trust.ts';
+import { dirKey, hashFileCached, inspectPathEntry, isStandardRuntimeBinary, looksRunnable, MAX_READ_BYTES, reachOf, reachOfCommand, Reads, readUpTo, trustedProgramDirs } from './script-trust.ts';
 import { allowCommand } from './shell-allowlist.ts';
-import { IS_WINDOWS, realPath } from './platform.ts';
+import { IS_WINDOWS, pathNamedIn, realPath } from './platform.ts';
 import { recording } from './look-record.ts';
 import { heldMode } from './runner/outside.ts';
 import type { OutsideMark } from './protocol.ts';
@@ -224,7 +224,12 @@ function commandsOf(cwd: string, home: string, opts: ClaudeOptions, findMarkdown
   for (const file of md.files) {
     let bytes: Buffer;
     try {
-      bytes = fs.readFileSync(file);
+      const got = readUpTo(file, MAX_READ_BYTES);
+      if (got === 'big') {
+        incomplete ??= `${path.relative(dir, file)} is over ${MAX_READ_BYTES / 1024 / 1024} MB or not a plain file, more than Threadbear reads.`;
+        continue;
+      }
+      bytes = got;
     } catch {
       continue;
     }
@@ -248,7 +253,10 @@ function commandsOf(cwd: string, home: string, opts: ClaudeOptions, findMarkdown
   const bins = follow.resolvedBins.filter((f) => !isStandardRuntimeBinary(f, home));
   const lines = [
     ...follow.files.map((f) => {
-      const h = sha256(readOr(f));
+      const bytes = readOr(f);
+      // Too big or not a plain file now: a hash of it would be a constant.
+      if (bytes === 'big') incomplete ??= `${path.relative(dir, f)} is over ${MAX_READ_BYTES / 1024 / 1024} MB or not a plain file, more than Threadbear reads.`;
+      const h = sha256(bytes === 'big' ? 'too big' : bytes);
       shas[shown(f, real, dir)] ??= h;
       // A path with a space, a newline, a quote or a backslash in it goes
       // in as JSON (starting with a quote, which a plain one can't), so
@@ -263,7 +271,7 @@ function commandsOf(cwd: string, home: string, opts: ClaudeOptions, findMarkdown
   ].sort();
   // Joined with newlines, and still only one way to read it: stableJson
   // escapes every newline, and each line is a path with no space or
-  // newline (or one as JSON), a space and 64 hex. (Patch trust's version 2
+  // newline (or one as JSON), a space and 64 hex. (A patch file's hash once
   // joined paths that could hold newlines, and was fooled: Gautam's scan,
   // 6 Nov. Moving this to its JSON form too would ask about every
   // folder's Claude settings again for nothing.)
@@ -628,7 +636,7 @@ function onDisk(dir: string): { skills: Set<string>; links: Set<string>; why?: s
         if (!line.startsWith(prefix) || line.includes('\n')) return undefined;
         const v = line.slice(prefix.length);
         if (!v || v !== v.trim() || /(^|\/)(?!\.\.(\/|$))[^/]+\/(.*\/)?\.\.(\/|$)/.test(v)) return undefined;
-        return path.resolve(realpath(from), v);
+        return pathNamedIn(realpath(from), v);
       };
       let gitDir: string | undefined = dotGit;
       if (!isDir(dotGit)) {
@@ -868,7 +876,7 @@ export function frontmatter(text: string): string | undefined {
 // The files the parts reach, hashed with them: every word in them that's
 // a file in the repo, with or without a `/` (`node hook.mjs`, an MCP
 // server's `"args": ["server.js"]`), and everything each command runs in
-// turn, followed as patch trust follows a patch's commands
+// turn, followed as Threadbear follows a setup's commands
 // (script-trust.ts). `problem` when one runs code that can't be followed
 // (`python -m x`, a command in a variable), or names a folder in an
 // environment variable (`PATH=./bin`): a stored hash can't vouch for what
@@ -907,8 +915,7 @@ function reachedFiles(parts: Record<string, unknown>, dir: string, sources: stri
     for (const b of bins ?? []) resolvedBins.add(b);
     if (why) problem ??= `${label ? `${label} ` : ''}${why}`;
   };
-  // Each held to the short list of shell (shell-allowlist.ts), as a live
-  // patch command is, and followed by the pattern follower too for the
+  // Each held to the short list of shell (shell-allowlist.ts), and followed by the pattern follower too for the
   // files it reaches: both must pass.
   const command = (cmd: string, label: string, searchPath?: string) => {
     const shown = `\`${cmd.length > 120 ? `${cmd.slice(0, 120)}...` : cmd}\``;
@@ -1066,6 +1073,10 @@ function reachedFiles(parts: Record<string, unknown>, dir: string, sources: stri
     }
     if (out.size > MAX_NAMED) return { files: [...out], resolvedBins: [...resolvedBins], problem: `its commands reach more than ${MAX_NAMED} files, more than Threadbear hashes.` };
   }
+  // A file it needed and didn't read (over the cap, or not a file at all):
+  // what that says can't be known, so neither can what runs.
+  const huge = [...reads.tooBig][0];
+  if (huge) problem ??= `its commands reach ${huge}, over ${MAX_READ_BYTES / 1024 / 1024} MB or not a plain file, more than Threadbear reads.`;
   return { files: [...out].sort(), resolvedBins: [...resolvedBins].sort(), ...(problem ? { problem } : {}) };
 }
 
@@ -1396,10 +1407,15 @@ export function settingsNamedPaths(file: string, dir: string, home: string = os.
   return [...out];
 }
 
+// Not past MAX_READ_BYTES, nor anything but a file, before anything's
+// trusted (Daybreak 254's reviews): either reads as a file that isn't
+// plain JSON.
 function readJson(file: string): { ok: true; value: unknown; sha256: string } | { ok: false; text: string; sha256: string } | undefined {
   let bytes: Buffer;
   try {
-    bytes = fs.readFileSync(file);
+    const got = readUpTo(file, MAX_READ_BYTES);
+    if (got === 'big') return { ok: false, text: `(over ${MAX_READ_BYTES / 1024 / 1024} MB or not a plain file)`, sha256: 'big' };
+    bytes = got;
   } catch {
     return undefined;
   }
@@ -1435,12 +1451,10 @@ function isObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
-// JSON's own, taken as the runner starts (patch-trust.ts says why).
-const stringify = JSON.stringify;
 function stableJson(v: unknown): string {
   if (Array.isArray(v)) return `[${v.map(stableJson).join(',')}]`;
-  if (isObject(v)) return `{${Object.keys(v).sort().map((k) => `${stringify(k)}:${stableJson(v[k])}`).join(',')}}`;
-  return stringify(v) ?? 'null';
+  if (isObject(v)) return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${stableJson(v[k])}`).join(',')}}`;
+  return JSON.stringify(v) ?? 'null';
 }
 
 function isFile(p: string): boolean {
@@ -1469,15 +1483,15 @@ function realpath(p: string): string {
   return realPath(p);
 }
 
-function readOr(file: string): Buffer {
+function readOr(file: string): Buffer | 'big' {
   try {
-    return fs.readFileSync(file);
+    return readUpTo(file, MAX_READ_BYTES);
   } catch {
     return Buffer.from('missing');
   }
 }
 
-// Through trusted-fs.ts's one-shot hash, which a patch can't reach into.
+// Through trusted-fs.ts's one-shot hash.
 function sha256(data: Buffer | string): string {
   return digestOf('sha256', data);
 }

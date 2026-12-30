@@ -70,6 +70,7 @@ function makeRunnerRig(o: {
   extraTools?: import('../../src/adapters/codex/tools.ts').ToolDefinition[];
   clock?: FakeClock;
   env?: Record<string, string>;
+  sessionBusy?: (id: string) => boolean | 'unsure' | undefined;
 }) {
   const root = tmp();
   made.push(root);
@@ -90,6 +91,7 @@ function makeRunnerRig(o: {
     },
     backgroundShellPollMs: o.pollMs ?? 25,
     unsolicitedSettleMs: o.settleMs ?? { endTurn: 40, text: 80, idle: 180 },
+    ...(o.sessionBusy ? { sessionBusy: o.sessionBusy } : {}),
     ...(o.withEndTurn || o.extraTools
       ? {
           toolsFor: (threadId) => [
@@ -245,6 +247,51 @@ test('background shell exit -> wake grace -> OpenCode background wake opens cliT
     assert.equal(after.needs, 'you');
     assert.equal(after.waitState, 'needsYou');
     assert.equal(sectionOf(after.waitState!, false), 'inbox');
+  } finally {
+    await rig.close();
+  }
+});
+
+test('a wake whose model thinks past the settle window after a tool result is not settled while opencode.db says the session is busy (21cbe433)', async () => {
+  const alive = new Set([42090]);
+  // OpenCode's session row: busy from the wake until its loop ends.
+  let busy = false;
+  let askedBusy = 0;
+  // The second ask finds the database locked: that counts as busy too.
+  const sessionBusy = () => (busy ? (++askedBusy === 2 ? 'unsure' as const : true) : false);
+  const rig = makeRunnerRig({ alivePids: alive, withEndTurn: true, pollMs: 20, settleMs: { endTurn: 40, endTurnWaitText: 60, text: 120, idle: 120 }, sessionBusy });
+  try {
+    const { thread } = rig.h.runner.create({
+      text: `bg_shell ${JSON.stringify({ shellId: 'sh_clippy', pid: 42090, command: 'cargo clippy', description: 'Remote clippy' })}`,
+      accountId: 'opencode-main',
+      permissionMode: 'full',
+    });
+    await until(() => rig.h.runner.get(thread.id).status === 'idle');
+    alive.delete(42090);
+    await until(() => rig.h.runner.get(thread.id).background?.some((b) => b.finished === true) === true);
+
+    // The wake reads an outline, then the model thinks with nothing to stream.
+    busy = true;
+    sendWake(rig.session(), {
+      tool: { command: 'outline new_thread_stats.rs', output: 'L 437 fn paint_tiles' },
+      textGate: 'thinking',
+      text: 'Clippy is clean.',
+      endTurn: { headline: 'Clippy clean', needs: 'nothing' },
+    });
+    await until(() => rig.h.events(thread.id).filter((e) => e.type === 'turn.started').length === 2);
+    // Three settle windows pass with OpenCode busy.
+    await until(() => askedBusy >= 3);
+    assert.equal(rig.h.events(thread.id).filter((e) => e.type === 'turn.completed').length, 1, 'the wake is still on while OpenCode is busy');
+    assert.equal(rig.h.runner.get(thread.id).status, 'running');
+
+    // Its words come, and the loop ends: one wake turn, with the reply in it.
+    sendWakeGate(rig.session(), 'thinking');
+    busy = false;
+    await until(() => rig.h.events(thread.id).filter((e) => e.type === 'turn.completed').length === 2);
+    const evs = rig.h.events(thread.id);
+    const wakeId = evs.filter((e) => e.type === 'turn.started')[1]!.turnId;
+    assert.ok(evs.some((e) => e.type === 'assistant.text' && e.turnId === wakeId && /Clippy is clean/.test(e.text)), 'the reply lands in the wake turn');
+    assert.equal(evs.filter((e) => e.type === 'turn.started').length, 2, 'no second wake turn for the late words');
   } finally {
     await rig.close();
   }
@@ -663,7 +710,7 @@ test('user message sent during an unsolicited wake closes the wake immediately a
     alivePids: alive,
     withEndTurn: true,
     pollMs: 20,
-    settleMs: { endTurn: 600, endTurnWaitText: 600, text: 600, idle: 600 },
+    settleMs: { endTurn: 3000, endTurnWaitText: 3000, text: 3000, idle: 3000 },
   });
   try {
     const { thread } = rig.h.runner.create({
@@ -684,7 +731,7 @@ test('user message sent during an unsolicited wake closes the wake immediately a
     await until(() => rig.h.events(thread.id).some((e) => e.type === 'tool.result' && e.ok === true && /mcp-end-turn-/.test(e.itemId)));
 
     // Mike sends a follow-up while the wake turn is still open. It must dispatch
-    // immediately (not wait for the 600ms wake settle), cancel the wake's archive
+    // immediately (not wait for the 3000ms wake settle), cancel the wake's archive
     // request, keep the follow-up's text, and let the follow-up call end_turn
     // cleanly without ALREADY_ENDED refusal.
     const t0 = Date.now();
@@ -692,7 +739,7 @@ test('user message sent during an unsolicited wake closes the wake immediately a
     await rig.h.runner.send(thread.id, `direct_end_turn ${JSON.stringify({ headline: 'Follow-up answered', needs: 'you', asks: followAsks })}`);
     await until(() => rig.h.events(thread.id).filter((e) => e.type === 'turn.completed').length === 2);
     const elapsed = Date.now() - t0;
-    assert.ok(elapsed < 500, `steered message should interrupt unsolicited wake immediately, took ${elapsed}ms`);
+    assert.ok(elapsed < 2500, `steered message should interrupt unsolicited wake immediately, took ${elapsed}ms`);
 
     const evs = rig.h.events(thread.id);
     const completed = evs.filter((e) => e.type === 'turn.completed')[1];
@@ -1096,12 +1143,17 @@ test('unsolicited wake with a rejected end_turn whose duplicate ACP result never
 
 test('late wake end_turn while steered message awaits model setup is refused and does not attach to the user turn', async () => {
   const alive = new Set([42060]);
+  const logRoot = tmp();
+  made.push(logRoot);
+  const logFile = path.join(logRoot, 'agent.log');
+  const agentLog = (): Array<Record<string, unknown>> =>
+    fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').split('\n').slice(0, -1).map((l) => JSON.parse(l) as Record<string, unknown>) : [];
   const rig = makeRunnerRig({
     alivePids: alive,
     withEndTurn: true,
     pollMs: 20,
     settleMs: { endTurn: 600, endTurnWaitText: 600, text: 600, idle: 600 },
-    env: { FAKE_ACP_SLOW_SET: '180' },
+    env: { FAKE_ACP_SET_GATE: 'model-set', FAKE_ACP_LOG: logFile },
   });
   try {
     const { thread } = rig.h.runner.create({
@@ -1111,14 +1163,17 @@ test('late wake end_turn while steered message awaits model setup is refused and
     });
     await until(() => rig.h.runner.get(thread.id).status === 'idle');
 
-    // Change model on the session so the next user prompt awaits session/set_config_option (180ms).
+    // Change model on the session so the next user prompt awaits session/set_config_option.
     await rig.session().setModel('fake/two');
 
     alive.delete(42060);
     await until(() => rig.h.runner.get(thread.id).background?.some((b) => b.finished === true) === true);
 
     // Start an unsolicited wake whose end_turn waits behind a gate, then release
-    // it immediately after user send() starts awaiting the 180ms applyModel RPC.
+    // it once the user's turn is waiting on its model. The model stays held until
+    // that end_turn is answered: on a timer (180 ms), a loaded machine sent the
+    // user's prompt first, and the call was rightly taken as that turn's own
+    // (bruce, 30 Dec 2026).
     sendWake(rig.session(), {
       thought: 'Reading background output...',
       endTurnGate: 'late-end-turn',
@@ -1128,7 +1183,12 @@ test('late wake end_turn while steered message awaits model setup is refused and
 
     const followAsks = [{ question: 'Confirm the staging deploy looks good.' }];
     await rig.h.runner.send(thread.id, `direct_end_turn ${JSON.stringify({ headline: 'User turn done', needs: 'you', asks: followAsks })}`);
+    await until(() => agentLog().some((m) => m.setHeld));
     sendWakeGate(rig.session(), 'late-end-turn');
+    await until(() => agentLog().some((m) => 'wakeMcpRes' in m));
+    const stale = agentLog().find((m) => 'wakeMcpRes' in m)?.wakeMcpRes as { result?: { isError?: boolean } } | undefined;
+    assert.equal(stale?.result?.isError, true, 'the stale end_turn is refused');
+    sendWakeGate(rig.session(), 'model-set');
     await until(() => rig.h.events(thread.id).filter((e) => e.type === 'turn.completed').length === 2);
 
     const evs = rig.h.events(thread.id);

@@ -16,11 +16,11 @@ use crate::composer::{image_ref_json, RestoreDraft};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use serde_json::{json, Value};
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::Duration;
-use threadbear_core::reducer::ImageRef;
+use threadbear_core::reducer::{AskNote, ImageRef};
 
 /// The new-thread page's box.
 pub(crate) const NEW_THREAD: &str = "new";
@@ -40,6 +40,13 @@ pub(crate) fn question_key(thread: &str, approval_id: &str) -> String {
 /// `card-picks:<thread>:<seq>`.
 pub(crate) fn card_picks_key(thread: &str, seq: i64) -> String {
     format!("card-picks:{thread}:{seq}")
+}
+
+/// Which ask a paged card was showing, so a restart (an update's handover
+/// most of all) doesn't put question 1 in front of words meant for the one
+/// he was on (16 Dec 2026): `card-page:<thread>:<seq>`, the page as text.
+pub(crate) fn card_page_key(thread: &str, seq: i64) -> String {
+    format!("card-page:{thread}:{seq}")
 }
 
 /// A question's picks, the same way: `question-picks:<thread>:<approval id>`.
@@ -65,6 +72,13 @@ thread_local! {
     /// card's, a question's) without reaching the app, which may be busy
     /// drawing them.
     static SAVED: RefCell<HashMap<String, Draft>> = RefCell::new(HashMap::new());
+    /// Goes up each time that's read or written.
+    static SAVED_VERSION: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Which `SAVED` it is, to look through it again only when it's another.
+pub(crate) fn saved_version() -> u64 {
+    SAVED_VERSION.get()
 }
 
 /// A box's saved words and pictures, as it's made. None while a handover's
@@ -90,8 +104,68 @@ pub(crate) fn saved_card(thread: &str, seq: i64) -> Vec<(i64, Draft)> {
     })
 }
 
+/// The last card of the thread's with words saved, before the one at
+/// `before` if that's given: its seq, and the words by ask.
+pub(crate) fn last_saved_card(
+    thread: &str,
+    before: Option<i64>,
+) -> Option<(i64, BTreeMap<i64, AskNote>)> {
+    if crate::handover::waiting() {
+        return None;
+    }
+    SAVED.with(|s| last_card_in(&s.borrow(), thread, before))
+}
+
+fn last_card_in(
+    all: &HashMap<String, Draft>,
+    thread: &str,
+    before: Option<i64>,
+) -> Option<(i64, BTreeMap<i64, AskNote>)> {
+    let prefix = format!("card:{thread}:");
+    let boxes: Vec<(i64, i64, &Draft)> = all
+        .iter()
+        .filter_map(|(key, draft)| {
+            let (seq, ask) = key.strip_prefix(&prefix)?.split_once(':')?;
+            Some((seq.parse().ok()?, ask.parse().ok()?, draft))
+        })
+        .filter(|(seq, ..)| before.is_none_or(|b| *seq < b))
+        .collect();
+    let last = boxes.iter().map(|(seq, ..)| *seq).max()?;
+    let words = boxes
+        .into_iter()
+        .filter(|(seq, ..)| *seq == last)
+        .map(|(_, ask, draft)| {
+            let note = AskNote {
+                text: draft.text.clone(),
+                images: draft.images.clone(),
+            };
+            (ask, note)
+        })
+        .collect();
+    Some((last, words))
+}
+
+/// A card's typed answers under their keys.
+pub(crate) fn card_boxes(
+    thread: &str,
+    seq: i64,
+    typed: BTreeMap<i64, AskNote>,
+) -> Vec<(String, Draft)> {
+    typed
+        .into_iter()
+        .map(|(ask, note)| {
+            let draft = Draft {
+                text: note.text,
+                images: note.images,
+            };
+            (card_key(thread, seq, ask), draft)
+        })
+        .collect()
+}
+
 fn set_saved(all: &HashMap<String, Draft>) {
     SAVED.with(|s| *s.borrow_mut() = all.clone());
+    SAVED_VERSION.set(SAVED_VERSION.get() + 1);
 }
 
 /// The boxes of one thread's that aren't its message box, as they stand
@@ -99,7 +173,8 @@ fn set_saved(all: &HashMap<String, Draft>) {
 /// when it can't tell yet (its transcript not in).
 #[derive(Default)]
 pub(crate) struct ThreadBoxes {
-    /// The open card's boxes, or none open (answered): `card:<thread>:`.
+    /// The open card's boxes, or the last one's while what's typed there is
+    /// still to go somewhere, or none (answered): `card:<thread>:`.
     pub(crate) card: Option<Vec<(String, Draft)>>,
     /// Questions' boxes: each one's key to its words, or None to drop it
     /// (the question's answered). Ones not listed are left as they are.
@@ -114,8 +189,12 @@ pub(crate) struct ThreadBoxes {
 /// `all` with a thread's boxes put in.
 pub(crate) fn merge_thread(all: &mut HashMap<String, Draft>, thread: &str, boxes: ThreadBoxes) {
     if let Some(card) = boxes.card {
-        let (boxes, picks) = (format!("card:{thread}:"), format!("card-picks:{thread}:"));
-        all.retain(|k, _| !k.starts_with(&boxes) && !k.starts_with(&picks));
+        let prefixes = [
+            format!("card:{thread}:"),
+            format!("card-picks:{thread}:"),
+            format!("card-page:{thread}:"),
+        ];
+        all.retain(|k, _| !prefixes.iter().any(|p| k.starts_with(p)));
         all.extend(card.into_iter().filter(|(_, d)| !d.is_empty()));
     }
     if let Some(open) = boxes.open_questions {
@@ -264,6 +343,14 @@ impl Threadbear {
         }
     }
 
+    /// What the file has for a thread, under the id it goes on as: its box
+    /// was handed over (cloud_card.rs), or hasn't been made this run.
+    pub(crate) fn move_saved_draft(&mut self, from: &str, to: &str) {
+        if let Some(draft) = self.drafts.saved.remove(from) {
+            self.drafts.saved.entry(to.to_owned()).or_insert(draft);
+        }
+    }
+
     /// A box changed: written a moment later, once typing pauses.
     pub(crate) fn drafts_changed(&mut self, cx: &mut Context<Self>) {
         let task = cx.spawn(async move |this, cx| {
@@ -358,6 +445,32 @@ mod tests {
         }
     }
 
+    // A card that went while its thread wasn't open is found by its words,
+    // and goes back in as it was until they've gone somewhere.
+    #[test]
+    fn the_last_card_with_words_is_found() {
+        let mut all = HashMap::new();
+        all.insert("t1".to_owned(), words("message box"));
+        all.insert(card_key("t1", 4, 0), words("older"));
+        all.insert(card_key("t1", 12, 0), words("not before Friday"));
+        all.insert(card_key("t1", 12, 2), words("ask Sam"));
+        all.insert(super::card_picks_key("t1", 15), words("{}"));
+        all.insert(card_key("t2", 20, 0), words("other thread"));
+        let (seq, typed) = super::last_card_in(&all, "t1", None).unwrap();
+        assert_eq!(seq, 12);
+        assert_eq!(
+            super::card_boxes("t1", seq, typed),
+            [
+                (card_key("t1", 12, 0), words("not before Friday")),
+                (card_key("t1", 12, 2), words("ask Sam")),
+            ]
+        );
+        let earlier = super::last_card_in(&all, "t1", Some(12)).unwrap();
+        assert_eq!(earlier.0, 4);
+        assert!(super::last_card_in(&all, "t1", Some(4)).is_none());
+        assert!(super::last_card_in(&all, "t3", None).is_none());
+    }
+
     // A card's and a question's boxes go in under their own keys, each
     // thread's card replaced whole (the old card's gone once a new one's
     // open), a question dropped once answered, and what a thread can't say
@@ -372,10 +485,12 @@ mod tests {
         all.insert(question_key("t1", "q-later"), words("not drawn yet"));
         all.insert(super::question_picks_key("t1", "q-gone"), words("{}"));
         all.insert(super::card_picks_key("t1", 4), words("{}"));
+        all.insert(super::card_page_key("t1", 4), words("2"));
         let boxes = ThreadBoxes {
             card: Some(vec![
                 (card_key("t1", 7, 0), words("not before Friday")),
                 (card_key("t1", 7, 1), words("  ")),
+                (super::card_page_key("t1", 7), words("1")),
             ]),
             questions: vec![
                 (question_key("t1", "q-done"), None),
@@ -395,6 +510,7 @@ mod tests {
         assert_eq!(
             keys,
             [
+                "card-page:t1:7",
                 "card:t1:7:0",
                 "card:t2:9:1",
                 "question:t1:q-later",
@@ -417,5 +533,6 @@ mod tests {
             },
         );
         assert!(!all.contains_key("card:t1:7:0"));
+        assert!(!all.contains_key("card-page:t1:7"));
     }
 }

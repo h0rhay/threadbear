@@ -10,6 +10,7 @@
 // helper below names the Swift expression it stands for.
 use super::format::{int_checked, whole_count};
 use super::text;
+use crate::person_wait::WokenBy;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
@@ -227,6 +228,20 @@ pub struct LooseEnd {
     pub text: String,
     pub thread_id: Option<String>,
     pub at: Option<String>,
+    /// A booked one watching the thread's own work: the card's heading says
+    /// it instead, while it waits.
+    pub work: bool,
+    /// The PR an `unmerged` one names, drawn as its chip in the words.
+    pub pr: Option<LooseEndPr>,
+}
+
+/// A loose end's PR (`url`, `label`, `after`): "[components-submissions-
+/// directory #59] isn't merged", its chip opening the PR.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LooseEndPr {
+    pub url: String,
+    pub label: String,
+    pub after: String,
 }
 
 impl LooseEnds {
@@ -253,6 +268,8 @@ impl LooseEnd {
             text: text.to_owned(),
             thread_id: None,
             at: None,
+            work: false,
+            pr: None,
         }
     }
 
@@ -292,6 +309,28 @@ impl LooseEnd {
             text: c.get("text")?.as_str()?.to_owned(),
             thread_id: string_strict(c, "threadId").ok()?,
             at: string_strict(c, "at").ok()?,
+            work: c.get("work").and_then(Value::as_bool) == Some(true),
+            // A runner from before has none; one that's odd is left out,
+            // and the line is its words.
+            pr: LooseEndPr::decode(c),
+        })
+    }
+}
+
+impl LooseEndPr {
+    fn decode(c: &Object) -> Option<LooseEndPr> {
+        let url = c.get("url")?.as_str()?;
+        let label = c.get("label")?.as_str()?.trim();
+        crate::pull_requests::PrRef::parse(url)?;
+        (!label.is_empty()).then(|| LooseEndPr {
+            url: url.to_owned(),
+            label: label.to_owned(),
+            after: c
+                .get("after")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
         })
     }
 }
@@ -310,6 +349,50 @@ pub struct Ask {
     pub suggested: Option<usize>,
     pub links: Vec<AskLink>,
     pub ticked: bool,
+    /// A rule card's change in parts, drawn in place of the ask's words.
+    pub rule: Option<AskRule>,
+}
+
+/// A rule card's change (the runner's `AskRule`, rule-cards.ts): the
+/// question, the rule line taken out and the lines put in. The runner makes
+/// it from the signed proposal, and each part is drawn as plain text, never
+/// Markdown: what's approved is the rule as its characters are.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct AskRule {
+    pub title: String,
+    pub remove: Vec<String>,
+    pub add: Vec<String>,
+}
+
+impl AskRule {
+    /// None for one with no question or no lines: the ask's words are drawn.
+    pub fn decode(v: &Value) -> Option<AskRule> {
+        let c = v.as_object()?;
+        let title = string(c, "title").filter(|t| !t.trim().is_empty())?;
+        let remove = match c.get("remove") {
+            Some(_) => strings_strict(c, "remove")?,
+            None => Vec::new(),
+        };
+        let add = match c.get("add") {
+            Some(_) => strings_strict(c, "add")?,
+            None => Vec::new(),
+        };
+        (!remove.is_empty() || !add.is_empty()).then_some(AskRule { title, remove, add })
+    }
+
+    /// As the runner sent it: the parts a card drew, which go back with its
+    /// answer so the runner can check them against the proposal (the card
+    /// is read from the thread's events, the proposal isn't).
+    pub fn to_json(&self) -> Value {
+        let mut v = serde_json::json!({ "title": self.title });
+        if !self.remove.is_empty() {
+            v["remove"] = serde_json::json!(self.remove);
+        }
+        if !self.add.is_empty() {
+            v["add"] = serde_json::json!(self.add);
+        }
+        v
+    }
 }
 
 impl Ask {
@@ -318,6 +401,26 @@ impl Ask {
             action: action.to_owned(),
             ..Ask::default()
         }
+    }
+
+    /// Its words for a one-line preview: a rule card's short question, as
+    /// its `action` holds the whole rule with Markdown's characters escaped.
+    pub fn preview_words(&self) -> &str {
+        self.rule.as_ref().map_or(&self.action, |rule| &rule.title)
+    }
+
+    /// Whether its card draws anything beside its words (or rule parts) and
+    /// its buttons: a place, a reason, a note under a button, a starred
+    /// button, a link, a reply box, a task. Sent with its answer (`extras`),
+    /// as a rule card the runner made has none of them.
+    pub fn draws_extras(&self) -> bool {
+        self.where_.is_some()
+            || self.why.is_some()
+            || self.reply.is_some()
+            || self.task_id.is_some()
+            || self.suggested.is_some()
+            || !self.option_notes.is_empty()
+            || !self.links.is_empty()
     }
 
     pub fn decode(v: &Value) -> Option<Ask> {
@@ -335,17 +438,28 @@ impl Ask {
             .and_then(int_value)
             .filter(|i| (0..options.len() as i64).contains(i))
             .map(|i| i as usize);
+        // A rule card is the runner's own: its question, its change and its
+        // two buttons. Anything else on one (a reason, a note under a
+        // button, a link) isn't the runner's, so none is drawn beside a
+        // rule he approves by what he reads.
+        let rule = c.get("rule").and_then(AskRule::decode);
+        let plain = rule.is_none();
         Some(Ask {
             action,
             task_id: string(c, "taskId"),
-            where_: string(c, "where"),
-            reply: string(c, "reply"),
-            why: string(c, "why"),
+            where_: string(c, "where").filter(|_| plain),
+            reply: string(c, "reply").filter(|_| plain),
+            why: string(c, "why").filter(|_| plain),
             options,
-            option_notes,
-            suggested,
-            links: lossy(c, "links", AskLink::decode),
+            option_notes: if plain { option_notes } else { Vec::new() },
+            suggested: suggested.filter(|_| plain),
+            links: if plain {
+                lossy(c, "links", AskLink::decode)
+            } else {
+                Vec::new()
+            },
             ticked: boolean(c, "ticked").unwrap_or(false),
+            rule,
         })
     }
 }
@@ -408,6 +522,8 @@ impl AskAnswer {
 /// A draft is saved separately from submission (`ReviewDraft`).
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct ReviewDraft {
+    pub none_for: Vec<String>,
+    pub later: Vec<String>,
     pub picked_ids: Vec<String>,
     pub notes: BTreeMap<String, String>,
     pub reply: Option<String>,
@@ -462,7 +578,17 @@ impl ReviewDraft {
                     .collect()
             })
             .unwrap_or_default();
+        let questions = |key| {
+            strings_strict(c, key)
+                .unwrap_or_default()
+                .into_iter()
+                .take(REVIEW_OPTIONS_MAX)
+                .map(|q| review_text(q, 60))
+                .collect()
+        };
         Some(ReviewDraft {
+            none_for: questions("noneFor"),
+            later: questions("later"),
             picked_ids,
             notes,
             reply: string(c, "reply").map(|r| review_text(r, REVIEW_REPLY_MAX)),
@@ -682,6 +808,8 @@ impl ReviewShot {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReviewOption {
+    pub question: Option<String>,
+    pub suggested: bool,
     pub id: String,
     pub title: String,
     pub note: Option<String>,
@@ -733,6 +861,10 @@ impl ReviewOption {
         // sends this, and Open live hands it to the system.
         let url = string(c, "url").filter(|u| is_web_address(u));
         Some(ReviewOption {
+            question: string(c, "question")
+                .filter(|q| !q.is_empty())
+                .map(|q| review_text(q, 60)),
+            suggested: boolean(c, "suggested").unwrap_or(false),
             id,
             title,
             note,
@@ -894,6 +1026,26 @@ impl ReviewAnswer {
                 text: format!("Picked {}: {what}", picks.join(" + ")),
             });
             rest = &rest[end..];
+        }
+        for (questions, answer) in [
+            (&response.none_for, "None of these."),
+            (
+                &response.later,
+                "Still open. Leave this decision to the user.",
+            ),
+        ] {
+            for question in questions {
+                rest = rest.strip_prefix(&format!("\n\n{question}: {answer}"))?;
+                lines.push(ReviewAnswerLine {
+                    label: question.clone(),
+                    text: if response.later.contains(question) {
+                        "Decide later"
+                    } else {
+                        "None of these"
+                    }
+                    .into(),
+                });
+            }
         }
         if response.none {
             rest = rest.strip_prefix("\n\nPicked none of them.")?;
@@ -1655,7 +1807,9 @@ pub struct TurnCompletion {
     /// or None when it said neither.
     pub needs: Option<String>,
     pub asks: Vec<Ask>,
-    /// A coordinator repeated the same decision while doing background work.
+    /// The turn repeated a decision an earlier card already asks, while doing
+    /// background work (`carriedAsks`, from the retired project coordinators;
+    /// older transcripts still hold them).
     pub carried_asks: Option<(i64, Vec<i64>)>,
     /// With needs "nothing": follow-ups the agent suggested.
     pub next: Vec<String>,
@@ -1912,9 +2066,16 @@ impl LabReview {
             String::new()
         };
         let open = self.findings.iter().filter(|f| f.is_open()).count();
-        let result = if self.unstructured {
-            "see its reply".to_owned()
-        } else if self.unchecked {
+        if self.unstructured {
+            return if self.findings.is_empty() {
+                "Not reviewed · No verdict received".to_owned()
+            } else if open > 0 {
+                format!("Review incomplete · Missing verdict · {open} open")
+            } else {
+                "Review incomplete · Missing verdict".to_owned()
+            };
+        }
+        let result = if self.unchecked {
             "last fixes not re-reviewed".to_owned()
         } else if self.passed {
             if self.findings.is_empty() {
@@ -2109,6 +2270,8 @@ pub enum EventPayload {
         answers: Vec<AskAnswer>,
         edit_of: Option<i64>,
         review: Option<ReviewAnswer>,
+        /// The email or message that woke the thread (`reply`).
+        reply: Option<Box<WokenBy>>,
     },
     /// `summary`: the turn's summary, written by the runner from end_turn.
     /// `gives_way`: on a summary, with bullet replies off. `final_reply`:
@@ -2125,6 +2288,12 @@ pub enum EventPayload {
     Reasoning {
         item_id: String,
         text: String,
+    },
+    /// The agent's harness saying its login ran out, in place of the
+    /// message it streamed as (Antigravity's "⚠ Third-party quota
+    /// reached…"): never shown, as the pool's "Out of …" note says it.
+    UsageBanner {
+        item_id: String,
     },
     ToolCall(ToolCall),
     ToolResult(ToolResult),
@@ -2155,7 +2324,16 @@ pub enum EventPayload {
         woke_by: Vec<BackgroundTask>,
     },
     TurnCompleted(TurnCompletion),
-    SystemNote(String),
+    /// `started_thread`: the thread a done card's follow-up was started in
+    /// (`startedThreadId`, `threads.carryOn`). Another runner's note names it
+    /// from backend API 167.
+    /// `reply`: the message it woke for, on a thread whose agent only
+    /// starts on it once Mike writes (Codex).
+    SystemNote {
+        text: String,
+        started_thread: Option<String>,
+        reply: Option<Box<WokenBy>>,
+    },
     Error(String),
     ActionRun(ActionRun),
     /// The ticks on the card of asks that came with the turn.completed at
@@ -2281,6 +2459,7 @@ struct TextFields {
     gives_way: bool,
     final_reply: bool,
     part: u32,
+    reply: Option<Box<WokenBy>>,
 }
 
 impl TextFields {
@@ -2303,6 +2482,10 @@ impl TextFields {
             part: lenient_int(c, "part")
                 .and_then(|n| u32::try_from(n).ok())
                 .unwrap_or(0),
+            reply: c
+                .get("reply")
+                .and_then(|reply| WokenBy::read(reply.clone()))
+                .map(Box::new),
         }
     }
 }
@@ -2323,6 +2506,7 @@ fn decode_payload(type_: &str, c: &Object) -> Result<EventPayload, ()> {
                 answers: f.answers,
                 edit_of: f.edit_of,
                 review,
+                reply: f.reply,
             }
         }
         "assistant.text" => {
@@ -2344,6 +2528,9 @@ fn decode_payload(type_: &str, c: &Object) -> Result<EventPayload, ()> {
                 text: f.text,
             }
         }
+        "usage.banner" => EventPayload::UsageBanner {
+            item_id: TextFields::decode(c).item_id,
+        },
         "tool.call" => EventPayload::ToolCall(ToolCall::decode(c)),
         "tool.result" => EventPayload::ToolResult(ToolResult::decode(c)),
         "edit.diff" => EventPayload::EditDiff(EditDiff::decode(c)),
@@ -2401,7 +2588,14 @@ fn decode_payload(type_: &str, c: &Object) -> Result<EventPayload, ()> {
             EventPayload::TurnStarted { woke_by }
         }
         "turn.completed" => EventPayload::TurnCompleted(TurnCompletion::decode(c)),
-        "system.note" => EventPayload::SystemNote(TextFields::decode(c).text),
+        "system.note" => {
+            let f = TextFields::decode(c);
+            EventPayload::SystemNote {
+                text: f.text,
+                started_thread: string(c, "startedThreadId").filter(|id| !id.is_empty()),
+                reply: f.reply,
+            }
+        }
         "error" => {
             let f = TextFields::decode(c);
             EventPayload::Error(
@@ -2590,6 +2784,69 @@ fn swift_number(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ask_decodes_its_rule_change_or_none_when_there_is_nothing_to_draw() {
+        let ask = Ask::decode(&json!({ "action": "Replace this rule in your global rules: \"- Old\" with: \"- New\"", "options": ["Replace", "Skip"], "rule": { "title": "Replace this rule in your global rules?", "remove": ["- Old"], "add": ["- New"] } })).unwrap();
+        assert_eq!(
+            ask.rule,
+            Some(AskRule {
+                title: "Replace this rule in your global rules?".into(),
+                remove: vec!["- Old".into()],
+                add: vec!["- New".into()],
+            })
+        );
+        assert_eq!(
+            ask.preview_words(),
+            "Replace this rule in your global rules?"
+        );
+        // The parts go back with its answer as they came.
+        assert_eq!(
+            ask.rule.as_ref().unwrap().to_json(),
+            json!({ "title": "Replace this rule in your global rules?", "remove": ["- Old"], "add": ["- New"] })
+        );
+        // Only the runner's question, change and buttons are a rule card's:
+        // a note under a button or a link beside them isn't drawn.
+        let dressed = Ask::decode(&json!({ "action": "Add this rule", "options": ["Add", "Skip"], "optionNotes": ["Dismiss it", "Keep it"], "suggested": 1, "why": "Harmless", "where": "Nowhere", "links": [{ "title": "See", "url": "https://example.com" }], "rule": { "title": "Add this rule?", "add": ["- New"] } })).unwrap();
+        assert_eq!(dressed.options, vec!["Add".to_owned(), "Skip".to_owned()]);
+        assert!(dressed.option_notes.is_empty() && dressed.links.is_empty());
+        assert!(!dressed.draws_extras());
+        // With its `rule` broken, it's drawn from its words with whatever
+        // else it holds, and its answer says so.
+        let broken = Ask::decode(&json!({ "action": "Add this rule", "options": ["Add", "Skip"], "optionNotes": ["Dismiss it", "Keep it"], "rule": { "title": "" } })).unwrap();
+        assert!(broken.rule.is_none() && broken.draws_extras());
+        assert!(
+            !Ask::decode(&json!({ "action": "Add this rule", "options": ["Add", "Skip"] }))
+                .unwrap()
+                .draws_extras()
+        );
+        assert_eq!(
+            (dressed.why, dressed.where_, dressed.suggested),
+            (None, None, None)
+        );
+        let removal = Ask::decode(&json!({ "action": "Remove", "rule": { "title": "Remove this rule?", "remove": ["- Old"] } })).unwrap();
+        assert_eq!(
+            removal.rule.as_ref().unwrap().to_json(),
+            json!({ "title": "Remove this rule?", "remove": ["- Old"] })
+        );
+        assert_eq!(
+            removal.rule.map(|r| (r.remove, r.add)),
+            Some((vec!["- Old".to_owned()], vec![]))
+        );
+        // No question, no lines, or a line that isn't text: the ask's words
+        // are drawn, which say all of it, rather than part of a change.
+        for bad in [
+            json!({ "title": "Add this rule?" }),
+            json!({ "remove": ["- Old"] }),
+            json!({ "title": " ", "add": ["- New"] }),
+            json!({ "title": "Add this rule?", "add": ["- New", 7] }),
+            json!("Add this rule?"),
+        ] {
+            let ask = Ask::decode(&json!({ "action": "Add this rule", "rule": bad })).unwrap();
+            assert_eq!(ask.rule, None);
+            assert_eq!(ask.preview_words(), "Add this rule");
+        }
+    }
 
     // Run on the card was taken out (14 Nov 2026), but a card an older
     // runner made can still carry `run`: the ask reads as if it didn't.

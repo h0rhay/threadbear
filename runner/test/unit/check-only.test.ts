@@ -32,14 +32,14 @@ function checkout(webTest = 'true') {
   copy('scripts/limit-step.mjs');
   copy('runner/test/helpers/failed-files-reporter.mjs');
   put('runner/package.json', JSON.stringify({ scripts: { typecheck: 'true' } }));
-  put('runner/node_modules/.keep', '');
+  put('runner/node_modules/.package-lock.json', '{}');
   put('runner/test/helpers/clean-env.ts', '');
   put('runner/test/unit/ok.test.ts', PASSES);
   put('package.json', JSON.stringify({ scripts: { 'convex:typecheck': 'true', 'web:typecheck': 'true', 'web:test': webTest, lint: 'true', 'lint:files': 'true', 'lint:mock-runner': 'true' } }));
-  put('node_modules/.keep', '');
+  put('node_modules/.package-lock.json', '{}');
   put('mock-runner/ok.mjs', '');
   put('scripts/unused-exports.mjs', '');
-  put('mock-runner/node_modules/.keep', '');
+  put('mock-runner/node_modules/.package-lock.json', '{}');
   put('desktop/.keep', '');
   // swift and cargo that pass at once.
   put('bin/swift', '#!/bin/bash\n', 0o755);
@@ -69,6 +69,37 @@ function run(root: string, flags: string[], extra: NodeJS.ProcessEnv = {}, local
 }
 
 const step = (out: string, name: string): string | undefined => out.split('\n').find((l) => new RegExp(`^(ok|FAIL|skip)\\s+${name}\\b`).test(l));
+
+test('the iPhone app check skips Intel Macs but builds on Apple silicon', () => {
+  const c = checkout();
+  try {
+    c.put('bin/uname', '#!/bin/sh\ncase "$1" in -s) echo Darwin;; -m) echo "$TEST_ARCH";; *) exec /usr/bin/uname "$@";; esac\n', 0o755);
+    c.put('bin/xcrun', '#!/bin/sh\nexit 0\n', 0o755);
+    c.put('ios/scripts/private-dir.mjs', 'console.log(process.argv[2]);\n');
+    c.put('scripts/one-build.sh', '#!/bin/sh\nexec "$@"\n', 0o755);
+    c.put('bin/xcodebuild', '#!/bin/sh\necho "$*" >"$HOME/built"\n', 0o755);
+    c.put('changes', 'ios/Threadbear/Composer.swift\n');
+    const built = path.join(c.root, 'built');
+    // check.sh puts node's folder first on PATH: with node in /usr/bin (Linux)
+    // that's the real uname, so this one, which says it's node itself when
+    // check.sh asks for the real path, sits beside the one above.
+    const node = path.join(c.root, 'bin', 'node');
+    fs.writeFileSync(node, `#!/bin/sh\n[ "$*" = '-p process.execPath' ] && echo "$0" && exit\nexec '${process.execPath}' "$@"\n`, { mode: 0o755 });
+    for (const arch of ['x86_64', 'arm64']) {
+      const result = run(c.root, ['--quick', '--only', 'iphone app build'], {
+        THREADBEAR_NODE: node, TEST_ARCH: arch, DEVELOPER_DIR: c.root, THREADBEAR_CHECK_CHANGED_FILE: path.join(c.root, 'changes'),
+      });
+      assert.equal(result.status, 0, result.out);
+      assert.match(step(result.out, 'iphone app build') ?? '', arch === 'arm64' ? /^ok / : /^skip .*Apple silicon/, result.out);
+      assert.equal(fs.existsSync(built), arch === 'arm64', result.out);
+    }
+    // Fetching its public packages never asks the login keychain, whose
+    // password window held the step till it was killed.
+    assert.match(fs.readFileSync(built, 'utf8'), / -packageAuthorizationProvider netrc /);
+  } finally {
+    fs.rmSync(c.root, { recursive: true, force: true });
+  }
+});
 
 test('--only runs the steps it names and says the rest were left out', () => {
   const c = checkout();
@@ -101,7 +132,17 @@ test('a failed run ends with the --only that runs what failed again, and that ru
   const c = checkout('false');
   try {
     c.put('runner/test/unit/bad.test.ts', FAILS);
-    const r = run(c.root, ['--quick']);
+    // A grouped landing should isolate the cheap failure first. A full
+    // check still reports both, and --only must run everything requested.
+    const quick = run(c.root, ['--quick']);
+    assert.equal(quick.status, 1, quick.out);
+    assert.equal(onlyFailed(quick.out), 'web tests', quick.out);
+    assert.equal(step(quick.out, 'runner unit tests'), undefined, quick.out);
+    assert.equal(step(quick.out, 'desktop core tests'), undefined, quick.out);
+    const fresh = run(c.root, ['--quick', '--fresh']);
+    assert.equal(fresh.status, 1, fresh.out);
+    assert.match(step(fresh.out, 'runner unit tests') ?? '', /^FAIL/, fresh.out);
+    const r = run(c.root, []);
     assert.equal(r.status, 1, r.out);
     const only = onlyFailed(r.out);
     assert.equal(only, 'web tests;runner unit tests=test/unit/bad.test.ts', r.out);
@@ -214,6 +255,115 @@ test('a run that is for a check host or nowhere never runs on this Mac', () => {
     assert.equal(here.status, 0, here.out);
     assert.match(here.out, /So the checks run on this Mac instead/);
     assert.match(step(here.out, 'web tests') ?? '', /^ok/, here.out);
+  } finally {
+    fs.rmSync(c.root, { recursive: true, force: true });
+  }
+});
+
+test('an interrupted package install is retried before the next check', { skip: process.platform === 'win32' }, () => {
+  const c = checkout();
+  try {
+    fs.rmSync(path.join(c.root, 'runner/node_modules/.package-lock.json'), { force: true });
+    c.put('runner/package-lock.json', JSON.stringify({ lockfileVersion: 3, packages: { '': {} } }));
+    const result = run(c.root, ['--quick', '--only', 'runner packages']);
+    assert.equal(result.status, 0, result.out);
+    assert.ok(fs.existsSync(path.join(c.root, 'runner/node_modules/.package-lock.json')), result.out);
+  } finally {
+    fs.rmSync(c.root, { recursive: true, force: true });
+  }
+});
+
+// Installed by the real npm from a lock that needs no registry: a folder of
+// the checkout, and an optional package for a system that isn't this one.
+test("packages that aren't what the lock asks for are installed again, and ones that are, are left", { skip: process.platform === 'win32' }, () => {
+  const c = checkout();
+  try {
+    const lock = (version: string) => {
+      c.put('runner/dep/package.json', JSON.stringify({ name: 'dep', version }));
+      c.put('runner/package.json', JSON.stringify({ name: 'r', scripts: { typecheck: 'true' }, dependencies: { dep: 'file:dep' }, optionalDependencies: { other: '1.0.0' } }));
+      c.put('runner/package-lock.json', JSON.stringify({ name: 'r', lockfileVersion: 3, requires: true, packages: {
+        '': { name: 'r', dependencies: { dep: 'file:dep' }, optionalDependencies: { other: '1.0.0' } },
+        dep: { version },
+        'node_modules/dep': { resolved: 'dep', link: true },
+        'node_modules/other': { version: '1.0.0', resolved: 'http://127.0.0.1:9/other.tgz', optional: true, os: ['none'] },
+      } }));
+    };
+    const installs = () => {
+      const r = run(c.root, ['--quick', '--only', 'runner typecheck']);
+      assert.equal(r.status, 0, r.out);
+      return step(r.out, 'runner packages') !== undefined;
+    };
+    lock('1.0.0');
+    assert.equal(installs(), true, "an install from before the lock's packages");
+    assert.equal(installs(), false, 'a healthy one, with an optional package missing');
+    lock('2.0.0');
+    assert.equal(installs(), true, 'another version');
+    assert.equal(installs(), false);
+    // Another checkout's, linked and behind the lock both have: the link
+    // goes, and npm never runs through it.
+    const real = path.join(c.root, 'main-runner');
+    fs.mkdirSync(real);
+    fs.renameSync(path.join(c.root, 'runner/node_modules'), path.join(real, 'node_modules'));
+    const link = () => fs.symlinkSync(path.join(real, 'node_modules'), path.join(c.root, 'runner/node_modules'));
+    const relock = () => fs.copyFileSync(path.join(c.root, 'runner/package-lock.json'), path.join(real, 'package-lock.json'));
+    const theirs = () => fs.readFileSync(path.join(real, 'node_modules/.package-lock.json'), 'utf8');
+    const before = theirs();
+    link();
+    relock();
+    assert.equal(installs(), false);
+    lock('3.0.0');
+    relock();
+    assert.equal(installs(), true);
+    assert.equal(theirs(), before);
+    assert.ok(!fs.lstatSync(path.join(c.root, 'runner/node_modules')).isSymbolicLink());
+  } finally {
+    fs.rmSync(c.root, { recursive: true, force: true });
+  }
+});
+
+test('the full check builds the desktop app with automation and as installed, and nothing twice', () => {
+  const c = checkout();
+  try {
+    // --all runs the specs' checks and the site's too.
+    c.put('features/package.json', JSON.stringify({ scripts: { check: 'true', typecheck: 'true' } }));
+    // No iPhone steps: an Intel Mac has none.
+    c.put('bin/uname', '#!/bin/sh\ncase "$1" in -s) echo Darwin;; -m) echo x86_64;; *) exec /usr/bin/uname "$@";; esac\n', 0o755);
+    c.put('site/scripts/build.mjs', '');
+    c.put('runner/test/deploy/run.sh', '');
+    c.put('features/node_modules/.package-lock.json', '{}');
+    c.put('bin/cargo', '#!/bin/bash\n[ "$1" = --version ] || echo "$*" >>"$HOME/cargo-ran"\n', 0o755);
+    const ran = (changed: string, ...flags: string[]) => {
+      fs.rmSync(path.join(c.root, 'cargo-ran'), { force: true });
+      c.put('changes', `${changed}\n`);
+      const r = run(c.root, flags, { THREADBEAR_CHECK_CHANGED_FILE: path.join(c.root, 'changes') });
+      assert.equal(r.status, 0, r.out);
+      return fs.readFileSync(path.join(c.root, 'cargo-ran'), 'utf8').trim().split('\n').filter((l) => !/^(test|fmt) /.test(l));
+    };
+    const whole = [
+      'clippy --locked --workspace --all-targets -- -D warnings',
+      'check --locked -p threadbear-gpui --features automation --all-targets',
+      'check --locked -p threadbear-gpui --features frame-stats',
+    ];
+    assert.deepEqual(ran('README.md', '--all'), whole);
+    assert.deepEqual(ran('desktop/gpui/src/main.rs', '--quick'), whole);
+    // Nothing for Clippy: the rest of the workspace is still compiled.
+    const rest = ['check --locked --workspace --all-targets'];
+    assert.deepEqual(ran('site/app-doc-slugs.json'), rest);
+    assert.deepEqual(ran('desktop/gpui/src/main.rs', '--only', 'desktop build'), rest, 'or when it is asked for');
+  } finally {
+    fs.rmSync(c.root, { recursive: true, force: true });
+  }
+});
+
+test('a clean checkout installs the root packages before typechecking runner tests that import Convex code', { skip: process.platform === 'win32' }, () => {
+  const c = checkout();
+  try {
+    fs.rmSync(path.join(c.root, 'node_modules/.package-lock.json'));
+    c.put('package-lock.json', JSON.stringify({ lockfileVersion: 3, packages: { '': {} } }));
+    c.put('runner/package.json', JSON.stringify({ scripts: { typecheck: 'test -f ../node_modules/.package-lock.json' } }));
+    const result = run(c.root, ['--quick', '--only', 'runner typecheck']);
+    assert.equal(result.status, 0, result.out);
+    assert.match(step(result.out, 'runner typecheck') ?? '', /^ok/, result.out);
   } finally {
     fs.rmSync(c.root, { recursive: true, force: true });
   }

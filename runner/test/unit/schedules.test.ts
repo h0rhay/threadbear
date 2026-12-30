@@ -12,14 +12,12 @@ import { ErrorCode, RpcError } from '../../src/protocol.ts';
 import { nullLogger } from '../../src/log.ts';
 import type { CheckResult } from '../../src/schedule-check.ts';
 import { readRunnerJson } from '../../src/config.ts';
-import { convexPoster, toOwnedScheduleDoc, SCHEDULE_MODEL_FALLBACK_API_VERSION, SCHEDULE_POOLS_API_VERSION, SCHEDULE_PROVIDER_API_VERSION, SCHEDULE_STAR_API_VERSION } from '../../src/sync.ts';
-import { keptCheckFile } from '../../src/schedule-check.ts';
+import { convexPoster, toOwnedScheduleDoc, SCHEDULE_MODEL_FALLBACK_API_VERSION, SCHEDULE_POOLS_API_VERSION, SCHEDULE_PROVIDER_API_VERSION, SCHEDULE_STAR_API_VERSION, SCHEDULE_WAITING_FOR_API_VERSION } from '../../src/sync.ts';
+import { keepCheck, keptCheckFile } from '../../src/schedule-check.ts';
 import { dropScheduled, scheduleRouter, scheduledSendMethods, sendScheduled } from '../../src/handover.ts';
 import { DRAIN_MAX_OLD_MS, DRAIN_SETTLE_MS } from '../../src/runner.ts';
 import { PatchTrust } from '../../src/patch-trust.ts';
 import { CallerGate } from '../../src/rpc-gate.ts';
-import { handWrittenScreen, screenUrl } from '../../src/runner-screens.ts';
-import type { ScreenInfo } from '../../src/screen.ts';
 
 const MIN = 60_000;
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -107,6 +105,59 @@ function idleThread(h: ReturnType<typeof makeHarness>) {
   s.result('completed');
   return { thread, s };
 }
+
+test('schedule history keeps distinct outcomes across restarts, separate from the list', async () => {
+  const h = makeHarness();
+  const { sched } = setup(h);
+  const sc = await sched.create({ text: 'Check', cron: '@daily', accountId: 'claude-3' });
+  const history = (scheduler: Scheduler) => scheduleMethods(scheduler)['schedules.history']({ scheduleId: sc.id });
+  assert.deepEqual(history(sched), { runs: [] });
+  const first = await sched.runNow(sc.id);
+  h.clock.advance(1000);
+  const second = await sched.runNow(sc.id);
+  await sched.update({ scheduleId: sc.id, paused: true });
+  const expected = { runs: [second.schedule.lastRun, first.schedule.lastRun] };
+  assert.deepEqual(history(sched), expected);
+  assert.ok(!('history' in sched.list()[0]!));
+  sched.stop();
+  const restarted = setup(h).sched;
+  try {
+    assert.deepEqual(history(restarted), expected);
+    await restarted.delete(sc.id);
+    assert.throws(() => history(restarted), /No schedule/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(h.home, 'schedules.json'), 'utf8')).history.length, 0);
+  } finally { restarted.stop(); }
+});
+
+test('schedule history retains the newest 100 observed results, and never follows a reused id', async () => {
+  const h = makeHarness();
+  const backend = fakeBackend(h.clock, [LAPTOP, MINI]);
+  const sched = backendScheduler(h);
+  try {
+    await sched.attach(backend.for('primary', LAPTOP.id));
+    await tick();
+    const sc = await sched.create({ text: 'Check', cron: '@daily', accountId: 'claude-3' });
+    const row = backend.rows.get(sc.id)!;
+    row.runnerId = MINI.id;
+    const start = h.clock.now();
+    for (let i = 0; i < 101; i++) {
+      row.lastRun = { at: iso(start + i * MIN), outcome: i % 2 ? 'skipped' : 'failed', note: 'x'.repeat(1200) };
+      backend.push();
+      await tick();
+    }
+    const runs = sched.listHistory(sc.id);
+    assert.equal(runs.length, 100);
+    assert.equal(runs[0]?.note?.length, 1024);
+    assert.equal(runs[0]?.at, iso(start + 100 * MIN));
+    assert.equal(runs.at(-1)?.at, iso(start + MIN));
+    assert.equal(runs[1]?.outcome, 'skipped');
+    row.createdAt = iso(start + 102 * MIN);
+    delete row.lastRun;
+    backend.push();
+    await tick();
+    assert.deepEqual(sched.listHistory(sc.id), []);
+  } finally { sched.stop(); }
+});
 
 for (const backend of [false, true]) for (const crashed of [false, true]) for (const manual of [false, true]) test(`a lost draining-runner reply is not delivered again after adoption (${backend ? 'backend' : 'local'}, ${crashed ? 'crash' : 'normal'}, ${manual ? 'Run now' : 'due'})`, async () => {
   const old = makeHarness();
@@ -948,6 +999,8 @@ test('only a schedule with a named pool and model can opt in to model fallback',
   assert.equal(row.modelFallback, true);
   assert.equal(toOwnedScheduleDoc(row, SCHEDULE_MODEL_FALLBACK_API_VERSION).modelFallback, true);
   assert.equal(toOwnedScheduleDoc(row, SCHEDULE_MODEL_FALLBACK_API_VERSION - 1).modelFallback, undefined);
+  assert.equal(toOwnedScheduleDoc({ ...row, modelFallback: false }, SCHEDULE_MODEL_FALLBACK_API_VERSION).modelFallback, false);
+  assert.equal(toOwnedScheduleDoc({ ...row, modelFallback: false }, SCHEDULE_MODEL_FALLBACK_API_VERSION - 1).modelFallback, undefined);
   await sched.update({ scheduleId: row.id, model: null });
   assert.equal(sched.find(row.id).modelFallback, undefined);
   await assert.rejects(sched.update({ scheduleId: row.id, modelFallback: true }), /needs a named pool and model/);
@@ -1042,6 +1095,21 @@ test("a thread's key can't make a thread look started by a schedule or the runne
   const auto = new CallerGate({ runner: { has: () => true, get: () => ({ permissionMode: 'auto', title: 'Auto thread' }), accessOf: () => 'auto' } as never });
   assert.deepEqual(auto.check('t_auto', 'threads.create', { text: 'x', startedBy: { kind: 'tool', label: 'Sentry', threadId: 't_auto' } }).startedBy, { kind: 'tool', label: 'Sentry', threadId: 't_auto' });
   assert.deepEqual(auto.check('t_auto', 'threads.create', { text: 'x', startedBy: { kind: 'runner', label: 'Email' } }).startedBy, { kind: 'thread', label: 'Email', threadId: 't_auto' });
+});
+
+test('a schedule can name the work its thread waits on, only for a thread', async () => {
+  const { h, sched } = setup();
+  const m = scheduleMethods(sched);
+  const { thread } = idleThread(h);
+  await assert.rejects(async () => m['schedules.create']({ text: 'x', cron: '@daily', waitingFor: 'the upload' }), /waitingFor is for a schedule that messages a thread/);
+  const sc = ((await m['schedules.create']({ text: 'x', cron: '*/5 * * * *', threadId: thread.id, waitingFor: ' Waiting for the\nYouTube upload. ' })) as { schedule: { id: string; waitingFor?: string } }).schedule;
+  assert.equal(sc.waitingFor, 'the YouTube upload');
+  assert.equal((await sched.update({ scheduleId: sc.id, title: 'Upload' })).waitingFor, 'the YouTube upload');
+  const row = { ...sched.find(sc.id), runnerId: 'r1' };
+  assert.equal(toOwnedScheduleDoc(row, SCHEDULE_WAITING_FOR_API_VERSION).waitingFor, 'the YouTube upload');
+  assert.ok(!('waitingFor' in toOwnedScheduleDoc(row, SCHEDULE_WAITING_FOR_API_VERSION - 1)));
+  assert.equal(((await m['schedules.update']({ scheduleId: sc.id, waitingFor: null })) as { schedule: { waitingFor?: string } }).schedule.waitingFor, undefined);
+  sched.stop();
 });
 
 test('a new-thread schedule can start each of its threads starred', async () => {
@@ -1160,12 +1228,15 @@ test('agents schedule messages to their own thread by default', async () => {
 
 // The backend's schedules table as convex/sync.ts keeps it: a row per
 // schedule, claims that lapse, and every change sent to each subscriber.
-function fakeBackend(clock: { now(): number }, runners: { id: string; name: string; icon?: string; version?: string; release?: string; startedAt?: string; draining?: boolean; screen?: ScreenInfo }[] = []) {
+function fakeBackend(clock: { now(): number }, runners: { id: string; name: string; icon?: string; version?: string; release?: string; startedAt?: string; draining?: boolean }[] = []) {
   const rows = new Map<string, StoredSchedule & { claim?: { holder: string; until: number } }>();
   const subs = new Set<(rows: StoredSchedule[]) => void>();
   const calls: string[] = [];
   let down = false;
+  // Rows not told of yet (a subscription behind).
+  let late = false;
   const push = () => {
+    if (late) return;
     const list = [...rows.values()].map(({ claim: _c, ...r }) => structuredClone(r));
     for (const fn of subs) queueMicrotask(() => fn(structuredClone(list)));
   };
@@ -1224,8 +1295,12 @@ function fakeBackend(clock: { now(): number }, runners: { id: string; name: stri
       }
       if (p.request !== undefined && r.runRequestedAt === p.request) delete r.runRequestedAt;
       // As convex/sync.ts: the claim stays while the run leaves the slot due.
-      if (r.claim?.holder === holder && ((r.updatedAt === p.expectUpdatedAt && !older) || p.request !== undefined)) delete r.claim;
-      if (r.updatedAt === p.expectUpdatedAt && !older) {
+      const re = r as { postRearm?: string[]; supersededRunAt?: string };
+      const before = re.postRearm !== undefined && !re.postRearm.includes(p.expectUpdatedAt);
+      const superseded = before || re.supersededRunAt === p.lastRun.at;
+      if (before && !older) re.supersededRunAt = p.lastRun.at;
+      if (r.claim?.holder === holder && ((r.updatedAt === p.expectUpdatedAt && !older && !superseded) || p.request !== undefined)) delete r.claim;
+      if (r.updatedAt === p.expectUpdatedAt && !older && !superseded) {
         if (p.nextRunAt) r.nextRunAt = p.nextRunAt;
         else delete r.nextRunAt;
         if (p.finishedAt) r.finishedAt = p.finishedAt;
@@ -1252,6 +1327,10 @@ function fakeBackend(clock: { now(): number }, runners: { id: string; name: stri
     for: forHolder,
     setDown: (d: boolean) => {
       down = d;
+    },
+    setLate: (l: boolean) => {
+      late = l;
+      push();
     },
   };
 }
@@ -1293,6 +1372,37 @@ test('two updates at once both land: a rename after a lowering keeps it lowered'
   assert.equal(b.rows.get(sc.id)?.permissionMode, 'ask');
   sched.stop();
 });
+
+for (const field of ['cron', 'timezone'] as const) {
+  test(`a damaged ${field} leaves other schedules running and can be repaired`, async (t) => {
+    const h = makeHarness();
+    const b = fakeBackend(h.clock, [LAPTOP]);
+    const sched = backendScheduler(h);
+    t.after(() => sched.stop());
+    await sched.attach(b.for('laptop', LAPTOP.id));
+    await tick();
+    const first = await sched.create({ text: 'First', cron: '* * * * *', accountId: 'claude-3' });
+    const second = await sched.create({ text: 'Second', cron: '*/2 * * * *', accountId: 'claude-3' });
+    b.rows.get(first.id)![field] = 'unreadable';
+    b.push();
+    await tick();
+    h.clock.advance(MIN);
+    await tick();
+    assert.ok(b.rows.get(first.id)?.lastRun);
+    assert.equal(b.rows.get(first.id)?.nextRunAt, undefined);
+    h.clock.advance(MIN);
+    await tick();
+    assert.ok(b.rows.get(second.id)?.lastRun);
+    assert.ok(b.rows.get(second.id)?.nextRunAt);
+    await assert.rejects(sched.update({ scheduleId: first.id, cron: 'bad' }), /5 fields/);
+    await assert.rejects(sched.update({ scheduleId: first.id, timezone: 'Mars/Olympus' }), /Unknown time zone/);
+    await sched.update({ scheduleId: first.id, paused: true });
+    await assert.rejects(sched.update({ scheduleId: first.id, paused: false }));
+    assert.equal(b.rows.get(first.id)?.paused, true);
+    await sched.update({ scheduleId: first.id, cron: '@daily', timezone: 'UTC', paused: false });
+    assert.ok(b.rows.get(first.id)?.nextRunAt);
+  });
+}
 
 test('meeting a backend moves schedules.json up once, then the file is only its copy', async () => {
   const h = makeHarness();
@@ -1825,11 +1935,12 @@ test('a backend cron with a check skips running the check while its previous thr
   for (let i = 0; i < 8; i++) await tick();
   assert.equal(seen.length, 2, 'check ran fresh after retry');
   assert.equal(threads().length, 1, 'nothing new so no thread started');
-  assert.match(b.rows.get(sc.id)?.lastRun?.note ?? '', /nothing new/);
+  // Known here at once; the backend is told within ten minutes.
+  assert.match(s.list().find((x) => x.id === sc.id)?.lastRun?.note ?? '', /nothing new/);
   s.stop();
 });
 
-test('runners.list gives each runner\'s version, start and whether it\'s updating, for the Runners panel', async () => {
+test('runners.list gives each runner\'s version, start and whether it\'s updating, for Settings > Runners', async () => {
   const h = makeHarness();
   const mini = { ...MINI, version: '0.4.0', release: 'r-abc', startedAt: '2026-11-05T01:00:00.000Z', draining: true };
   const b = fakeBackend(h.clock, [LAPTOP, mini]);
@@ -1843,73 +1954,6 @@ test('runners.list gives each runner\'s version, start and whether it\'s updatin
   assert.equal(other!.startedAt, '2026-11-05T01:00:00.000Z');
   assert.equal(other!.draining, true);
   laptop.stop();
-});
-
-// Runner screens, step 2 (screen.ts): each runner's own screen, this Mac's
-// from its manager and another's from its heartbeat (or a fresher answer).
-test("runners.list carries each runner's own screen, only with runnerScreens on", async () => {
-  const h = makeHarness();
-  const mini = { ...MINI, screen: { state: 'needs-permission' as const, needs: ['screen' as const], host: 'mac-mini.example.ts.net' } };
-  const b = fakeBackend(h.clock, [LAPTOP, mini]);
-  const home = path.join(h.home, 'laptop');
-  fs.mkdirSync(home, { recursive: true });
-  const seen: string[] = [];
-  const laptop = new Scheduler({
-    runner: h.runner,
-    home,
-    clock: h.clock,
-    log: nullLogger,
-    zone: () => 'UTC',
-    self: LAPTOP,
-    syncOn: true,
-    screens: {
-      self: () => ({ state: 'on', host: 'laptop.example.ts.net' }),
-      other: (id, sent) => {
-        seen.push(id);
-        return sent;
-      },
-    },
-  });
-  laptop.start();
-  await laptop.attach(b.for('laptop', LAPTOP.id));
-  assert.deepEqual((await laptop.runners()).map((r) => r.screen), [undefined, undefined], 'off: none');
-  assert.deepEqual(seen, []);
-  fs.writeFileSync(path.join(home, 'runner.json'), JSON.stringify({ experiments: { runnerScreens: true } }));
-  const [self, other] = await laptop.runners();
-  assert.deepEqual(self!.screen, { state: 'on', host: 'laptop.example.ts.net' });
-  assert.deepEqual(other!.screen, { state: 'needs-permission', needs: ['screen'], host: 'mac-mini.example.ts.net' });
-  assert.deepEqual(seen, [MINI.id]);
-  laptop.stop();
-});
-
-test('runners.list gives a runner the screen address runner.json lists for it, only with runnerScreens on', async () => {
-  const h = makeHarness();
-  const b = fakeBackend(h.clock, [LAPTOP, MINI]);
-  const home = path.join(h.home, 'laptop');
-  const laptop = backendScheduler(h, LAPTOP, home);
-  await laptop.attach(b.for('laptop', LAPTOP.id));
-  const screens = { 'MAC-MINI': 'https://mac-mini.example.ts.net:6901/?token=abc', [LAPTOP.id]: 'javascript:alert(1)' };
-  fs.mkdirSync(home, { recursive: true });
-  fs.writeFileSync(path.join(home, 'runner.json'), JSON.stringify({ screens }));
-  assert.deepEqual((await laptop.runners()).map((r) => r.screenUrl), [undefined, undefined], 'off: nothing passed on');
-  fs.writeFileSync(path.join(home, 'runner.json'), JSON.stringify({ screens, experiments: { runnerScreens: true } }));
-  const [self, other] = await laptop.runners();
-  // Without its sign-in: any thread may read runners.list. screen.open gives it whole.
-  assert.equal(other!.screenUrl, 'https://mac-mini.example.ts.net:6901/', 'by name, any case');
-  assert.equal(self!.screenUrl, undefined, 'only a web address is passed on');
-  assert.equal(handWrittenScreen(home, { id: MINI.id, name: 'mac-mini' }), 'https://mac-mini.example.ts.net:6901/?token=abc');
-  assert.equal(handWrittenScreen(home, { id: 'r-other', name: '' }), undefined);
-  laptop.stop();
-});
-
-test('a runner screen address is https, or http on this Mac only', () => {
-  assert.equal(screenUrl('https://tinker.example.ts.net:6901/'), 'https://tinker.example.ts.net:6901/');
-  assert.equal(screenUrl('http://localhost:6901/?token=1'), 'http://localhost:6901/?token=1');
-  assert.equal(screenUrl('http://127.0.0.1:6901/'), 'http://127.0.0.1:6901/');
-  assert.equal(screenUrl('http://tinker.local:6901/'), undefined);
-  assert.equal(screenUrl('https://user:pw@tinker.example/'), undefined);
-  assert.equal(screenUrl('file:///etc/passwd'), undefined);
-  assert.equal(screenUrl(42), undefined);
 });
 
 test('a schedule made for another runner runs there, with that runner\'s folder', async () => {
@@ -2286,8 +2330,11 @@ test('a run the backend missed hearing of is not sent again after the schedule i
   assert.equal(sends.n, 1, 'not sent again while unrecorded');
 
   f.state.down = false;
-  h.clock.advance(MIN);
-  for (let i = 0; i < 10; i++) await tick();
+  // Told as it was before the edit, then with it.
+  for (let n = 0; n < 2; n++) {
+    h.clock.advance(MIN);
+    for (let i = 0; i < 10; i++) await tick();
+  }
   const row = b.rows.get(sc.id)!;
   assert.equal(row.title, 'Renamed');
   assert.equal(row.nextRunAt, '2026-10-27T13:00:00.000Z', 'its next time went in after all');
@@ -2962,4 +3009,322 @@ test("245: one that takes the default, made or changed by a thread before the fi
   const kept = JSON.parse(fs.readFileSync(path.join(h.home, 'schedule-modes-since.json'), 'utf8'));
   assert.deepEqual([kept.mode, kept.ids['only-in-backend']], ['auto', old]);
   sched.stop();
+});
+
+// 28 Dec 2026: a check that found nothing was claimed, confirmed and recorded
+// in Convex each time, so one every minute alone cost more than the free plan.
+async function quietSchedule(answer: () => string, cron = '* * * * *') {
+  const h = makeHarness();
+  const { thread } = idleThread(h);
+  const b = fakeBackend(h.clock, [LAPTOP]);
+  let checks = 0;
+  const start = async (holder: string) => {
+    const sched = new Scheduler({ runner: h.runner, home: h.home, clock: h.clock, log: nullLogger, zone: () => 'UTC', self: LAPTOP, syncOn: true, runCheck: async () => (checks++, { ok: true, output: answer() }) });
+    sched.start();
+    await sched.attach(b.for(holder, LAPTOP.id));
+    for (let i = 0; i < 6; i++) await tick();
+    return sched;
+  };
+  const sched = await start('laptop-a');
+  const sc = await sched.create({ text: 'Look', cron, threadId: thread.id, check: 'true' });
+  const minutes = async (n: number) => {
+    // Half a minute at a time, as the scheduler looks.
+    for (let m = 0; m < 2 * n; m++) {
+      h.clock.advance(MIN / 2);
+      for (let i = 0; i < 10; i++) await tick();
+    }
+  };
+  const count = (what: string) => b.calls.filter((c) => c.startsWith(what)).length;
+  const sent = () => h.events(thread.id).filter((e) => e.type === 'user.message' && e.text?.includes('Look')).length;
+  return { h, b, sc, sched, start, minutes, count, sent, checks: () => checks };
+}
+
+test('a check every minute that finds nothing runs each minute, and tells the backend every ten', async () => {
+  const q = await quietSchedule(() => '');
+  await q.minutes(1);
+  assert.deepEqual([q.checks(), q.count('ran skipped')], [1, 1], 'the first is claimed and told');
+  // The first one's claim is looked at once more, 45 seconds on.
+  await q.minutes(1);
+  const claims = q.count('claim');
+  await q.minutes(29);
+  assert.equal(q.checks(), 31, 'none missed');
+  assert.ok(q.count('claim') - claims <= 3, 'claimed once in twenty minutes, and looked at again');
+  assert.ok(q.count('ran skipped') <= 6, `${q.count('ran skipped')}`);
+  assert.ok(q.h.clock.now() - Date.parse(q.b.rows.get(q.sc.id)!.nextRunAt!) < 10 * MIN, 'and the backend is at most ten minutes behind');
+  assert.equal(q.sent(), 0);
+  q.sched.stop();
+});
+
+test('a check that finds something after quiet runs is claimed and sent once, the quiet ones told first', async () => {
+  let says = '';
+  const q = await quietSchedule(() => says);
+  await q.minutes(4);
+  const from = q.b.calls.length;
+  says = 'news';
+  await q.minutes(1);
+  says = '';
+  assert.equal(q.sent(), 1);
+  const calls = q.b.calls.slice(from);
+  assert.equal(calls[0], 'ran skipped');
+  assert.match(calls[1]!, /^claim due/);
+  assert.equal(calls.filter((c) => c === 'ran sent').length, 1);
+  assert.equal(q.b.rows.get(q.sc.id)!.runs, 1);
+  await q.minutes(3);
+  assert.equal(q.sent(), 1, 'never again');
+  q.sched.stop();
+});
+
+test('what a check finds while the backend is away is kept, and sent once it answers', async () => {
+  let says = '';
+  const q = await quietSchedule(() => says);
+  await q.minutes(3);
+  q.b.setDown(true);
+  says = 'news';
+  await q.minutes(2);
+  says = '';
+  assert.equal(q.sent(), 0, 'nothing goes without a claim');
+  q.b.setDown(false);
+  await q.minutes(2);
+  assert.equal(q.sent(), 1);
+  assert.equal(q.b.rows.get(q.sc.id)!.runs, 1);
+  q.sched.stop();
+});
+
+test('with no word from the backend for twenty minutes, a check is claimed before it runs again', async () => {
+  const q = await quietSchedule(() => '');
+  await q.minutes(2);
+  q.b.setDown(true);
+  await q.minutes(40);
+  const checks = q.checks();
+  assert.ok(checks <= 24, `${checks} checks`);
+  await q.minutes(5);
+  assert.equal(q.checks(), checks, 'none without a claim');
+  q.sched.stop();
+});
+
+test('a runner that starts after quiet runs does not run their slots again, and tells them', async () => {
+  const q = await quietSchedule(() => '');
+  await q.minutes(5);
+  const checks = q.checks();
+  const told = q.count('ran skipped');
+  q.sched.stop();
+  const next = await q.start('laptop-b');
+  assert.equal(q.checks(), checks);
+  await q.minutes(1);
+  assert.equal(q.checks(), checks + 1);
+  assert.ok(q.count('ran skipped') > told);
+  assert.equal(q.b.rows.get(q.sc.id)!.nextRunAt, iso(q.h.clock.now() + MIN), 'what the last one left, and its own');
+  assert.equal(next.list().find((s) => s.id === q.sc.id)!.nextRunAt, iso(q.h.clock.now() + MIN));
+  next.stop();
+});
+
+test('a schedule paused or deleted elsewhere during a quiet check is left as it is', async () => {
+  let during: (() => void) | undefined;
+  const q = await quietSchedule(() => (during?.(), 'news'.slice(0, during ? 4 : 0)));
+  await q.minutes(3);
+  during = () => {
+    during = undefined;
+    q.b.rows.delete(q.sc.id);
+    q.b.push();
+  };
+  const claims = q.count('claim');
+  await q.minutes(3);
+  assert.deepEqual([q.sent(), q.count('claim')], [0, claims]);
+  q.sched.stop();
+});
+
+test('a check taken off while quiet runs wait is claimed and sent at its next time', async () => {
+  const q = await quietSchedule(() => '');
+  await q.minutes(3);
+  await q.sched.update({ scheduleId: q.sc.id, check: null });
+  await q.minutes(1);
+  assert.equal(q.sent(), 1);
+  q.sched.stop();
+});
+
+test('renamed elsewhere while quiet runs wait, none of their slots runs again', async () => {
+  const q = await quietSchedule(() => '');
+  await q.minutes(4);
+  const checks = q.checks();
+  const row = q.b.rows.get(q.sc.id)!;
+  row.title = 'Renamed';
+  row.updatedAt = iso(q.h.clock.now() + 1);
+  q.b.push();
+  await q.minutes(4);
+  assert.equal(q.checks(), checks + 4);
+  assert.ok(Date.parse(q.b.rows.get(q.sc.id)!.nextRunAt!) >= q.h.clock.now() - 4 * MIN, 'and its next time went in');
+  q.sched.stop();
+});
+
+test('rearmed elsewhere at a slot that quiet runs wait to tell of, it runs then', async () => {
+  const q = await quietSchedule(() => '', '*/5 * * * *');
+  await q.minutes(6);
+  const row = q.b.rows.get(q.sc.id)!;
+  const local = q.sched.list().find((s) => s.id === q.sc.id)!;
+  await q.minutes(5);
+  assert.equal(row.nextRunAt, local.nextRunAt, 'the backend is a slot behind');
+  const checks = q.checks();
+  // A one-off at the time the backend still has.
+  delete row.cron;
+  row.at = row.nextRunAt!;
+  row.updatedAt = iso(q.h.clock.now() + 1);
+  Object.assign(row, { postRearm: [row.updatedAt] });
+  q.b.push();
+  await q.minutes(2);
+  // The runner sees the rearm kept at the next rows it gets.
+  q.b.push();
+  await q.minutes(2);
+  assert.equal(q.checks(), checks + 1);
+  assert.ok(q.b.rows.get(q.sc.id)!.finishedAt);
+  q.sched.stop();
+});
+
+test("what a check printed is not sent by a schedule put in under its id meanwhile", async () => {
+  let during: (() => void) | undefined;
+  let says = '';
+  const q = await quietSchedule(() => {
+    const out = says;
+    says = '';
+    during?.();
+    return out;
+  });
+  await q.minutes(3);
+  says = 'news';
+  during = () => {
+    during = undefined;
+    const row = q.b.rows.get(q.sc.id)!;
+    q.b.rows.set(q.sc.id, { ...row, createdAt: iso(q.h.clock.now() - 1), text: 'Another' });
+    q.b.push();
+  };
+  await q.minutes(4);
+  assert.equal(q.sent(), 0);
+  assert.equal(q.h.events(q.sc.threadId!).filter((e) => e.type === 'user.message' && e.text?.includes('news')).length, 0);
+  q.sched.stop();
+});
+
+test('a run of quiet checks says every slot it stands for, from the first', async () => {
+  const q = await quietSchedule(() => '');
+  await q.minutes(4);
+  const dir = path.join(q.h.home, 'schedule-runs');
+  const files = fs.readdirSync(dir);
+  assert.equal(files.length, 1);
+  const run = JSON.parse(fs.readFileSync(path.join(dir, files[0]!), 'utf8')) as { slot: string; slots: string[] };
+  assert.equal(run.slots.length, 3);
+  assert.equal(run.slot, run.slots[0]);
+  assert.equal(run.slot, q.b.rows.get(q.sc.id)!.nextRunAt);
+  q.sched.stop();
+});
+
+test('rearmed elsewhere while the runner that ran quiet checks is stopped, the next one runs it then', async () => {
+  const q = await quietSchedule(() => '', '*/5 * * * *');
+  await q.minutes(11);
+  q.sched.stop();
+  const checks = q.checks();
+  const row = q.b.rows.get(q.sc.id)!;
+  delete row.cron;
+  row.at = row.nextRunAt!;
+  row.updatedAt = iso(q.h.clock.now() + 1);
+  Object.assign(row, { postRearm: [row.updatedAt] });
+  const next = await q.start('laptop-b');
+  await q.minutes(2);
+  q.b.push();
+  await q.minutes(2);
+  assert.equal(q.checks(), checks + 1);
+  assert.ok(q.b.rows.get(q.sc.id)!.finishedAt);
+  next.stop();
+});
+
+test('what a check printed for a schedule since replaced under its id is not the new one\'s, whichever process kept it', async () => {
+  const q = await quietSchedule(() => '');
+  await q.minutes(2);
+  const kept = { check: 'true', at: iso(q.h.clock.now()), extra: 'old news' };
+  keepCheck(q.h.home, q.sc.id, { ...kept, createdAt: iso(0) });
+  await q.minutes(1);
+  assert.equal(q.sent(), 0);
+  keepCheck(q.h.home, q.sc.id, { ...kept, createdAt: q.sc.createdAt });
+  await q.minutes(1);
+  assert.equal(q.sent(), 1);
+  q.sched.stop();
+});
+
+test('a check of a schedule deleted elsewhere, unheard of here, stops within twenty minutes', async () => {
+  const q = await quietSchedule(() => '');
+  await q.minutes(2);
+  q.b.rows.delete(q.sc.id);
+  await q.minutes(25);
+  const checks = q.checks();
+  await q.minutes(20);
+  assert.equal(q.checks(), checks);
+  q.sched.stop();
+});
+
+test('quiet runs from before and during an outage, renamed elsewhere meanwhile: no slot runs again', async () => {
+  const q = await quietSchedule(() => '');
+  await q.minutes(9);
+  q.b.setDown(true);
+  await q.minutes(5);
+  const row = q.b.rows.get(q.sc.id)!;
+  row.title = 'Renamed';
+  row.updatedAt = iso(q.h.clock.now() + 1);
+  q.b.push();
+  await q.minutes(1);
+  const checks = q.checks();
+  const slot = q.b.rows.get(q.sc.id)!.nextRunAt!;
+  q.b.setDown(false);
+  await q.minutes(6);
+  assert.ok(Date.parse(q.b.rows.get(q.sc.id)!.nextRunAt!) > Date.parse(slot));
+  assert.ok(q.checks() - checks <= 7, `${q.checks() - checks} checks in six minutes`);
+  assert.ok(q.checks() - checks >= 3, 'and it goes on');
+  q.sched.stop();
+});
+
+test('Run now just after a rename elsewhere, quiet runs still waiting: their slots do not run again', async () => {
+  const q = await quietSchedule(() => '');
+  await q.minutes(4);
+  const row = q.b.rows.get(q.sc.id)!;
+  const slot = row.nextRunAt!;
+  row.title = 'Renamed';
+  row.updatedAt = iso(q.h.clock.now() + 1);
+  q.b.push();
+  for (let i = 0; i < 5; i++) await tick();
+  q.h.clock.advance(1000);
+  const checks = q.checks();
+  await q.sched.runNow(q.sc.id);
+  await q.minutes(4);
+  assert.equal(q.sent(), 1);
+  assert.ok(q.checks() - checks <= 4, `${q.checks() - checks}`);
+  assert.ok(Date.parse(q.b.rows.get(q.sc.id)!.nextRunAt!) > Date.parse(slot));
+  q.sched.stop();
+});
+
+test("quiet runs waiting are not a schedule's put in under the same id: its first time runs", async () => {
+  const q = await quietSchedule(() => '', '*/5 * * * *');
+  await q.minutes(11);
+  const row = q.b.rows.get(q.sc.id)!;
+  q.b.rows.set(q.sc.id, { ...row, createdAt: iso(q.h.clock.now()), updatedAt: iso(q.h.clock.now()), text: 'Another' });
+  q.b.push();
+  await q.minutes(2);
+  // It's held for its thread's access, as any such row is, but at its own time.
+  assert.ok(q.b.rows.get(q.sc.id)!.lastRun!.at > iso(q.h.clock.now() - 2 * MIN));
+  assert.match(q.b.rows.get(q.sc.id)!.lastRun!.note!, /more access/);
+  q.sched.stop();
+});
+
+test('Run now after a rename elsewhere not heard of yet: the quiet slots before it do not run again', async () => {
+  const q = await quietSchedule(() => '');
+  await q.minutes(4);
+  q.b.setLate(true);
+  const row = q.b.rows.get(q.sc.id)!;
+  const slot = row.nextRunAt!;
+  row.title = 'Renamed';
+  row.updatedAt = iso(q.h.clock.now() + 1);
+  q.h.clock.advance(1000);
+  const checks = q.checks();
+  await q.sched.runNow(q.sc.id);
+  q.b.setLate(false);
+  await q.minutes(4);
+  assert.equal(q.sent(), 1);
+  assert.ok(q.checks() - checks <= 4, `${q.checks() - checks}`);
+  assert.ok(Date.parse(q.b.rows.get(q.sc.id)!.nextRunAt!) > Date.parse(slot));
+  q.sched.stop();
 });

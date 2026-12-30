@@ -69,7 +69,7 @@ draw it ourselves with no OS code, **web** needs the embedded web engine,
 | Highlights | kit + build | Native list, folds. | M |
 | Options review window | build + shim | Pan and zoom, video and HTML shots use the shared players. | L |
 | File previews and Quick Look | build + web | [In-app viewer](#quick-look). | L |
-| Web panels, patches panels, Convex | web | [Web view choice](#choice-1-the-web-view). | L |
+| Web panels, list panels, Convex | web | [Web view choice](#choice-1-the-web-view). | L |
 | Rich blocks (mermaid, HTML) | web | Sealed page in the web engine. Falls back to showing the source until it's installed. | M |
 | Terminal | kit + build | `alacritty_terminal` drawn in GPUI, with ConPTY on Windows. | L |
 | Folder browser, text editor | kit | `Tree`, `DataTable`, gpui-kit's editor. | L |
@@ -236,7 +236,14 @@ kit draws every menu's rows itself (their height, padding and gaps, the tick
 in the icon's place) and nothing outside the crate reaches them, and every
 dropdown, context menu and the sidebar's menus go through it. Its first commit
 is the crate as published, so `git log -p desktop/vendor` is the whole fork;
-a gpui-kit bump copies the new version in and puts that back.
+a gpui-kit bump copies the new version in and puts that back. Its dialog
+also listens for modifier changes across the whole popup so New task can
+show shortcuts when the Close button has focus.
+
+The components crate also exposes `DiffFile::unified_lines` and
+`Diff::search_match` for the file pane. Only the kit knows which display
+bytes a source line occupies after expanding tabs, and paints the inline
+spans. The pane uses those same lines to search and reveal matches.
 
 `desktop/vendor/gpui-base` keeps the input, text and test-support fixes listed
 in `desktop/Cargo.toml`. `desktop/vendor/gpui-pre` is GPUI 0.3.11 with file
@@ -248,7 +255,9 @@ woken at the GIF's own pace rather than drawn at every display frame
 app shim. `desktop/vendor/gpui-pre-windows` tells GPUI where the pointer
 went, then sends `MouseExited`, when it leaves a window: upstream only cleared
 the window's hovered flag, so hover buttons and tooltips stayed up after the
-pointer left onto the desktop. The published
+pointer left onto the desktop. It also puts copied files on the clipboard.
+`desktop/vendor/gpui-pre-linux` offers copied pictures and files to other apps:
+upstream only offers words. The published
 crates are separate commits from our changes; retain those patches on an
 update, or remove a patch once upstream includes it.
 
@@ -339,7 +348,7 @@ agent time than Ghostex's seven minutes.
 |---|---|---|
 | 0 | Split the crates, spec runner and the driver on both apps, first 20 specs. Three short risk spikes: 5,000-row transcript speed and selection, the web engine in a panel with a menu over it, accessibility and Voice Type | 15 |
 | 1 | The daily driver: the transcript, composer, sidebar, cards and BearDock, the most used things first, until Mike can use it all day | 60 |
-| 2 | Panels and content: web panels, patches, previews, rich blocks, options window, terminal, folders, editor | 45 |
+| 2 | Panels and content: web panels, buttons, previews, rich blocks, options window, terminal, folders, editor | 45 |
 | 3 | Pages: projects, schedules, usage, runners, connectors, updates, settings, tour | 35 |
 | 4 | Feel: flights, bears, swipes | 15 |
 | 5 | Self-update, releases, the cutover | 15 |
@@ -362,8 +371,8 @@ Decided: **A, the daily driver first.**
 ## Rollout
 
 1. **An experiment, on only for Mike** (AGENTS.md, "Experiments"). The app
-   installs beside the Swift one, as `~/Applications/Threadbear GPUI.app` with
-   its own bundle id, and connects to the same runner. Nobody else builds or
+   installs beside the Swift one, as `~/Applications/Threadbear GPUI.app` (it
+   took the plain name, `Threadbear.app`, on 11 Dec 2026) with its own bundle id, and connects to the same runner. Nobody else builds or
    gets it. `hello.experiments` tells it what's on.
 2. **Mike's daily app on the Mac.** It uses the same data folder and runner.
    Settings in UserDefaults (dock layout, zoom, appearance) get imported once.
@@ -464,8 +473,8 @@ releases. Linux likewise. GitHub Actions already builds all three.
 | System | Package | Update |
 |---|---|---|
 | Mac | keeps building from source; a signed, notarised DMG can come later | the existing self-update |
-| Windows | an installer, unsigned at first (SmartScreen asks once) | Velopack, as Ghostex does |
-| Linux | AppImage and a tarball | AppImage update |
+| Windows | a zip setup fetches and installs (24 Dec 2026), unsigned; an installer can come later | `setup --app-only`; Velopack with an installer |
+| Linux | a tarball setup fetches and installs (24 Dec 2026); an AppImage can come later | `setup --app-only` |
 
 The web engine is 146 to 186 MB per system if we go with Choice 1's first
 option, published the same way with a signature checked before it's unpacked.
@@ -474,7 +483,7 @@ option, published the same way with a signature checked before it's unpacked.
 
 Decided: **A, CEF downloaded on first use.**
 
-Threadbear shows web pages in patch panels, the Convex dashboard, sealed HTML
+Threadbear shows web pages in plugins' panels, the Convex dashboard, sealed HTML
 and mermaid blocks and the options window. Whichever we pick, GPUI's own
 floating elements (menus, tooltips) can't draw over a page, so those are
 either separate small windows, as Ghostex does, or hidden while a menu is open.
@@ -525,6 +534,8 @@ and update `CEF_VERSION` and `ARCHIVES` in `desktop/core/src/web_runtime.rs`.
 Move `PIN` in `runner/src/updates/web-runtime.ts` too (a test checks they
 agree). Regenerate `desktop/web/src/mac/loader.rs` with
 `node desktop/web/scripts/gen-loader.mjs <new-sys-crate>/src/bindings/aarch64_apple_darwin.rs`.
+Check that Chromium's `early_zone_registration_utils_apple.h` still has the
+zone name in `desktop/web/native/early_zone.c`.
 On Tinker Desk run the core tests and build the automation app, then run
 `features/web-panels.feature` and the sealed-page and Mermaid specs with
 `TB_WEB_RUNTIME_ARCHIVE` naming that archive. Use
@@ -560,6 +571,12 @@ app update after that takes it into the bundle (`wants_runtime_in_bundle`).
   itself, from the bindings' own declarations, with a check the compiler
   makes that each one matches (`desktop/web/scripts/gen-loader.mjs`). The
   app builds as before, with no extra tools.
+- **Chromium's allocator: its place is kept from launch (22 Dec).** Loading the
+  framework makes Chromium's allocator the process's, and for a moment the
+  system's isn't in malloc's list: a free on AppKit's event thread just then
+  stopped the app. The first thing `main` does is put in a zone that passes
+  everything to the system's, as Chrome's own `main` does, which Chromium
+  swaps for its own with no gap (`desktop/web/native/early_zone.c`).
 - **Chromium's sandbox: on once the runtime is in the app's bundle (1 Dec).**
   Downloading CEF on first use keeps the app small, but on a Mac the
   sandbox lets a helper read only inside the bundle macOS started the app

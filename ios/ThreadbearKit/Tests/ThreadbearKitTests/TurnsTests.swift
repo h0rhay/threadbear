@@ -157,9 +157,14 @@ import Testing
         #expect(asks[1].paragraph == "Add the key. In Settings.")
         #expect(AskAnswer.message(asks: asks, picks: [1: 0], extra: "thanks") == "2. Add the key\n   done\n\nthanks")
         #expect(AskAnswer.message(asks: [asks[0]], picks: [0: 1]) == "Merge it?\nNot yet")
+        // His own words with nothing picked go as they are (Add details' own send).
+        #expect(AskAnswer.message(asks: [asks[0]], picks: [:], extra: "Not yet\n\nafter lunch\n") == "Not yet\n\nafter lunch")
         #expect(AskAnswer.answers(asks: asks, picks: [0: 5]).isEmpty)
         #expect(AskAnswer.followUpMessage(["Check the nightly"]) == "Check the nightly")
         #expect(AskAnswer.followUpMessage(["Check the nightly", "Refresh the cache"], extra: " quick \n") == "- Check the nightly\n- Refresh the cache\n\nquick")
+        #expect(AskAnswer.linkWords("Check [README images #59](https://github.com/o/r/pull/59) with [Fix \\[it\\]](thread:abc), then go") == "Check README images #59 with Fix [it], then go")
+        #expect(AskAnswer.linkWords("no links [here] (or) here") == "no links [here] (or) here")
+        #expect(AskAnswer.linkWords("[a b](x y) stays") == "[a b](x y) stays")
     }
 
     /// A message that answered asks is drawn as the Mac draws it (Mike, 18
@@ -224,6 +229,14 @@ import Testing
         #expect(Turns.liveStart(noted, now: t0.addingTimeInterval(7200)) == nil)
         // A runner clock ahead of the phone's: the phone's own count, not 0s.
         #expect(Turns.liveStart(rows, now: t0.addingTimeInterval(50)) == nil)
+        // The runner's own word for it: a message into the turn doesn't move it.
+        var row = PhoneThread(threadId: "t", title: "t", status: .running, lastActivityAt: t0.addingTimeInterval(3600), turnStartedAt: t0)
+        let later = t0.addingTimeInterval(7200)
+        #expect(row.turnStart(now: later) == t0)
+        #expect(row.workingSince(now: later) == t0)
+        row.turnStartedAt = t0.addingTimeInterval(-9 * 24 * 3600)
+        #expect(row.turnStart(now: later) == nil)
+        #expect(row.workingSince(now: later) == row.lastActivityAt)
     }
 }
 
@@ -243,6 +256,7 @@ import Testing
             switch item {
             case let .message(m): "\(m.role.rawValue):\(m.text)"
             case let .note(m): "note:\(m.text)"
+            case let .reply(m): "reply:\(m.text)"
             case .tools: "tools"
             case .worked: "worked"
             case .gap: "gap"
@@ -318,6 +332,7 @@ import Testing
             var turn: String?
             var wokeBy: [WokeTask]?
             var wakeReason: String?
+            var reply: MailReply?
         }
         struct Input: Decodable {
             var busy: Bool
@@ -336,6 +351,7 @@ import Testing
         switch item {
         case let .message(m): "m\(m.seq)"
         case let .note(m): "note \(m.seq)"
+        case let .reply(m): "reply \(m.seq)"
         case let .tools(items): "tools " + items.map { String($0.seq) }.joined(separator: " ")
         case let .gap(g): "gap " + g.label
         case let .worked(w): w.title + ": " + w.items.map(shown).joined(separator: ", ")
@@ -353,9 +369,45 @@ import Testing
         for c in cases where c.differs?["ios"] == nil {
             let rows = c.input.messages.map { r in
                 PhoneMessage(seq: r.seq, role: r.role, text: r.text, origin: r.origin, toolKind: r.role == .tool ? "command" : nil,
-                             summary: r.summary ?? false, plan: r.plan ?? false, turn: r.turn, wokeBy: r.wokeBy, wakeReason: r.wakeReason, at: t0.addingTimeInterval(r.at))
+                             summary: r.summary ?? false, plan: r.plan ?? false, turn: r.turn, wokeBy: r.wokeBy, wakeReason: r.wakeReason, reply: r.reply, at: t0.addingTimeInterval(r.at))
             }
             #expect(Turns.fold(rows, busy: c.input.busy).map(shown) == c.expect, "\(c.name)")
         }
+    }
+}
+
+/// Which done card rows were started in a new thread, as Android and the
+/// website read it too (shared/cases/started-rows.json).
+@Suite struct StartedRowsTests {
+    struct Cases: Decodable {
+        struct Note: Decodable {
+            var seq: Int
+            var text: String
+            var startedThreadId: String?
+        }
+        struct Input: Decodable {
+            var next: [String]
+            var notes: [Note]
+            var card: Int
+        }
+        struct Case: Decodable {
+            var name: String
+            var input: Input
+            var expect: [String: String]
+        }
+        var cases: [Case]
+    }
+
+    @Test func rowsFollowTheSharedCases() throws {
+        let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let cases = try JSONDecoder().decode(Cases.self, from: Data(contentsOf: repo.appendingPathComponent("shared/cases/started-rows.json"))).cases
+        #expect(!cases.isEmpty)
+        for c in cases {
+            let notes = c.input.notes.map { PhoneMessage(seq: $0.seq, role: .note, text: $0.text, startedThreadId: $0.startedThreadId, at: .now) }
+            let rows = Turns.startedRows(c.input.next, messages: notes, card: c.input.card)
+            #expect(Dictionary(uniqueKeysWithValues: rows.map { (String($0), $1) }) == c.expect, "\(c.name)")
+        }
+        #expect(Turns.startedRows(["Ship it"], messages: [], card: nil).isEmpty)
     }
 }

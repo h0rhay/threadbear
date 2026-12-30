@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { makeHarness, tick } from '../helpers/fakes.ts';
 import { RpcServer } from '../../src/rpc.ts';
 import { RunnerClient } from '../../src/client.ts';
-import { RpcError } from '../../src/protocol.ts';
+import { CARRY_ON_MOVING, ErrorCode, RpcError } from '../../src/protocol.ts';
 import { nullLogger } from '../../src/log.ts';
 import { checkSequence, checkSummary } from '../helpers/protocol-check.ts';
 import { patiently } from '../helpers/patience.ts';
@@ -11,7 +11,8 @@ import { WebSocket, WebSocketServer } from 'ws';
 import crypto from 'node:crypto';
 import net from 'node:net';
 import fs from 'node:fs';
-import { authProof, isNonce, newNonce } from '../../src/rpc-auth.ts';
+import { authProof, isNonce, newNonce, threadKey } from '../../src/rpc-auth.ts';
+import { CallerGate } from '../../src/rpc-gate.ts';
 import { scheduledSendMethods } from '../../src/handover.ts';
 
 test('the draining server queues scheduled messages with their origin and rejects a moved thread', async () => {
@@ -668,6 +669,7 @@ test('clis.* call CliUpdates and return at once; without it they are -32601; cli
   c.onNotification((method, params) => got.push({ method, params }));
   const hello = await c.call('hello', { client: 'test', version: '1' });
   assert.equal(hello.clis[0].installedVersion, '0.164.0');
+  assert.deepEqual(await c.call('accounts.refreshModels'), {});
   assert.deepEqual(await c.call('clis.list'), { clis: status });
   await c.call('clis.check', {});
   await c.call('clis.check', { provider: 'claude' });
@@ -739,6 +741,29 @@ test('threads.panelShown clears the thread\'s panel request, and goes to a drain
   }
 });
 
+test('a request about a thread on neither runner yet says so, not "Thread not found"', async () => {
+  let owns = false;
+  const remote = {
+    owns: () => owns, call: async () => ({ turnId: 'over there' }), summaries: () => [], search: async () => [],
+    notHereYet: (id: string) => (id === 'away-1' ? new RpcError(ErrorCode.busy, 'That thread is still moving') : undefined),
+  };
+  const { h, server, url } = await serve({ remote });
+  const local = h.runner.create({ text: 'here', accountId: 'claude-3' }).thread;
+  const c = await RunnerClient.connect(url, TOKEN);
+  try {
+    const refused = (e: { code: number; message: string }) => e.code === ErrorCode.busy && e.message === 'That thread is still moving';
+    await assert.rejects(c.call('threads.send', { threadId: 'away-1', text: 'hi' }), refused);
+    await assert.rejects(c.call('approvals.respond', { threadId: 'away-1', approvalId: 'a', decision: 'allow' }), refused);
+    await assert.rejects(c.call('threads.interrupt', { threadId: 'nowhere' }), (e: { code: number }) => e.code === ErrorCode.threadNotFound);
+    await c.call('threads.markSeen', { threadId: local.id, seq: 1 });
+    owns = true;
+    assert.deepEqual(await c.call('threads.send', { threadId: 'away-1', text: 'hi' }), { turnId: 'over there' });
+  } finally {
+    c.close();
+    await server.close();
+  }
+});
+
 // Every request that names a thread goes to the draining runner holding it.
 // patches.trust wasn't on the list, so pressing Trust on a thread that was
 // finishing its turn on the old runner during an update said "Thread not
@@ -754,6 +779,8 @@ test('every request about a thread reaches the draining runner that has it', asy
   }
   // Only this connection's own subscription list; nothing to pass on.
   named.delete('threads.unsubscribe');
+  // Refused until the thread has moved, below.
+  named.delete('threads.carryOn');
   assert.ok(named.has('patches.trust') && named.has('actions.run'), [...named].join(', '));
   const calls: string[] = [];
   const remote = { owns: (id: string) => id === 'away-3', call: async (_id: string, method: string) => { calls.push(method); return {}; }, summaries: () => [], search: async () => [] };
@@ -764,6 +791,11 @@ test('every request about a thread reaches the draining runner that has it', asy
     await c.call('hello', { client: 'threadbear-mac' });
     for (const method of named) await c.call(method, { threadId: 'away-3' }).catch((e) => assert.fail(`${method}: ${e.message}`));
     assert.deepEqual(calls.sort(), [...named].sort());
+    // Starting a follow-up in a new thread waits for the thread to move
+    // (round-two review): the draining runner makes no threads.
+    calls.length = 0;
+    await assert.rejects(c.call('threads.carryOn', { threadId: 'away-3', index: 0, text: 'Ship it' }), (e: { code: number; message: string }) => e.code === ErrorCode.busy && e.message === CARRY_ON_MOVING);
+    assert.deepEqual(calls, []);
   } finally {
     c.close();
     await server.close();
@@ -1066,4 +1098,48 @@ test('threads.send passed on to another Mac is refused here when its sender was 
     await assert.rejects(c.call('threads.send', { threadId: 'far-thread', text: 'lowered', sender: { threadId: sender.id, mode: 'auto' } }), /less access now/);
     assert.deepEqual(relayed, ['threads.send'], 'not passed on');
   } finally { c.close(); await server.close(); }
+});
+
+// The relay refuses an access change marked an agent's (relay.test.ts): here,
+// that every one a thread's own key sends is marked, whatever it claims, and
+// that the user's gets there as picked.
+test("an access change for another runner's thread is marked an agent's from any thread's key, and never from the app", async () => {
+  const relayed: Record<string, unknown>[] = [];
+  const relay = {
+    owns: (id: string) => id === 'far',
+    ownerOf: () => 'mini',
+    call: (_id: string, _method: string, p: Record<string, unknown>) => { relayed.push(p); return Promise.resolve({ thread: {} }); },
+    create: () => Promise.resolve({}),
+    listFolder: () => Promise.resolve({}),
+    logins: () => Promise.resolve({}),
+  };
+  const h = makeHarness();
+  const server = new RpcServer({ host: '127.0.0.1', port: 0, token: TOKEN, runner: h.runner, log: nullLogger, relay, gate: new CallerGate({ runner: h.runner }) });
+  const { port } = await server.listen();
+  const url = `ws://127.0.0.1:${port}/rpc`;
+  const app = await RunnerClient.connect(url, TOKEN);
+  try {
+    await app.call('threads.update', { threadId: 'far', permissionMode: 'full' });
+    assert.deepEqual(relayed.splice(0), [{ threadId: 'far', permissionMode: 'full' }]);
+    // Shown on another machine, but here by the time the pick lands: its email hold stays.
+    const moved = h.runner.create({ text: 'moved', accountId: 'claude-3', permissionMode: 'ask' }).thread;
+    h.adapter.last.init();
+    h.adapter.last.result('completed');
+    await tick();
+    h.runner.threads.get(moved.id)!.rec.outside = { source: 'email', since: '2026-12-25T00:00:00.000Z' } as never;
+    await assert.rejects(app.call('threads.update', { threadId: moved.id, permissionMode: 'full', runnerId: 'mini' }), /isn't on the runner it shows/);
+    assert.ok(h.runner.get(moved.id).outside);
+    await app.call('threads.update', { threadId: moved.id, permissionMode: 'auto', runnerId: null });
+    assert.equal(h.runner.get(moved.id).permissionMode, 'auto');
+    for (const own of ['full', 'auto', 'ask'] as const) {
+      const me = h.runner.create({ text: own, accountId: 'claude-3', permissionMode: own }).thread;
+      const agent = await RunnerClient.connect(url, threadKey(TOKEN, me.id), { threadId: me.id });
+      try {
+        for (const permissionMode of ['full', 'ask']) await agent.call('threads.update', { threadId: 'far', permissionMode, byAgent: false }).catch(() => undefined);
+      } finally { agent.close(); }
+      const got = relayed.splice(0);
+      assert.ok(got.every((p) => p.byAgent === true), `${own}: ${JSON.stringify(got)}`);
+      if (own !== 'full') assert.deepEqual(got, [], 'below Full access it stops at the gate');
+    }
+  } finally { app.close(); await server.close(); }
 });

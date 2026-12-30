@@ -15,8 +15,8 @@ and right rail, the thread's title line and menu, banners, notes, the menu bar
 and the keyboard shortcuts. It starts new threads (the new-thread page, on any
 runner) and offers the slash command palette. Other runners' threads are listed
 and open through this Mac's runner.
-The pane beside the thread has Highlights, file previews, Patches and the
-folder browser.
+The pane beside the thread has Highlights, file previews, plugins' panels, the
+folder browser, and Setup and hooks when the folder has any.
 
 ## How it's put together
 
@@ -41,8 +41,9 @@ folder browser.
   from `Cargo.toml`. Why, and how to bump it: `docs/gpui-port.md`.
 - **`vendor/gpui-base/` and `vendor/gpui-pre/`**, the kit's base and GPUI
   itself with input, text, test-support and file-drop fixes, and
-  **`vendor/gpui-pre-macos/` and `vendor/gpui-pre-windows/`**, its Mac and
-  Windows platforms with keyboard and pointer-leave fixes. The patches in
+  **`vendor/gpui-pre-macos/`, `vendor/gpui-pre-windows/` and
+  `vendor/gpui-pre-linux/`**, its platforms with keyboard, pointer-leave and
+  clipboard fixes. The patches in
   `Cargo.toml` select them; their changes are listed there and in
   `docs/gpui-port.md`.
 - **`gpui/`, the app.** GPUI has no tokio, so the connection runs on its own
@@ -95,14 +96,22 @@ scripts/install-app.sh                      # builds here, about 10 minutes
 scripts/install-app.sh --build-on <host>    # builds on another Mac and copies it
 ```
 
-That puts `Threadbear GPUI.app` in `~/Applications`, using the runner
-already there.
+That puts `Threadbear.app` in `~/Applications`, using the runner
+already there. It was `Threadbear GPUI.app` until 11 Dec 2026: an app still
+installed under that name is updated there, and renames itself as it next
+restarts for an update (`take_plain_name` in `core/src/app_update.rs`).
 
 The installed app then follows main
 (`gpui/src/app_update.rs`, built on a check host), so after landing a change an
 agent calls `wait_for_app_restart` and hears when it's back on the new build
 (docs/protocol/updates.md, "App restarts"), then checks it with `tb export` of the
 thread and the scripted app (below) rather than asking Mike.
+
+On Windows and Linux, setup downloads the newest release's
+(`../scripts/app-download.mjs`, made by `../.github/workflows/desktop-release.yml`),
+or builds it, and puts it in the Start menu or the apps menu
+(`../scripts/desktop-app.mjs`). It doesn't follow main there: `setup --app-only`
+gets the newest.
 
 ## Hangs and crashes
 
@@ -244,6 +253,10 @@ says whose is whose. An instance quits after an hour with no command.
   look at it with `shot <file.png>`. After an edit, `rebuild` restarts it on
   the new build with the same thread open. Look at the images before saying
   it works, then `stop`. The commands are in `gpui/src/automation.rs`.
+- For a ⌘ badge, take a shot with the control visible, run
+  `scripts/dev-app.sh do '{"cmd":"hints","on":true}'` and take another.
+  Set `on` to `false` to check that the badge disappears. This tests how the
+  badges draw. To check the key event itself, use Tinker Desk's desktop.
 - A scripted app is never in front, so opening a thread doesn't mark it read
   until you send `{"cmd":"focus"}`.
 - A click that asks first says so: `click` and `click-at` reply "ok, and it
@@ -313,7 +326,7 @@ carry `@real-screen` and run on Tinker Desk under the host lease.
 
 ## Seeing it on a server
 
-`scripts/shot.sh OUT_DIR [--home DIR] [--click X,Y | --type TEXT | --key KEY]... [--record S]`
+`scripts/shot.sh OUT_DIR [--home DIR] [--click X,Y | --right-click X,Y | --type TEXT | --key KEY]... [--record S]`
 runs the debug build (`cargo build -p threadbear-gpui`) on a virtual display
 (Xvfb) with Mesa's software Vulkan, against the mock (or the runner in
 `--home`), and saves screenshots: `0.png` before any step, then one after
@@ -328,6 +341,4 @@ scp 'cloud:/tmp/out/*' .
 
 ## Known gaps
 
-- On Windows, path handling (`folderName` splits on `/`) and the runner's
-  data dir are still Mac-shaped. The runner itself doesn't run on Windows
-  yet.
+- On Windows and Linux an installed app doesn't update itself.

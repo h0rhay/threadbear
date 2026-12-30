@@ -12,7 +12,7 @@ import { APP_STAGED_REASON } from '../../src/reinstall.ts';
 import { LAND_TIMES_FILE } from '../../src/land-queue.ts';
 import { currentLink, readState, statePath, type ReleaseJson } from '../../src/release.ts';
 import { Restarter, restartPath } from '../../src/restart.ts';
-import { noFileWatches, patiently } from '../helpers/patience.ts';
+import { noFileWatches, PATIENCE_MS, patiently } from '../helpers/patience.ts';
 
 const running = { id: 'r1', tree: 'a+b+c+d' };
 const none = { pendingRestart: false, crashedTrees: new Set<string>() };
@@ -649,18 +649,29 @@ test('watchMainRef hears a commit on main, from a worktree too', async (t) => {
   const { repo, commit } = makeRepo();
   let heard = 0;
   const stop = watchMainRef(repo, () => heard++);
+  // A Mac's FSEvents stream can start a moment after fs.watch returns, and
+  // on a loaded CI runner a change made in that moment went unheard for the
+  // whole minute (macos-26, 15 Dec). So the change is made again every few
+  // seconds until one is heard: a watch that never works still fails.
+  const untilHeard = async (change: (n: number) => void) => {
+    const end = Date.now() + PATIENCE_MS;
+    for (let n = 0; heard === 0 && Date.now() < end; n++) {
+      change(n);
+      await patiently(() => heard > 0, 20, 3000);
+    }
+  };
   try {
-    commit('second', 'notes.md', 'hello');
-    await patiently(() => heard > 0);
+    await untilHeard((n) => commit(`second ${n}`, 'notes.md', `hello ${n}`));
     assert.ok(heard > 0, 'a commit in the checkout');
     const wt = path.join(tmpDir('tb-update-wt-'), 'wt');
     const added = spawnSync('git', ['-C', repo, 'worktree', 'add', '-q', '--detach', wt], { encoding: 'utf8' });
     assert.equal(added.status, 0, `${added.stdout}${added.stderr}${added.error ?? ''}`);
     heard = 0;
     const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_AUTHOR_NAME: 'T', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 'T', GIT_COMMITTER_EMAIL: 't@example.com' };
-    spawnSync('git', ['-C', wt, 'commit', '-q', '--allow-empty', '-m', 'from a worktree'], { env });
-    spawnSync('git', ['-C', wt, 'update-ref', 'refs/heads/main', 'HEAD'], { env });
-    await patiently(() => heard > 0);
+    await untilHeard((n) => {
+      spawnSync('git', ['-C', wt, 'commit', '-q', '--allow-empty', '-m', `from a worktree ${n}`], { env });
+      spawnSync('git', ['-C', wt, 'update-ref', 'refs/heads/main', 'HEAD'], { env });
+    });
     assert.ok(heard > 0, 'main moved from a worktree');
   } finally {
     stop();
@@ -765,6 +776,35 @@ test('the backend is deployed at main before the runner is built, once per commi
   assert.deepEqual(h.backendDeploys, ['c2']);
 });
 
+test('a failed migration status read holds the runner and retries the same commit on the next check', async () => {
+  const h = harness({}, { deployBackend: undefined });
+  const script = path.join(updateDir(h.home), 'src', 'runner', 'scripts', 'deploy-backend.mjs');
+  fs.mkdirSync(path.dirname(script), { recursive: true });
+  fs.writeFileSync(script, 'console.error("migration status timed out"); process.exitCode = 74;');
+  h.u.start();
+  await h.u.check();
+  assert.equal(h.deploys, 0);
+  assert.equal(h.notices.length, 0);
+  assert.match(h.u.status().reason ?? '', /Retrying at the next check/);
+  fs.writeFileSync(script, 'process.exitCode = 0;');
+  await h.u.check();
+  assert.equal(h.deploys, 1);
+});
+
+test('repeated migration status failures eventually report the problem once', async () => {
+  let attempts = 0;
+  const h = harness({}, { deployBackend: async () => {
+    attempts++;
+    return { ok: false, error: 'migration status timed out', retryable: true };
+  } });
+  h.u.start();
+  for (let i = 0; i < 4; i++) await h.u.check();
+  assert.equal(attempts, 3);
+  assert.equal(h.deploys, 0);
+  assert.equal(h.notices.length, 1);
+  assert.match(h.notices[0], /migration status timed out/);
+});
+
 test('a failed backend deploy holds the runner back until main changes', async () => {
   const h = harness();
   h.backendResult = { ok: false, error: 'convex deploy failed' };
@@ -824,8 +864,9 @@ test('a build that failed while the Mac slept is tried again later, and words in
 });
 
 // deploy.mjs's exit when no check step failed on the check host (ChecksUnavailable):
-// the host's trouble, tried again later, and given up on after the same few tries.
-test('a build whose check host could not run the checks is tried again, then marked failed', async () => {
+// the host's trouble, tried again later for as long as a sick machine
+// (MACHINE_WAIT_MS), since an update now waits for an unreachable host.
+test('a build whose check host could not run the checks is tried again for hours, then marked failed', async () => {
   const root = tmpDir();
   fs.mkdirSync(path.join(root, 'scripts'));
   const stepsUrl = new URL('../../scripts/deploy-steps.mjs', import.meta.url).href;
@@ -836,15 +877,38 @@ test('a build whose check host could not run the checks is tried again, then mar
   const failures: UpdateFailure[] = [];
   const h = harness({}, { onFailed: (f) => (failures.push(f), true) });
   h.deployResult = { ok: false, error: 'No check host has room', transient: true, unavailable: true };
+  fs.writeFileSync(path.join(h.home, 'runner.json'), JSON.stringify({ checkHosts: ['cloud', 'tinker-desk', 'bad host'] }));
   h.u.start();
   h.main = { ...h.main, buildTree: 'B1' };
-  for (let i = 1; i < MAX_SLEPT_TRIES; i++) {
+  assert.equal(h.u.status().hostWait, undefined);
+  // More than the few tries a sleep gets: a host off for a while. Time moves
+  // on without firing the updater's own timer, so only these checks build.
+  let now = h.clock.now();
+  h.clock.now = () => now;
+  for (let i = 1; i <= MAX_SLEPT_TRIES + 2; i++) {
     await h.u.check();
     assert.equal(h.u.status().state, 'idle', `try ${i}`);
+    now += CHECK_INTERVAL_MS;
   }
+  assert.equal(failures.length, 0);
+  // Updates says it's waiting, and for which hosts, not that it's up to date.
+  const first = Date.parse(h.u.status().hostWait!.since);
+  assert.deepEqual(h.u.status().hostWait, { since: new Date(first).toISOString(), until: new Date(first + MACHINE_WAIT_MS).toISOString(), hosts: ['cloud', 'tinker-desk'] });
+  // A sleep, or another deploy running, in the middle of it ends nothing
+  // (Codex's and Gemini's reviews, 21 Dec 2026).
+  h.deployResult = { ok: false, error: "The Mac slept during Unit tests, so it's tried again later", transient: true, slept: true };
+  await h.u.check();
+  assert.equal(h.u.status().state, 'idle');
+  h.deployResult = { ok: false, error: 'Another deploy (pid 1) is running', transient: true };
+  await h.u.check();
+  assert.equal(h.u.status().state, 'idle');
+  assert.equal(failures.length, 0);
+  h.deployResult = { ok: false, error: 'No check host has room', transient: true, unavailable: true };
+  now += MACHINE_WAIT_MS;
   await h.u.check();
   assert.equal(h.u.status().state, 'failed');
-  assert.match(failures[0]!.error, /no check host could run the checks in all 3 tries/);
+  assert.match(failures[0]!.error, /no check host could run the checks in 7 tries over 6 hours/);
+  assert.equal(h.u.status().hostWait, undefined);
 });
 
 test('a commit the Mac slept through every build of is marked failed after a few tries', async () => {
@@ -1344,9 +1408,8 @@ test("a build's own checks are no more than tb land's: the same steps, command a
   const remote = fs.readFileSync(new URL('../../../scripts/check-remote.sh', import.meta.url), 'utf8');
   assert.match(remote, /runner\/\(scripts\/\[\^\/\]\*\\\.\(mjs\|sh\)\$\|launch\\\.mjs\$\|launcher\/\|test\/deploy\/\|src\//);
   // This repo's landings run one of the commands that counts.
-  const patch = fs.readFileSync(new URL('../../../.threadbear/patches/checks.ts', import.meta.url), 'utf8');
-  const check = /^\s*check: "([^"]+)",$/m.exec(patch)?.[1];
-  assert.ok(check && LAND_CHECK_COMMANDS.includes(check), `checks.ts's check (${check}) is one landChecked takes`);
+  const { check } = JSON.parse(fs.readFileSync(new URL('../../../.threadbear/worktree.json', import.meta.url), 'utf8')) as { check?: string };
+  assert.ok(check && LAND_CHECK_COMMANDS.includes(check), `worktree.json's check (${check}) is one landChecked takes`);
   // With no check host a build runs `npm run typecheck` and `npm test`
   // (deploy.mjs, deploy-steps.mjs): the same test run as check.sh's, with
   // nothing before or after it that a landing wouldn't have run.
@@ -1444,4 +1507,37 @@ test('beforeBuild runs ahead of deploy and its failure does not stop the build',
   });
   await h.u.check();
   assert.deepEqual(order, ['before', 'deploy']);
+});
+
+test("tb status names the check hosts main's build is waiting for", async () => {
+  const { hostWaitWords } = await import('../../src/tb-dev.ts');
+  const w = { since: '2026-12-21T01:12:00.000Z', until: '2026-12-21T07:12:00.000Z' };
+  assert.match(hostWaitWords({ ...w, hosts: ['cloud', 'tinker-desk'] }, '301f86584abc'), /^waiting for cloud or tinker-desk to check main at 301f865 \(neither has been free since .+; it keeps trying until .+, then says the update failed\)$/);
+  assert.match(hostWaitWords({ ...w, hosts: ['cloud'] }), /^waiting for cloud to check main \(it hasn't been free since /);
+  assert.match(hostWaitWords({ ...w, hosts: ['a', 'b', 'c'] }), /^waiting for a, b or c to check main \(none has been free since /);
+  assert.match(hostWaitWords({ ...w, hosts: [] }), /^waiting for a check host to check main \(none has been free since /);
+});
+
+// main.ts keeps the Mac awake on it: a build left alone was slept through.
+test('building() is true only while a backend deploy or a build of main runs', async () => {
+  const during: boolean[] = [];
+  const h: Harness = harness({}, {
+    deployBackend: async () => {
+      during.push(h.u.building());
+      return { ok: true };
+    },
+    // Asked between the two.
+    pendingRestart: () => {
+      during.push(h.u.building());
+      return undefined;
+    },
+    deploy: async () => {
+      during.push(h.u.building());
+      return { ok: false, error: 'boom' };
+    },
+  });
+  assert.equal(h.u.building(), false);
+  await h.u.check();
+  assert.deepEqual(during, [true, false, true]);
+  assert.equal(h.u.building(), false, 'a failed build lets the Mac sleep again');
 });

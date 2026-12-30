@@ -9,6 +9,15 @@ export type Row = {
   expanded?: boolean;
   /** A schedule's or another thread's message, folded: the words its line shows. */
   gist?: string;
+  /** A system note on its own (rows/note.rs): its kind, whether it's a
+   * warning, the words on its pill and the facts its box lists. */
+  note?: { kind: string; warning: boolean; pill: string; facts: [string, string][] };
+  /** The card a hibernating note is drawn as while the thread waits for a
+   * person (rows/person_wait.rs): its title, and what wakes it. */
+  waiting?: { title: string; wakes: string };
+  /** The message that woke a thread waiting for a person, and whether Not
+   * it, keep waiting is offered. */
+  reply?: { from: string; app?: string | null; text?: string | null; keepWaiting: boolean; open?: string | null };
   seq?: number;
   turn?: string;
   inGroup?: boolean;
@@ -46,6 +55,8 @@ export type Thread = {
   bold?: boolean;
   mark?: string | null;
   trailing?: string;
+  /** What hovering those words says. */
+  trailingTip?: string | null;
   tile?: string;
   origin?: string | null;
   hovered?: boolean;
@@ -65,12 +76,18 @@ export type Thread = {
   group?: { words: string; open: boolean; needsYou: number; working: number; finished: number; dot: boolean; threads: (Thread & { line?: string; question?: boolean })[] } | null;
 };
 
+/** What a plugin's section of the thread list has (GPUI only). `goes`: the page's host, or `thread:<id>`. */
+type PluginRows = {
+  key: string; more: number; warning: string | null; refreshing: boolean;
+  rows: { title: string; detail: string | null; trailing: string | null; tone: string | null; goes: string; tip: string }[];
+};
+
 export type Dump = {
   connection: string;
   selection?: Thread | null;
   sidebar: {
     mode: string;
-    sections: { name: string; collapsed?: boolean; count?: number | null; shown?: number | null; threads: Thread[] }[];
+    sections: { name: string; collapsed?: boolean; count?: number | null; shown?: number | null; threads: Thread[]; tasks?: { id: string; number: number; title: string }[]; plugin?: PluginRows | null }[];
     snoozed: number;
     archived: number;
     /** The Inbox's sort: "needsYou", "newest" or "oldest". */
@@ -89,6 +106,8 @@ export type Dump = {
     stickySection?: string | null;
     /** Vertical scroll offset of the Threads sidebar list in points (GPUI only). */
     scrollTop?: number;
+    /** Whether a section is folding, or a row still on its way to its place (GPUI only). */
+    moving?: boolean;
   };
   /** The line under the bar when the thread can't go on where it is (LimitBanner). */
   limit?: { text: string; button?: string | null; carryOn?: string | null } | null;
@@ -107,18 +126,25 @@ export type Dump = {
   } | null;
   /** The # thread picker over the composer while it's open (GPUI only). */
   threadPicker?: { query: string; threads: { id: string; title: string; folder: string }[]; picked?: string | null } | null;
+  /** The : emoji list over the composer while it's open. */
+  emojiPicker?: { query: string; emoji: { emoji: string; name: string }[]; picked?: string | null } | null;
   /** ⌘K's box while it's up: what's typed, each group's entries as their
    *  lines read ("Inbox | ⌘1"), and the pick's title. */
   anything?: {
     query: string;
     /** The words the groups are for: behind `query` while a search is out. */
     matched?: string;
-    groups: { title: string; items: string[]; note?: string | null }[];
+    /** The tab showing. `groups` has every tab's entries, showing or not. */
+    tab: string;
+    groups: { title: string; showing: boolean; items: string[]; note?: string | null }[];
+    /** The threads listed that something else started: the symbol in each
+     *  one's icon (the sidebar's) and what hovering its row says. */
+    startedBy?: { group: string; title: string; symbol: string; tip: string }[];
     picked?: string | null;
     /** The pick is one of the threads the librarian found. */
     pickedFound?: boolean;
     recent: string[];
-    /** Describing a thread to the librarian (experiment askBox). */
+    /** Describing a thread to the librarian. */
     librarian?: { on: boolean; state: 'quiet' | 'offer' | 'looking' | 'found' | 'failed'; found: { title: string; detail: string; brief?: string | null; sure: boolean }[] };
   } | null;
   /** The Move sheet while it's up. */
@@ -135,6 +161,12 @@ export type Dump = {
     spinner?: boolean;
     /** The find bar over the transcript while it's up (GPUI only): its line ("upload: 2 of 5") and the row with the picked match. */
     threadFind?: { line: string; row: string | null } | null;
+    /** The row lit up for a moment, by id (GPUI only): a work link's step. */
+    lit?: string | null;
+    /** The message a search opened the thread at (GPUI only): its row, the search's words marked in it, and whether Go to latest is up. */
+    found?: { row: string; marked: string[]; messagePages: number; latest: boolean } | null;
+    /** Where opening it at a message has got to (GPUI only): "finding", or why it stopped short, "further", "failed" or "gone". */
+    seek?: string | null;
     rows: Row[];
   };
   banner?: { style: string; text: string; detail?: string } | null;
@@ -148,6 +180,8 @@ export type Dump = {
   dock?: string;
   /** The Threads panel is on screen: in the layout and not folded away with ⌘/. */
   threadsShowing?: boolean;
+  /** The left bar of icons is on screen, in its place or out on hover. */
+  leftBarShowing?: boolean;
   /** Threads open in panels of their own: whether each one's tab is showing, and its transcript. */
   threadPanels?: { id: string; title: string; showing: boolean; transcript?: Dump['transcript'] | null; mode?: string | null; archived?: boolean }[];
   /** The thread the main panel says is open in its own panel. */
@@ -178,7 +212,7 @@ export type Dump = {
     slidOff: string | null;
     cardArrived: number | null;
     confetti?: { anchor: string; popped: boolean } | null;
-    /** The answer whose button last filled, as "ask:option" from 0. */
+    /** The answer whose tick last animated, as "ask:option" from 0. */
     answerFilled?: string | null;
     /** How many pictures have dropped into the box. */
     picturesDropped?: number | null;
@@ -194,8 +228,8 @@ export type Dump = {
   /** The panel bar's title line and its buttons' tips. */
   header?: { title?: string; renaming?: boolean; backTip?: string; forwardTip?: string; shared?: boolean };
   /** The activity bar and the right rail, as drawn. */
-  rails?: { activity: RailButton[]; right: RailButton[] };
-  /** What the activity bar's Runners, Updates and Connectors panels say, a line each. */
+  rails?: { activity: RailButton[]; right: RailButton[]; names?: boolean };
+  /** What Settings › Runners, the Updates panel and Settings › Connectors say, a line each. `shown` for the two in Settings: the window is on that section. */
   runners?: PanelLines;
   updates?: PanelLines;
   connectors?: PanelLines;
@@ -231,6 +265,7 @@ type PanelLines = { shown: boolean; docked?: boolean; lines: string[] };
 
 export interface Driver {
   readonly name: 'gpui';
+  getAppTempDir(): string;
   start(): Promise<void>;
   /** Runs one command and returns its result line. Throws if it failed. */
   do(cmd: Record<string, unknown>, timeoutSeconds?: number): Promise<string>;
@@ -239,6 +274,8 @@ export interface Driver {
   shot(file: string): Promise<void>;
   /** Quits the app and opens it again, keeping its data and its settings. */
   relaunch(between?: () => void): Promise<void>;
+  /** The X screen the app's on, if it's on one. */
+  screen(): string | undefined;
   /** The app's own log so far (the connection, failed requests, notices). */
   appLog(): Promise<string>;
   stop(): Promise<void>;

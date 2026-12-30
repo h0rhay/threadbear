@@ -18,8 +18,10 @@ Built 28 Oct 2026 (thread 66935d23).
   loaded only while open or while searching or filtering (`phone:counts`
   has their numbers until then). The Inbox heading sorts (needs you first,
   newest, oldest); the search looks through every section's titles, last
-  replies and places, with `phone:search` for archived threads past the
-  newest 100; the filter beside it picks needs you, unread, shared, or one
+  replies, places and the librarian's search words, and asks `phone:search`
+  once typing pauses (`web/src/search-once.ts`, not a live query) for threads
+  with the words in a message and archived ones past the newest 100 (below,
+  "Inside threads"); the filter beside it picks needs you, unread, shared, or one
   project or folder; and the arrow keys walk the rows. Folds, the sort and
   the width are kept in this browser's localStorage. Down the left edge
   is a rail, as on the Mac (`web/src/rail.tsx`): Threads, Scheduled and
@@ -50,9 +52,11 @@ Built 28 Oct 2026 (thread 66935d23).
   Nov; `web/src/new-thread-choices.ts`, a port of the iPhone's
   `NewThreadChoices`) listing the models its runner has logins for. And a
   thread whose finished turns fold to "Worked for 4m 12s" and the reply
-  (`web/src/turns.ts`, a port of the iPhone's `Turns.fold`), a schedule's
-  or another thread's message folded to one line until it's clicked
-  (`web/src/folded-message.ts`, a port of the Mac's `UserMessage::gist`), with the
+  (`web/src/turns.ts`, a port of the iPhone's `Turns.fold`), another
+  thread's message folded to one line until it's clicked
+  (`web/src/folded-message.ts`, a port of the Mac's `UserMessage::gist`), a
+  schedule's message a blue "Scheduled message" pill that opens into a
+  note's box holding the message (`scheduleView` in `web/src/note-card.ts`), with the
   pending approval, the end_turn card of asks or the done card's
   follow-ups joined to the composer. Return sends; Shift-Return is a new
   line. The header's Share button and ... menu (Copy link, Star,
@@ -61,14 +65,80 @@ Built 28 Oct 2026 (thread 66935d23).
 - It's a client of the phone's API (`convex/phone.ts`, docs/convex-backend.md
   section 6) and nothing else, so it sees exactly what the phone sees: the
   text messages and one line per tool call, with no tool output, and only
-  the images an agent showed Mike or a shared thread's. Everything
-  it does is a `commands` row the runner applies.
+  the images an agent showed Mike or a shared thread's. Thread actions
+  go through a `commands` row the runner applies.
 - Hosted by `@convex-dev/static-hosting` on the same Convex deployment.
   Since 3 Nov the app owns HTTP routing (`convex/http.ts`) rather than
   mounting the component's routes at `/`: `registerStaticRoutes` serves
   the site, and one route of our own, `/s/`, serves a shared thread's
   page (below). Unknown paths fall back to `index.html`, so `/t/<id>`
   works cold.
+- When a runner opts in to the Tasks experiment (API 141), the signed-in
+  rail adds **Tasks** at `/tasks`. It lists that runner's work as the Mac's
+  Tasks page does (`web/src/task-view.ts`, a port of
+  `desktop/core/src/task_view.rs`): newest added first, done and dropped
+  hidden, subtasks folded under their parent with a count. It's the Mac's
+  table (`web/src/task-table.ts`, `task-table-view.tsx`): a click on a heading
+  sorts by it, another turns that round, and the columns that don't fit go,
+  least missed first. With under 560 pixels for it, it's a list with the
+  headings in a row over it that slides sideways (`SlidingHeadings`), as in the
+  phone apps, and what it's sorted by in bold on each row. Menus beside the add box group it and pick what shows. All of
+  it is kept in the browser's storage. Filter by project or tag, save a task
+  to Backlog with optional projects and tags, or select a row for its
+  history and comments. These go directly to Convex even if the runner
+  is asleep. Saving or commenting leaves threads alone.
+- The open tasks of the saved views ticked for the Inbox on the Mac show over
+  its threads (`web/src/inbox-tasks.ts` has the rules, `inbox-tasks-view.tsx`
+  the rows): a circle ticks one off, a click opens it at `/tasks/<id>`, and they
+  count in the Inbox's number and the rail's. None show while searching or
+  filtering. `npm run web:dev`, then `/inbox-fixture.html`, shows the site on
+  sample threads and tasks with no backend.
+- With the Mac's saved views synced (`userPrefs.taskViews`), the filter
+  menu lists All tasks, the views, **＋ New view**, then the projects. A
+  picked view gets the Mac's compact top (`web/src/view-top.tsx`): its
+  name as the title (click to rename; Return saves, Escape cancels), a ⋯
+  menu (Rename, Duplicate, Delete), its counts and the Mac's named
+  Group and Show tools, then its conditions as chips, edited as on the Mac
+  (docs/protocol/task-workspace.md, "Saved views (desktop)", editing by hand): the op ▾ for the
+  field's ops (is, is not, contains, is empty..., and for Due date is on,
+  is before, is after, is between..., with a month calendar for the day),
+  the values for a menu
+  to tick several (with Or…, And… on an "or" line, for another condition
+  beside it as a group), × to take one away, ＋ for a field (a dashed chip
+  saved once a value is ticked) or a Group, the first and ▾ / or ▾ between
+  chips to switch the line, **Edit** to say what to change, and **Undo**
+  (one level) for the last change. Status's menu has its three groups,
+  each ticked whole or in part, and Needs you is a chip of its own, Yes or
+  No. Dashed chips and unfinished groups
+  live only on the page. Every change goes
+  up at once as the whole list through `phone:setUserPrefs`, rolled back
+  with a note if it's refused; a list from the Mac replaces what's shown
+  and clears Undo. The moves are `web/src/task-view-edit.ts` (tested):
+  they work on the list as it came, so a view, clause or field the
+  website can't read is saved back exactly as it was. Edit and New view
+  open the Mac's dialog (`web/src/view-dialog.tsx`); the sentence goes to
+  the runner Tasks shows as a `parseView` command (`web/src/view-parse.ts`,
+  `phone:parseView`, answered on `phone:command`'s `result`), offered only
+  when that runner's row says `parseView` and it's online, and waited on
+  for at most a minute. Without it, chips, rename, delete, Undo and Pick
+  filters by hand still work. Reordering views stays on the Mac, and the
+  website writes no list while the Mac hasn't synced one.
+  An open task's **Ask librarian** opens the Mac's small box under its bar
+  (`web/src/task-librarian-view.tsx`; its moves are `task-librarian.ts`,
+  tested with the Mac's cases). It asks that same runner with an `askTask`
+  command (`web/src/task-librarian-ask.ts`; docs/protocol/task-workspace.md,
+  "Asking from the phone and the website").
+- `web/prs-fixture.html` shows pull request pills on sample PRs with no
+  backend: `?dark=1`, and `?shared=1` as a shared page draws them.
+- `web/tasks-fixture.html` shows the Tasks page on sample tasks with no
+  backend (`npm run web:dev`, then `/tasks-fixture.html`): `?dark=1`,
+  `?views=1` for saved views with a pretend save and a pretend Mac that
+  reads a few sentences (the dialog's examples, and "not in the backlog by
+  friday" for the amber line), `?reading=offline` or `old` for one that
+  can't, `?savefail=1` for a refused save, and `?asking=offline` or `old`
+  for a Mac the librarian's box can't ask. What it would have saved is in
+  `window.__viewsSaved`. Pictures come from it in headless Chrome
+  (`taskpolicy -c utility`), driven through the DOM, never the real pointer.
 - The Mac app's thread `...` menu has **Open on the web**. It takes the site
   from `runner.status`'s `sync.site` (configured in runner.json), falling
   back to `sync.url` (`.convex.cloud` → `.convex.site`), so
@@ -92,8 +162,22 @@ and title to Convex through the signed-in Convex CLI. Opening or editing the
 local file leaves the published version alone. Update keeps the link, and
 unpublish takes it down. The slug is the last part of the published URL.
 
+When you paste a public Live page link into chat, Threadbear offers the
+page title, a short description and a 1200 × 630 image. Give the page a
+`<title>` and a `<meta name="description">` to choose the wording. Open Graph
+tags take priority. Otherwise Threadbear looks for the first heading and a
+paragraph in the uploaded HTML. It never runs the page or reads its tables
+to make the card. Updates replace the card and making a page private takes
+it down. Chat apps may keep copies they already fetched.
+
 Hosted artifacts take one UTF-8 HTML file up to 10 MB, stored in Convex file
-storage (`_storage`). Opening a local HTML preview in the desktop app uploads
+storage (`_storage`). Inline uploads up to 512 KiB live in `artifactBodies`.
+The gate and status poll read only the page metadata. A private page reads
+its HTML after the browser has presented a valid ticket. The first deploy
+moves existing inline copies automatically. Page requests return 503 with
+a retry time during that step.
+
+Opening a local HTML preview in the desktop app uploads
 it automatically as **Private** (viewable only when signed in to Threadbear in
 that browser via a one-use HttpOnly ticket cookie) and shows **Open on web**,
 a visibility menu (**Private** / **Anyone with link**), and **Copy link**.
@@ -110,6 +194,14 @@ and gate send `Cross-Origin-Opener-Policy: same-origin`, so a page opened from
 another site has no opener to post to.
 `runner/test/unit/artifact-sandbox-browser.test.ts` tries all of it in
 Chromium, WebKit and Firefox when playwright-core is around.
+The page cannot download directly. The iframe sandbox omits
+`allow-downloads`, while the response CSP keeps it for the outer viewer's
+**Save** button. The frame sends a blob and a suggested name for each local
+export. The viewer checks the size, file type and name before showing it in
+the bottom tray. Each file needs a separate click. These checks don't verify
+the contents. See `findDownloadName` in `convex/artifactPage.ts` for supported
+formats. The tray holds eight files up to 32 MiB each and 64 MiB in total.
+
 An external link appears in the viewer for a separate **Open link** click, so an
 app interaction cannot send the browser elsewhere by itself. A `#section` in
 the link scrolls the page there, and in-page `#links` move the address bar's
@@ -126,6 +218,13 @@ get a push when away, throttled per page, using an opaque push id so the page sl
 owner runner, deployment admins, and signed-in owner phones/browsers answering
 an access request can change visibility; only the owner runner and deployment
 admins can upload or remove artifacts.
+
+For each page, one source can request 120 page loads or preview cards
+a minute and make another 120 status polls. A tab waiting for approval
+polls 20 times a minute. Visitors without a trusted address share larger
+allowances of 1,200 per page per minute for each. When a limit is reached,
+the server returns 429 with `Retry-After` before reading the
+page contents. Sign-ins and table operations have separate limits.
 
 A page can declare tables of its own (API 121; the guide's "Pages with
 data"), parsed from its `<script id="threadbear-tables">` block by the runner
@@ -156,9 +255,12 @@ Daybreak 233). Only writes that go through count. The rates are counted in
 the component's `writeLimits` table, pruned hourly. Convex's cloud edge sets
 `X-Forwarded-For` to the caller's address itself, so a visitor can't make up
 sources; an IPv6 caller counts by its /56, and a source also has a limit
-across all pages. A self-hosted backend needs a proxy in front that does the
-same: without one a client's header passes through, and with no forwarded
-address at all every visitor counts as one source.
+across all pages. Self-hosted deployments count all visitors as one source
+by default. Set `ARTIFACT_TRUST_PROXY=1` only if every request passes
+through a proxy that replaces `X-Forwarded-For` with the caller's address.
+A missing address always counts against the shared limit. This also
+applies to signed-in page loads and access requests. Visitors sharing
+an address share one pending request per private page.
 
 ## Sharing
 
@@ -166,8 +268,8 @@ A thread can be shared by link (docs/protocol/runners.md, "Sharing"): from the
 share button beside the Mac app's ... menu, Share… in a thread's menu in the
 iPhone and Android apps, or from the website, where
 Mike's own thread page and the shared page (when he's signed in) have a
-Share button: Share with a link, Copy, Stop sharing, and on his thread
-page New link. Those queue a `share` command (`phone:share`) the runner
+Share button: Share with a link, Include pictures, Copy, Stop sharing, and on
+his thread page New link. Those queue a `share` command (`phone:share`) the runner
 applies, as the Mac's button does. The phones (since 22 Nov:
 `ios/Threadbear/ShareThreadSheet.swift`, Android's `ShareThreadSheet.kt`)
 add the system share sheet to Copy, and build the link from `phone:me`'s
@@ -189,6 +291,51 @@ bubbles, folded hammer work lines (including tool-only turns), left-aligned
 schedule and other-thread cards, and slim 38 px header bar. Public shared pages
 add the model and date in the header, a light/dark toggle, Copy link top right,
 and a quiet "Made with Threadbear" footer at the end.
+
+**Inside threads.** A search's last section: the threads `phone:search` found
+that don't match by name, so its answer coming in moves nothing above it
+(`insideThreads` in `web/src/sections.ts`). By name is the search in the title,
+last reply, search words or place, or all its words apart in the first three
+(`matches`); those stay in their own sections, an old archived one from the
+answer included (`placeFound`).
+
+- A row has the thread's title and place, when it was said, and up to two lines
+  of it with who said it: the `hit` that `why: true` gives, from API 185
+  (`searchArgs`). Its link opens the thread at that message. The words marked
+  are the ones the search matches (`wordSpans`).
+- Those whose line has every word searched for come first, then those with only
+  some, as Convex's search finds a message by any one of them. Within each it's
+  the answer's order, and nothing that happens in a thread moves them.
+- One with no `hit` goes last, without a line, and opens as usual: all of them
+  on an older backend, else a thread whose name has only some of the words.
+  Those are left out, and out of the count, once a row's line has every one of
+  several words.
+- "Searching messages" until the first answer, then "Offline, so older messages
+  weren't searched" or "Couldn't search older messages" when there's none to
+  wait for.
+
+`/inbox-fixture.html`, searching for "walnut", shows them.
+
+**A thread opened at a message.** `/t/<id>#m=<number>&q=<words>` opens a thread
+at one message, by its number, with the words searched for marked in it. They
+come after the `#` so they never go to the server with the page's address.
+The rows under "Inside threads" link to it.
+
+- `web/src/transcript.ts` reads older pages until the message is in, ten at
+  most (`findNext` in `web/src/open-at.ts`), with "Finding the message" at the
+  top. After ten it stays where it got to, with "This is further back" and
+  **Load older**, which reads ten more. A message that isn't in the thread
+  opens it as usual with "That message isn't here any more".
+- `web/src/found-message.tsx` goes to it, opens the folded work, box or edited draft it's in,
+  washes over it for a moment and leaves a thin bar beside it. The words are
+  marked with the browser's Highlight API, so nothing React drew changes; a
+  browser without it has the bar alone, as does a word that's split by
+  formatting.
+- New replies don't move the view until the reader is back at the end, by
+  scrolling, sending or with **Go to latest**, which shows while the end is out of view.
+
+`/inbox-fixture.html?at=2100&q=walnut` tries it on a long sample thread (the
+top of `web/src/inbox-fixture.tsx` lists the other cases).
 
 **Link previews.** Slack, X and Messages read a page's meta tags without
 running its script, so `/s/<slug>` is served by `convex/http.ts`: the
@@ -214,28 +361,38 @@ too (`phone:messages` returns them), with what he pasted into his own messages
 it's sent, never for a shared page. A Markdown picture that wasn't
 uploaded shows as its alt text, not a broken image.
 
+With Include pictures off (backend API 191), `share:view` gives no pictures
+and `pictures: false`, and the page draws a "Private picture" box where a
+reply's Markdown has one and under a message that came with some
+(`PicturesHidden` in `web/src/messages.tsx`). The rules are in
+docs/protocol/runners.md, "Sharing".
+
 Sharing with specific people (an emailed code, through Resend) was built
 on 28 Oct and taken out on 29 Oct: Mike wanted a public link and nothing
 else for now, and it needed a Resend key Threadbear doesn't have.
 
 ## Design reviews
 
-A thread's design reviews open as the comparison board, over the whole
-window (since 27 Nov 2026, thread 5e71442b): from the header's Reviews
-button while the thread has pending ones, a `review:<id>` link in a reply,
-or an ask's review link. It's a port of the iPhone's board
-(`ios/Threadbear/ReviewBoard.swift`), which ports the Mac's: the logic
-(layout, tour, camera, ink, the draft and its marks) is
-`web/src/review-model.ts` with its tests, the drawing
-`web/src/review-board.tsx`, and the calls `web/src/review-backend.ts`:
+A thread's design reviews open over the whole window: from the header's
+Reviews button while the thread has pending ones, a `review:<id>` link in a
+reply, or an ask's review link. They show one option at a time, as the
+desktop's pane does (since 26 Dec 2026, in place of the comparison board): the
+option's shots down the page, and along the bottom a strip of the options, or
+from 900px wide the desktop's answer tray when there are several questions. The
+logic (the questions, the draft and its marks, the ink) is
+`web/src/review-model.ts` with its tests, the pane `web/src/review-board.tsx`
+with `review-shot.tsx` (a shot, its marks, drawing and players),
+`review-tray.tsx` (the strip and the question rows) and `picture-viewer.tsx`
+(a picture full screen), and the calls `web/src/review-backend.ts`:
 `phone:designReviews` and `phone:respondReview` as commands followed with
 `phone:command`, the stills and media through `phone:reviewImages`, and each
 mark's cut-out cropped in a canvas and uploaded with `phone:imageUploadUrl`
 (fresh every attempt, discarded with `phone:discardImage` if the send
 fails). The browser token works for all of these, as for the rest of
-`phone:*`. The board follows the site's light or dark theme, with the Mac's
-colours for each, and the notes' handwriting is Caveat, served from
-`web/public/fonts/` with its licence (no font CDN).
+`phone:*`. It follows the site's light or dark theme. None of these and Decide
+later for one question are offered only when the review says `perQuestion`
+(API 189). Pictures with marks are held off screen until the answer is sent, as
+one scrolled away is otherwise unloaded and couldn't be cut from.
 
 Cut-outs read the stills from file storage on `.convex.cloud`, which
 answers with CORS for the site, so the canvas stays readable. The upload
@@ -243,10 +400,11 @@ goes to `/phone/upload` on `.convex.site`, the site's own origin, so it
 only works on the hosted site, not from Vite on localhost (no CORS there):
 from localhost a send with marks fails and keeps the answer.
 
-To check the board without a runner, `web/review-fixture.html` (dev only;
+To check it without a runner, `web/review-fixture.html` (dev only;
 the build takes `index.html` alone) draws it with sample data and a
 pretend backend: `npm run web:dev`, then `/review-fixture.html`
-(`?fail=1`, `?answered=1`, `?id=` for the list; what it would have sent is
+(`?tabs=1` for two questions, `?tabs=3` to `9` for more, `?clip=1`, `?fail=1`,
+`?answered=1`, `?id=` for the list; what it would have sent is
 in `window.__reviewSent`).
 
 ## Signing in
@@ -322,6 +480,8 @@ TXT records shown there, then wait for verification and test HTTPS before
 changing any links. Override `CONVEX_SITE_URL` on that page and set `sync.site`
 in each runner's runner.json to `https://<your-domain>`. Runners read that
 configuration at startup. `npm run web:sign-in` uses `sync.site` too.
+Push registration still uses the deployment's original `.convex.site`
+address, which Threadbear gets from `CONVEX_CLOUD_URL` on Convex Cloud.
 
 The iPhone and Android apps get the website address from `phone:me.site`,
 which reads `CONVEX_SITE_URL`. Their Convex API address, and each runner's

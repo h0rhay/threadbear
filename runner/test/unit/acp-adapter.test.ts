@@ -9,8 +9,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { AcpAdapter, AcpSession, ACP_LOCAL_TOOL_STALL_MS, ACP_NETWORK_TEXT, ACP_STOP_GRACE_MS, ACP_TURN_SILENCE_MS, ANTIGRAVITY_QUOTA_GRACE_MS, ANTIGRAVITY_QUOTA_TOOL_GRACE_MS, configShadowsServer, EDIT_RULE, runUsageCli, EXECUTOR_DIAGNOSTIC_GRACE_MS, LIMITS_POLL_MS, modelChoices } from '../../src/adapters/acp/adapter.ts';
 import type { OpencodeSubagentProbe } from '../../src/adapters/acp/opencode-subagents.ts';
-import type { AcpTimings } from '../../src/adapters/acp/connection.ts';
-import { ACP_AGENTS, acpAccounts, antigravityInput, cursorMcpToolName, firstSignedIn, folderPlugins, isAntigravityCli, isCursorBinary, isGoogleSigned, newConfigScan, opencodeEnv } from '../../src/adapters/acp/agents.ts';
+import { harnessLimitBanner, outOfUsage, usageLimitReply, type AcpTimings } from '../../src/adapters/acp/connection.ts';
+import { ACP_AGENTS, acpAccounts, antigravityInput, cursorMcpToolName, cursorTrusts, firstSignedIn, folderPlugins, isAntigravityCli, isCursorBinary, isGoogleSigned, newConfigScan, opencodeEnv } from '../../src/adapters/acp/agents.ts';
 import { antigravityMcpCall } from '../../src/adapters/acp/agy-mcp-call.ts';
 import { isAgyAuthError } from '../../src/adapters/acp/agy-usage.ts';
 import type { AcpAgent } from '../../src/adapters/acp/agents.ts';
@@ -59,6 +59,10 @@ function rig(o: { mode?: PermissionMode; agent?: AcpAgent; env?: Record<string, 
   made.push(root);
   const cwd = path.join(root, 'work');
   fs.mkdirSync(cwd);
+  // Cursor's settings, with the thread's folder trusted (trustForCursor):
+  // a test of an untrusted one takes the mark away.
+  const cursorData = path.join(root, 'cursor');
+  const cursorMark = trustForCursor(cursorData, cwd);
   const logFile = path.join(root, 'agent.log');
   const account: Account = { id: 'opencode-main', provider: 'opencode', title: 'OpenCode', configDir: root };
   const outputs: AdapterOutput[] = [];
@@ -94,7 +98,7 @@ function rig(o: { mode?: PermissionMode; agent?: AcpAgent; env?: Record<string, 
     binary: () => FAKE,
     registry: new ProcessRegistry(path.join(root, 'run'), nullLogger),
     log: nullLogger,
-    env: { PATH: process.env.PATH, FAKE_ACP_LOG: logFile, ...o.env },
+    env: { PATH: process.env.PATH, FAKE_ACP_LOG: logFile, CURSOR_DATA_DIR: cursorData, ...o.env },
     timings: { closeWaitMs: 300, ...o.timings },
     ...(o.toolsFor ? { toolsFor: o.toolsFor } : {}),
     ...(o.mcpServers ? { mcpServers: o.mcpServers } : {}),
@@ -116,7 +120,16 @@ function rig(o: { mode?: PermissionMode; agent?: AcpAgent; env?: Record<string, 
   const nextResult = () => new Promise<void>((r) => results.push(r));
   const exited = () => (exitedWith !== null ? Promise.resolve() : new Promise<void>((r) => exitWaiters.push(r)));
   const log = (): Record<string, unknown>[] => (fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
-  return { root, cwd, adapter, start, cards, questions, outputs, nextResult, exited, log, account, exitError: () => exitedWith, unreceivedAtExit: () => unreceivedAtExit };
+  return { root, cwd, cursorData, cursorMark, adapter, start, cards, questions, outputs, nextResult, exited, log, account, exitError: () => exitedWith, unreceivedAtExit: () => unreceivedAtExit };
+}
+
+// Marks a folder trusted in Cursor's settings folder as Cursor does, and
+// says where the mark is.
+function trustForCursor(data: string, folder: string): string {
+  const dir = path.join(data, 'projects', fs.realpathSync(folder).replace(/[^a-zA-Z0-9]/g, '-').replace(/-+/g, '-').replace(/^-+|-+$/g, ''));
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, '.workspace-trusted'), '{}');
+  return path.join(dir, '.workspace-trusted');
 }
 
 async function until(cond: () => boolean, ms = 3000): Promise<void> {
@@ -419,6 +432,92 @@ test('Cursor fails closed if it can\'t be put in a read-only mode', async () => 
   assert.match(String(r.exitError()), /ask mode/);
 });
 
+// How Cursor was started each time (the fake logs its arguments).
+function launches(r: ReturnType<typeof rig>): unknown[] {
+  return r.log().flatMap((l) => (l.argv ? [l.argv] : []));
+}
+
+test('Cursor is started with --trust only for a Full thread or a job folder of our own', () => {
+  assert.deepEqual(ACP_AGENTS.cursor.args({ trusted: true, full: true }), ['acp', '--trust']);
+  assert.deepEqual(ACP_AGENTS.cursor.args({ trusted: true }), ['acp'], 'trusted already, through a folder above perhaps: no mark of its own');
+  assert.deepEqual(ACP_AGENTS.cursor.args({ jobFolder: true }), ['acp', '--trust']);
+  assert.deepEqual(ACP_AGENTS.cursor.args({}), ['acp']);
+  assert.deepEqual(ACP_AGENTS.cursor.args(), ['acp']);
+});
+
+test("Cursor's folder trust: its own mark, or a folder above's, but never home's or a folder above home", () => {
+  const root = tmp();
+  made.push(root);
+  const home = path.join(fs.realpathSync(root), 'Users', 'me');
+  const data = path.join(root, 'cursor');
+  const work = path.join(home, 'dev', 'app', 'src');
+  fs.mkdirSync(work, { recursive: true });
+  const env = { CURSOR_DATA_DIR: data };
+  assert.equal(cursorTrusts(work, env, home), false, 'nothing marked');
+  const own = trustForCursor(data, work);
+  assert.equal(cursorTrusts(work, env, home), true);
+  fs.rmSync(own);
+  const above = trustForCursor(data, path.join(home, 'dev'));
+  assert.equal(cursorTrusts(work, env, home), true, 'a folder above counts');
+  fs.rmSync(above);
+  trustForCursor(data, home);
+  assert.equal(cursorTrusts(work, env, home), false, 'home trusted is not everything in it trusted');
+  const linked = path.join(root, 'linked-home');
+  fs.symlinkSync(home, linked);
+  assert.equal(cursorTrusts(path.join(linked, 'dev', 'app', 'src'), env, linked), false, 'nor is a home behind a link');
+  assert.equal(cursorTrusts(path.join(root, 'gone'), env, home), false, 'a folder not there');
+  assert.equal(cursorTrusts(work, { CURSOR_DATA_DIR: path.join(root, 'elsewhere') }, home), false, 'read from the data dir Cursor would use');
+});
+
+test('Cursor refuses an asking thread in a folder it does not trust, and says how to go on; Full goes ahead', () => {
+  const root = tmp();
+  made.push(root);
+  const env = { CURSOR_DATA_DIR: path.join(root, 'cursor') };
+  const refuses = ACP_AGENTS.cursor.refuses!;
+  for (const mode of ['ask', 'auto', 'plan'] as const) assert.match(refuses({ cwd: root, mode, env }) ?? '', /Full access.*`agent` in this folder/s, mode);
+  assert.equal(refuses({ cwd: root, mode: 'full', env }), undefined);
+  assert.equal(refuses({ cwd: root, mode: 'ask', trusted: true, env }), undefined, 'a process that started trusted stays so');
+  trustForCursor(env.CURSOR_DATA_DIR, root);
+  assert.equal(refuses({ cwd: root, mode: 'ask', env }), undefined);
+});
+
+test('a Cursor Ask thread in a folder Cursor does not trust never starts it', () => {
+  const r = rig({ mode: 'ask', env: { FAKE_ACP_NAME: 'Cursor' }, agent: ACP_AGENTS.cursor });
+  fs.rmSync(r.cursorMark);
+  assert.throws(() => r.start(), /trust/);
+});
+
+test('a Cursor thread started in Full in an untrusted folder can come down to Ask', async () => {
+  const r = rig({ mode: 'full', env: { FAKE_ACP_NAME: 'Cursor' }, agent: ACP_AGENTS.cursor });
+  fs.rmSync(r.cursorMark);
+  const s = r.start();
+  await ready(r, s);
+  await s.setPermissionMode('ask');
+  assert.deepEqual(launches(r), [['acp', '--trust']]);
+  assert.deepEqual(events(r.outputs, 'system.note'), [], 'started with --trust, so the folder is trusted for its life');
+  await turn(r, s, 'hello');
+  assert.ok(r.log().some((l) => (l.set as { mode?: string } | undefined)?.mode === 'ask'));
+});
+
+test('Cursor is not told to trust an asking thread\'s folder that a folder above already covers', async () => {
+  const r = rig({ mode: 'ask', env: { FAKE_ACP_NAME: 'Cursor' }, agent: ACP_AGENTS.cursor });
+  fs.rmSync(r.cursorMark);
+  trustForCursor(r.cursorData, r.root);
+  const s = r.start();
+  await ready(r, s);
+  assert.deepEqual(launches(r), [['acp']]);
+  assert.ok(!fs.existsSync(r.cursorMark), 'and its own folder stays unmarked');
+});
+
+test("reading Cursor's models leaves no trust mark behind for its temp folder, and leaves the user's own", async () => {
+  const r = rig({ env: { FAKE_ACP_NAME: 'Cursor' }, agent: ACP_AGENTS.cursor });
+  await r.adapter.models!(r.account);
+  assert.deepEqual(launches(r), [['acp', '--trust']]);
+  const projects = path.join(r.cursorData, 'projects');
+  assert.deepEqual(fs.readdirSync(projects), [path.basename(path.dirname(r.cursorMark))]);
+  assert.ok(fs.existsSync(r.cursorMark));
+});
+
 test('Cursor runs Ask threads in its read-only mode', async () => {
   const r = rig({ mode: 'ask', env: { FAKE_ACP_NAME: 'Cursor' }, agent: ACP_AGENTS.cursor });
   const s = r.start();
@@ -525,7 +624,8 @@ test('Stop cancels the turn and answers an open card as cancelled', async () => 
   s.send({ id: 'a', text: `write ${file} hi`, images: [] });
   await until(() => r.cards.length === 1);
   await s.interrupt();
-  await until(() => r.log().some((l) => l.cancelled));
+  // The card's answer goes after the cancel, so it's waited for too.
+  await until(() => r.log().some((l) => l.cancelled) && r.log().some((l) => l.answered));
   assert.equal(seen.signal?.aborted, true);
   assert.equal(fs.existsSync(file), false);
   assert.deepEqual((r.log().find((l) => l.answered) as { answered: unknown }).answered, { outcome: { outcome: 'cancelled' } });
@@ -732,6 +832,46 @@ test('a saved command rule covers its own folder only, and the card says which',
   assert.equal((r.cards[1].input as { arguments: { workdir: string } }).arguments.workdir, '/elsewhere/project');
   assert.equal(r.cards[1].canAlwaysAllow, false);
   fs.rmSync(project, { recursive: true, force: true });
+});
+
+// Daybreak 252 (13 Dec 2026): the same words can reach another file once a
+// pull puts a link on the way; each match walks them again.
+test('a saved command rule asks again once a folder its command names is a link out, and offers none for one', async () => {
+  const r = rig({ mode: 'ask', deny: true });
+  const s = r.start();
+  await s.setPermissionMode('ask');
+  const home = fs.realpathSync(r.cwd);
+  const outside = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tb-acp-outside-')));
+  fs.mkdirSync(path.join(home, 'docs', 'sub'), { recursive: true });
+  fs.writeFileSync(path.join(outside, 'x'), 'secret');
+  (s as unknown as { rules: Set<string> }).rules.add(commandRule(['rm', 'docs/sub/x'], home));
+  await ready(r, s);
+  const allowed = { outcome: { outcome: 'selected', optionId: 'once' } };
+  const a = fakeRequest(r, s, { toolCallId: 'a', kind: 'execute', rawInput: { command: 'rm docs/sub/x' } });
+  await until(() => a.length === 1);
+  assert.deepEqual(a[0], allowed, 'a real folder: the rule answers');
+  fs.rmSync(path.join(home, 'docs', 'sub'), { recursive: true });
+  fs.symlinkSync(outside, path.join(home, 'docs', 'sub'));
+  const b = fakeRequest(r, s, { toolCallId: 'b', kind: 'execute', rawInput: { command: 'rm docs/sub/x' } });
+  await until(() => b.length === 1);
+  assert.notDeepEqual(b[0], allowed);
+  assert.equal(r.cards.length, 1);
+  assert.equal(r.cards[0].canAlwaysAllow, false);
+  assert.equal(r.cards[0].noReview, true, "Mike's alone, never Auto's reviewer");
+  assert.ok(fs.existsSync(path.join(outside, 'x')));
+  // A file swapped for a link, the same.
+  fs.writeFileSync(path.join(home, 'notes.txt'), 'notes');
+  (s as unknown as { rules: Set<string> }).rules.add(commandRule(['cat', 'notes.txt'], home));
+  const c = fakeRequest(r, s, { toolCallId: 'c', kind: 'execute', rawInput: { command: 'cat notes.txt' } });
+  await until(() => c.length === 1);
+  assert.deepEqual(c[0], allowed);
+  fs.rmSync(path.join(home, 'notes.txt'));
+  fs.symlinkSync(path.join(outside, 'x'), path.join(home, 'notes.txt'));
+  const d = fakeRequest(r, s, { toolCallId: 'd', kind: 'execute', rawInput: { command: 'cat notes.txt' } });
+  await until(() => d.length === 1);
+  assert.notDeepEqual(d[0], allowed);
+  assert.equal(r.cards.length, 2);
+  fs.rmSync(outside, { recursive: true, force: true });
 });
 
 // Daybreak, 10 Nov (finding 69): an Always allow for a command in the
@@ -1387,179 +1527,6 @@ test('Antigravity: no read goes ahead for an MCP tool, or with a line number tha
 
 const frame = (s: AcpSession, update: Record<string, unknown>) =>
   (s as unknown as { proc: { onNotification: (m: string, p: unknown) => void } }).proc.onNotification('session/update', { update: { sessionUpdate: 'tool_call', ...update } });
-
-test('Scoped ACP: missing metadata is carried forward and conflicting metadata is refused', async () => {
-  const checked: string[] = [];
-  const r = rig({ mode: 'full', opts: { coordinator: { role: 'coordinator', checkTool: ({ name }) => { checked.push(name); return undefined; } } } });
-  const s = r.start();
-  await ready(r, s);
-  const allow = [{ outcome: { outcome: 'selected', optionId: 'once' } }];
-  const reject = [{ outcome: { outcome: 'selected', optionId: 'reject' } }];
-
-  frame(s, { toolCallId: 'split', kind: 'search' });
-  frame(s, { toolCallId: 'split', sessionUpdate: 'tool_call_update', name: 'grep' });
-  assert.deepEqual(fakeRequest(r, s, { toolCallId: 'split' }), allow);
-  assert.equal(checked.at(-1), 'grep');
-
-  frame(s, { toolCallId: 'kinds', kind: 'fetch', name: 'lookup' });
-  assert.deepEqual(fakeRequest(r, s, { toolCallId: 'kinds', kind: 'search', name: 'lookup' }), reject);
-
-  frame(s, { toolCallId: 'names', kind: 'search', name: 'grep' });
-  assert.deepEqual(fakeRequest(r, s, { toolCallId: 'names', name: 'glob' }), reject);
-
-  frame(s, { toolCallId: 'preview', kind: 'read', content: [{ type: 'diff', path: 'README.md', oldText: 'One', newText: 'Two' }] });
-  assert.deepEqual(fakeRequest(r, s, { toolCallId: 'preview' }), reject);
-  assert.equal(r.cards.length, 0);
-});
-
-test('Scoped ACP: helper questions and external tools follow the scope using partial updates', async () => {
-  const questions: unknown[] = [];
-  let paused = false;
-  const r = agy({ mode: 'full', opts: { coordinator: {
-    role: 'helper',
-    checkTool: () => paused ? 'The coordinator is paused.' : undefined,
-    helperQuestion: (_thread, qs) => { questions.push(...qs); },
-  } } });
-  const s = r.start();
-  await ready(r, s);
-  const rawInput = { questions: [{ question: 'Which project file?' }] };
-  frame(s, { toolCallId: 'question', kind: 'other', name: 'ask_question', rawInput });
-  const request = fakeRequest(r, s, { toolCallId: 'question' });
-  assert.deepEqual(request, [{ outcome: { outcome: 'selected', optionId: 'reject' } }]);
-  assert.deepEqual(questions, [{ question: 'Which project file?', header: 'Helper question', options: [], multiSelect: false }]);
-  frame(s, { toolCallId: 'replaced', name: 'ask_question', rawInput });
-  frame(s, { toolCallId: 'replaced', sessionUpdate: 'tool_call_update', rawInput: {} });
-  assert.deepEqual(fakeRequest(r, s, { toolCallId: 'replaced' }), request);
-
-  frame(s, { toolCallId: 'edit', kind: 'edit', name: 'edit_file' });
-  assert.deepEqual(fakeRequest(r, s, { toolCallId: 'edit' }), [{ outcome: { outcome: 'selected', optionId: 'once' } }]);
-  assert.deepEqual(fakeRequest(r, s, { toolCallId: 'empty', kind: '' }), request);
-
-  frame(s, { toolCallId: 'external', kind: 'search', _meta: { mcp: { server: 'documentation', tool: 'search' } } });
-  assert.deepEqual(fakeRequest(r, s, { toolCallId: 'external' }), [{ outcome: { outcome: 'selected', optionId: 'once' } }]);
-
-  const meta = { is_mcp_tool_call: true, mcp: { server: 'public-docs', tool: 'search' } };
-  frame(s, { toolCallId: 'confirmed', kind: 'search', name: 'public_docs_search', _meta: meta });
-  assert.deepEqual(fakeRequest(r, s, { toolCallId: 'confirmed' }), [{ outcome: { outcome: 'selected', optionId: 'once' } }]);
-  frame(s, { toolCallId: 'externalMismatch', kind: 'search', name: 'find_project', _meta: meta });
-  assert.deepEqual(fakeRequest(r, s, { toolCallId: 'externalMismatch' }), request);
-
-  paused = true;
-  frame(s, { toolCallId: 'paused', name: 'ask_question' });
-  assert.deepEqual(fakeRequest(r, s, { toolCallId: 'paused', rawInput: { questions: [{ question: 'Which date?' }] } }), request);
-  assert.equal(questions.length, 1);
-  assert.equal(r.cards.length, 0);
-});
-
-test('Scoped ACP: Full access still checks runner-owned MCP identity across acting frames', async () => {
-  const r = agy({
-    mode: 'full',
-    opts: { coordinator: { role: 'coordinator', checkTool: () => undefined } },
-    toolsFor: () => [{ name: 'read_project', description: 'Read project details', inputSchema: {}, handler: async () => ({ content: [] }) }],
-  });
-  const s = r.start();
-  await ready(r, s);
-  const meta = { is_mcp_tool_call: true, mcp: { server: 'threadbear', tool: 'read_project' } };
-  frame(s, { toolCallId: 'project', kind: 'other' });
-  const verified = fakeRequest(r, s, { toolCallId: 'project', _meta: meta });
-  assert.deepEqual(verified, [{ outcome: { outcome: 'selected', optionId: 'once' } }]);
-  frame(s, { toolCallId: 'sparse', kind: 'other', name: 'threadbear_read_project', _meta: meta });
-  assert.deepEqual(fakeRequest(r, s, { toolCallId: 'sparse' }), verified);
-
-  frame(s, { toolCallId: 'ambiguous', kind: 'other', _meta: { is_mcp_tool_call: true } });
-  const ambiguous = fakeRequest(r, s, { toolCallId: 'ambiguous', kind: 'other', _meta: meta });
-  assert.deepEqual(ambiguous, [{ outcome: { outcome: 'selected', optionId: 'reject' } }]);
-  frame(s, { toolCallId: 'unconfirmed', kind: 'other', _meta: { mcp: meta.mcp } });
-  assert.deepEqual(fakeRequest(r, s, { toolCallId: 'unconfirmed' }), ambiguous);
-  frame(s, { toolCallId: 'markedNative', kind: 'other', _meta: meta });
-  assert.deepEqual(fakeRequest(r, s, { toolCallId: 'markedNative', _meta: { is_mcp_tool_call: false } }), ambiguous);
-  frame(s, { toolCallId: 'otherName', kind: 'other', name: 'search_project_index', _meta: meta });
-  assert.deepEqual(fakeRequest(r, s, { toolCallId: 'otherName' }), ambiguous);
-  assert.equal(r.cards.length, 0);
-});
-
-test('ACP coordinator refusals show the policy reason, including when the agent never reports a result', async () => {
-  const r = rig({ mode: 'full', opts: { coordinator: { role: 'coordinator', checkTool: () => undefined } } });
-  const s = r.start();
-  await ready(r, s);
-  const shell = { toolCallId: 'shell-1', kind: 'execute', name: 'shell', rawInput: { command: 'echo hello' } };
-  frame(s, { ...shell, status: 'in_progress' });
-  const refused = fakeRequest(r, s, shell);
-  assert.equal(s['normalizer'].hasRunningTools(), false);
-  const provider = { ...shell, sessionUpdate: 'tool_call_update', status: 'failed', rawOutput: 'The user declined this tool call' };
-  frame(s, provider);
-  frame(s, provider);
-  const skill = { toolCallId: 'skill-1', kind: 'other', name: 'skill' };
-  const noUpdate = fakeRequest(r, s, skill, []);
-  frame(s, { ...skill, sessionUpdate: 'tool_call_update', rawInput: { name: 'example' }, rawOutput: 'The user declined this tool call' });
-  assert.equal(events(r.outputs, 'tool.call').length, 1, 'the policy refusal waits for a terminal frame or turn cleanup');
-  await turn(r, s, 'next', 'next');
-  assert.deepEqual(refused, [{ outcome: { outcome: 'selected', optionId: 'reject' } }]);
-  assert.deepEqual(noUpdate, [{ outcome: { outcome: 'cancelled' } }]);
-  assert.equal(r.cards.length, 0);
-  const toolRows = r.outputs.flatMap((o) => o.kind === 'event' && o.event.type === 'tool.call' ? [o.event.itemId] : []);
-  assert.deepEqual(toolRows, ['shell-1', 'skill-1']);
-  const denied = r.outputs.flatMap((o) => o.kind === 'event' && o.event.type === 'tool.result' ? [{ id: o.event.itemId, ok: o.event.ok, text: o.event.text }] : []);
-  assert.deepEqual(denied.map((o) => [o.id, o.ok]), [['shell-1', false], ['skill-1', false]]);
-  for (const o of denied) assert.match(o.text, /^Threadbear blocked this tool call\..*startHelper/);
-});
-
-test('Antigravity coordinators are guided to delegate unclassified web search without allowing the call', async () => {
-  const r = agy({ mode: 'full', opts: { resume: true, sessionId: 'ses-old', coordinator: { role: 'coordinator', checkTool: () => undefined } } });
-  const s = r.start();
-  await ready(r, s);
-  const search = { toolCallId: 'web-1', title: 'websearch', kind: 'other', rawInput: { query: 'example search' } };
-  frame(s, search);
-  const unclassified = fakeRequest(r, s, { toolCallId: search.toolCallId });
-  const missingKind = fakeRequest(r, s, { toolCallId: 'web-2', name: 'websearch', rawInput: search.rawInput });
-  const typed = fakeRequest(r, s, { ...search, toolCallId: 'typed-1', kind: 'search' });
-  const external = { ...search, toolCallId: 'mcp-1', _meta: { is_mcp_tool_call: true, mcp: { server: 'other', tool: 'websearch' } } };
-  const mcp = fakeRequest(r, s, external);
-  frame(s, { toolCallId: 'mixed-1', kind: 'edit', name: 'edit_file' });
-  const mixed = fakeRequest(r, s, { ...search, toolCallId: 'mixed-1', name: 'websearch' });
-  await turn(r, s, 'next', 'next');
-
-  assert.deepEqual(unclassified, [{ outcome: { outcome: 'selected', optionId: 'reject' } }]);
-  assert.deepEqual(missingKind, unclassified);
-  assert.deepEqual(typed, [{ outcome: { outcome: 'selected', optionId: 'once' } }]);
-  assert.deepEqual(mcp, unclassified);
-  assert.deepEqual(mixed, unclassified);
-  assert.equal(r.cards.length, 0);
-  const prompts = r.log().filter((l) => l.prompt).map((l) => String(l.prompt));
-  assert.equal(prompts.length, 2);
-  for (const prompt of prompts) assert.match(prompt, /web search.*startHelper/);
-  const denied = r.outputs.flatMap((o) => o.kind === 'event' && o.event.type === 'tool.result' ? [o.event] : []);
-  assert.match(denied.find((o) => o.itemId === 'web-1')?.text ?? '', /verify this web search as read-only.*startHelper/);
-  assert.match(denied.find((o) => o.itemId === 'web-2')?.text ?? '', /verify this web search as read-only.*startHelper/);
-  assert.match(denied.find((o) => o.itemId === 'mcp-1')?.text ?? '', /Delegate external tool calls/);
-  assert.match(denied.find((o) => o.itemId === 'mixed-1')?.text ?? '', /Delegate implementation/);
-});
-
-test('ACP shows the policy refusal when the end_turn MCP server never receives the call', async () => {
-  let calls = 0;
-  const paused = 'The coordinator is paused. Wait for Resume.';
-  const r = rig({
-    mode: 'full',
-    opts: { coordinator: { role: 'coordinator', checkTool: () => paused } },
-    toolsFor: () => [{ name: 'end_turn', description: 'End the turn', inputSchema: {}, handler: async () => {
-      calls++;
-      return { content: [{ type: 'text', text: 'Noted.' }] };
-    } }],
-  });
-  const s = r.start();
-  await ready(r, s);
-  const endTurn = { toolCallId: 'end-1', kind: 'other', name: 'mcp__threadbear__end_turn' };
-  const refused = fakeRequest(r, s, endTurn);
-  const repeated = fakeRequest(r, s, endTurn);
-  frame(s, { ...endTurn, sessionUpdate: 'tool_call_update', status: 'failed', rawOutput: 'The user declined this tool call' });
-  assert.deepEqual(refused, [{ outcome: { outcome: 'selected', optionId: 'reject' } }]);
-  assert.deepEqual(repeated, refused);
-  assert.equal(calls, 0);
-  assert.equal(r.cards.length, 0);
-  const notes = r.outputs.flatMap((o) => o.kind === 'event' && o.event.type === 'system.note' ? [o.event.text] : []);
-  assert.deepEqual(notes, [`Threadbear blocked this tool call. ${paused}`]);
-  assert.equal(events(r.outputs, 'tool.result').length, 0);
-});
 
 test('Antigravity: another MCP server\'s tool is never taken for a local command or edit, and no saved rule covers it', async () => {
   const r = agy({ deny: true });
@@ -2223,8 +2190,8 @@ test("Cursor's plan is polled from Cursor's dashboard, and with no API key it's 
 });
 
 // Agent Archive on Gemini (26 Nov 2026): Antigravity takes it as a stdio
-// server; its read tools go ahead, a coordinator's included, only when every
-// frame of the call agrees it's that tool.
+// server; its read tools go ahead only when every frame of the call agrees
+// it's that tool.
 const archive = () => ({ 'agent-archive': { command: '/bin/node', args: ['archive.js', 'mcp'] } });
 const archiveMeta = { is_mcp_tool_call: true, mcp: { server: 'agent-archive', tool: 'search_archive' } };
 
@@ -2243,31 +2210,32 @@ test('Antigravity and OpenCode get Agent Archive as a stdio server; Cursor does 
   assert.equal(other.mcpServers.some((m) => m.name === 'agent-archive'), false);
 });
 
-test("Antigravity: a coordinator's Agent Archive read goes ahead; a mismatched or unknown one doesn't", async () => {
-  const r = agy({ mcpServers: archive, opts: { coordinator: { role: 'coordinator', checkTool: () => undefined } } });
+test("Antigravity: an Agent Archive read goes ahead; a mismatched or unknown one asks", async () => {
+  const r = agy({ mcpServers: archive, mode: 'ask', deny: true });
   const s = r.start();
   await ready(r, s);
   frame(s, { toolCallId: 'a1', kind: 'other', title: 'agent-archive_search_archive', _meta: archiveMeta });
   const ok = fakeRequest(r, s, { toolCallId: 'a1', kind: 'other', _meta: archiveMeta, rawInput: { arguments: { query: 'South West Devs' } } });
   await until(() => ok.length === 1);
   assert.deepEqual(ok[0], { outcome: { outcome: 'selected', optionId: 'once' } });
-  frame(s, { toolCallId: 'a0', kind: 'other', _meta: archiveMeta });
-  assert.deepEqual(fakeRequest(r, s, { toolCallId: 'a0' }), ok);
+  assert.equal(r.cards.length, 0);
   // An earlier frame said it was another server's tool.
   frame(s, { toolCallId: 'a2', kind: 'other', _meta: { is_mcp_tool_call: true, mcp: { server: 'production', tool: 'exec' } } });
   const mixed = fakeRequest(r, s, { toolCallId: 'a2', kind: 'other', _meta: archiveMeta, rawInput: {} });
   await until(() => mixed.length === 1);
   assert.deepEqual(mixed[0], { outcome: { outcome: 'selected', optionId: 'reject' } });
+  assert.equal(r.cards.length, 1);
   // Not one of its read tools, or a call with no id, so no history to check.
   const writeMeta = { is_mcp_tool_call: true, mcp: { server: 'agent-archive', tool: 'delete_everything' } };
   frame(s, { toolCallId: 'a3', kind: 'other', _meta: writeMeta });
   const unknown = fakeRequest(r, s, { toolCallId: 'a3', kind: 'other', _meta: writeMeta, rawInput: {} });
   await until(() => unknown.length === 1);
   assert.deepEqual(unknown[0], { outcome: { outcome: 'selected', optionId: 'reject' } });
+  assert.equal(r.cards.length, 2);
   const fresh = fakeRequest(r, s, { toolCallId: '', kind: 'other', _meta: archiveMeta, rawInput: {} });
   await until(() => fresh.length === 1);
   assert.deepEqual(fresh[0], { outcome: { outcome: 'selected', optionId: 'reject' } });
-  assert.equal(r.cards.length, 0, 'a coordinator never puts up a card for these');
+  assert.equal(r.cards.length, 3);
 });
 
 test('Antigravity: models list per-model effort levels and defaultEffort, and turns apply thinking_level', async () => {
@@ -2292,9 +2260,40 @@ test('Antigravity: models list per-model effort levels and defaultEffort, and tu
   assert.deepEqual(sets().slice(-2), [{ model: 'gemini-3.8-flash' }, { thinking_level: 'low' }]);
 });
 
+test('OpenCode: models after an interrupted effort read get a turn on the next refresh', async () => {
+  const r = rig({ env: { FAKE_ACP_OPENCODE_EFFORTS: '1', FAKE_ACP_EXIT_ON_TWO: '1' } });
+  r.account.models = [{ id: 'fake/two', model: 'fake/two', title: 'Fake Two', effortLevels: ['low'] }];
+  const first = await r.adapter.models(r.account);
+  assert.deepEqual(first[1].effortLevels, ['low']);
+  assert.equal(first[2].effortLevels, undefined);
+  const second = await r.adapter.models({ ...r.account, models: first });
+  assert.deepEqual(second[2].effortLevels, ['low', 'high']);
+  const reads: string[][] = [];
+  const third = await r.adapter.models({ ...r.account, models: second }, undefined, (_, pending) => reads.push([...pending]));
+  assert.deepEqual(third[2].effortLevels, ['low', 'high']);
+  assert.deepEqual(reads, [['fake/two'], ['fake/two']]);
+});
+
 test('OpenCode: models probe per-model thought_level options and turns apply and reset effort to default', async () => {
   const r = rig({ mode: 'full', env: { FAKE_ACP_OPENCODE_EFFORTS: '1' }, opts: { model: 'fake/one', effort: 'max' } });
-  const models = await r.adapter.models(r.account);
+  r.account.models = [
+    { id: 'fake/two', model: 'fake/two', title: 'Old name', effortLevels: ['low', 'high'], defaultEffort: 'low' },
+    { id: 'gone', model: 'gone', title: 'Removed' },
+  ];
+  let early;
+  let completed;
+  const models = await r.adapter.models(r.account, undefined, (list, pending) => {
+    if (!pending.size) completed = list;
+    else {
+      assert.equal(r.log().some((l) => l.set), false);
+      early = list;
+    }
+  });
+  assert.equal(completed, models);
+  assert.deepEqual(early, [
+    { id: 'fake/one', model: 'fake/one', title: 'Fake One', effortLevels: ['low', 'medium', 'high', 'xhigh', 'max'] },
+    { id: 'fake/two', model: 'fake/two', title: 'Fake Two', effortLevels: ['low', 'high'], defaultEffort: 'low' },
+  ]);
   assert.deepEqual(models, [
     { id: 'fake/one', model: 'fake/one', title: 'Fake One', effortLevels: ['low', 'medium', 'high', 'xhigh', 'max'] },
     { id: 'fake/two', model: 'fake/two', title: 'Fake Two' },
@@ -2536,6 +2535,14 @@ test('Antigravity: end_turn without recovery after quota exhaustion still report
   assert.equal(result?.errorKind, 'usageLimit');
 });
 
+test('Antigravity: its Third-party quota as the prompt error is in our words too, a spelled-out reset kept', { timeout: 5000 }, async () => {
+  const r = agy({ mode: 'full' });
+  await turn(r, r.start(), 'third_party_quota_rpc');
+  const result = results(r.outputs)[0];
+  assert.equal(result?.errorKind, 'usageLimit');
+  assert.equal(result?.error, 'opencode-main is out of its Claude and GPT quota on Antigravity, so Antigravity stopped before doing anything (it resets in 2 days, 17 hours).');
+});
+
 test('Antigravity: zero-tool Usage Limit Reached assistant reply fails with usageLimit, while prose and tool turns stay completed', { timeout: 5000 }, async () => {
   const r1 = agy({ mode: 'full' });
   await turn(r1, r1.start(), 'usage_limit_reply');
@@ -2567,6 +2574,79 @@ test('Antigravity: zero-tool Usage Limit Reached assistant reply fails with usag
   const res5 = results(r5.outputs)[0];
   assert.equal(res5?.outcome, 'failed');
   assert.equal(res5?.errorKind, 'usageLimit');
+});
+
+test('Antigravity: its Third-party quota banner after tool work fails the turn with usageLimit, the reset kept', { timeout: 15000 }, async () => {
+  const r1 = agy({ mode: 'full' });
+  await turn(r1, r1.start(), 'third_party_quota_after_tool');
+  const res1 = results(r1.outputs)[0];
+  assert.equal(res1?.outcome, 'failed');
+  assert.equal(res1?.errorKind, 'usageLimit');
+  // Its own words, with the reset the pool reads, never Google's banner.
+  assert.equal(res1?.error, 'opencode-main is out of its Claude and GPT quota on Antigravity, so Antigravity stopped partway through (it resets in 77h19m34s).');
+
+  const r2 = agy({ mode: 'full' });
+  await turn(r2, r2.start(), 'third_party_quota_reply');
+  const res2 = results(r2.outputs)[0];
+  assert.equal(res2?.errorKind, 'usageLimit');
+  assert.equal(res2?.error, 'opencode-main is out of its Claude and GPT quota on Antigravity, so Antigravity stopped before doing anything (it resets in 77h19m34s).');
+
+  // Separate messages with no newline between them, on a session offered
+  // end_turn: no nudge to call it (which would only meet the same refusal).
+  const r4 = agy({ mode: 'full', toolsFor: () => [takenEndTurnTool()] });
+  await turn(r4, r4.start(), 'third_party_quota_bare');
+  const res4 = results(r4.outputs)[0];
+  assert.equal(res4?.errorKind, 'usageLimit');
+  assert.match(res4?.error ?? '', /partway through \(it resets in 77h19m34s\)\.$/);
+  assert.doesNotMatch(res4?.error ?? '', /third-party/i);
+  assert.equal(r4.log().filter((l) => 'prompt' in l).length, 1, 'no end_turn nudge');
+  assert.ok(!r4.outputs.some((o) => o.kind === 'endTurnNudge'));
+
+  // Three of them still read as one, though together they're past the
+  // length a refusal can be.
+  const banner = (s: number) => `⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 77h19m${s}s.`;
+  assert.match(harnessLimitBanner([banner(40), banner(37), banner(34)].join('\n')) ?? '', /Resets in 77h19m34s\.$/);
+  // Only Antigravity's turns take its words (another ACP agent's reply in
+  // them is its answer), and after tool work only its own warning about
+  // that quota.
+  assert.equal(usageLimitReply(banner(34)), undefined);
+  assert.ok(usageLimitReply(banner(34), { thirdParty: true }));
+  assert.equal(harnessLimitBanner('⚠ Your quota has been reached.'), undefined);
+  assert.ok(harnessLimitBanner('⚠️ Third-party quota reached.\r\nPlease switch to Gemini models.\r\nResets in 77h19m34s.'));
+  assert.equal(harnessLimitBanner('⚠ Third-party quota reached.\nHere is what I found in the file.'), undefined);
+  assert.equal(harnessLimitBanner('Third-party quota reached. Resets in 77h19m34s.'), undefined);
+  assert.equal(outOfUsage({ message: '429 Too Many Requests: Third-party quota reached. Resets in 77h19m34s.' }), true);
+
+  // The model saying it in its own words after tool work is its answer.
+  const r3 = agy({ mode: 'full' });
+  await turn(r3, r3.start(), 'third_party_quota_quoted');
+  const res3 = results(r3.outputs)[0];
+  assert.equal(res3?.outcome, 'completed');
+  assert.equal(res3?.errorKind, undefined);
+  assert.equal(events(r3.outputs, 'assistant.text').length, 1, 'and stays its reply');
+  assert.equal(events(r3.outputs, 'usage.banner').length, 0);
+});
+
+test('Antigravity: its usage-limit banners are never the reply, kept as usage.banner', { timeout: 5000 }, async () => {
+  // Thread 92d74ade (21 Dec 2026): both banners showed as the agent's answer.
+  for (const word of ['third_party_quota_after_tool', 'third_party_quota_reply', 'third_party_quota_bare']) {
+    const r = agy({ mode: 'full' });
+    await turn(r, r.start(), word);
+    assert.equal(results(r.outputs)[0]?.errorKind, 'usageLimit', word);
+    const texts = events(r.outputs, 'assistant.text') as { text: string }[];
+    assert.deepEqual(texts.filter((t) => /third-party/i.test(t.text)), [], word);
+    const banners = events(r.outputs, 'usage.banner') as { itemId: string; text: string }[];
+    assert.equal(banners.length, 2, word);
+    assert.match(banners[1]!.text, /Resets in 77h19m34s/, word);
+  }
+});
+
+test("Antigravity: a banner after the agent's own words stays its reply", { timeout: 5000 }, async () => {
+  const r = agy({ mode: 'full' });
+  await turn(r, r.start(), 'third_party_quota_introduced');
+  assert.notEqual(results(r.outputs)[0]?.errorKind, 'usageLimit');
+  assert.deepEqual(events(r.outputs, 'usage.banner'), []);
+  assert.ok((events(r.outputs, 'assistant.text') as { text: string }[]).some((t) => /Third-party quota reached/.test(t.text)));
 });
 
 test('Antigravity: a tool introduced by a permission request after quota can show recovery', { timeout: 5000 }, async () => {
@@ -2648,29 +2728,6 @@ test('Antigravity: a fatal harness error followed by a separate failed status en
   r.start().send({ id: 'split-harness', text: 'split_harness', images: [] });
   await r.exited();
   assert.match(r.exitError()?.message ?? '', /Harness process exited unexpectedly/);
-});
-
-test('Antigravity: coordinator refusals preserve quota diagnostics and restore the idle deadline', { timeout: 15_000 }, async (t) => {
-  const r = agy({ mode: 'full', opts: { coordinator: { role: 'coordinator', checkTool: () => undefined } } });
-  const s = r.start();
-  await ready(r, s);
-  s.send({ id: 'executor-429', text: 'hang', images: [] });
-  await until(() => r.log().some((entry) => typeof entry.prompt === 'string' && entry.prompt.endsWith('hang')));
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const waiting = { toolCallId: 'shell-2', kind: 'execute', rawInput: { command: 'echo waiting' } };
-  frame(s, { ...waiting, status: 'in_progress' });
-  const shell = { toolCallId: 'shell-1', kind: 'execute', rawInput: { command: 'echo hello' } };
-  fakeRequest(r, s, shell);
-  frame(s, { ...shell, sessionUpdate: 'tool_call_update', rawOutput: 'Agent execution terminated due to error. ("agent executor error: Error 429, Message: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h32m53s., Status: RESOURCE_EXHAUSTED")' });
-  frame(s, { ...shell, sessionUpdate: 'tool_call_update', status: 'failed' });
-  const toolResults = r.outputs.flatMap((o) => o.kind === 'event' && o.event.type === 'tool.result' ? [o.event.text] : []);
-  assert.equal(toolResults.length, 1);
-  assert.match(toolResults[0], /^Threadbear blocked this tool call\./);
-  t.mock.timers.tick(ANTIGRAVITY_QUOTA_GRACE_MS);
-  assert.equal(r.exitError(), null, 'a pending tool gives the provider more time');
-  fakeRequest(r, s, waiting);
-  t.mock.timers.tick(ANTIGRAVITY_QUOTA_GRACE_MS);
-  assert.match(r.exitError()?.message ?? '', /is out of Gemini usage.*Individual quota reached/i);
 });
 
 test('Antigravity: a bare executor banner still ends an unanswered prompt', { timeout: 5000 }, async (t) => {
@@ -2965,7 +3022,7 @@ test('Runner + OpenCode Code Mode: end_turn inside execute produces Needs you ca
   }
 });
 
-test('MCP end_turn hooks skip invalid arguments, coordinator denials and out-of-turn calls', async () => {
+test('MCP end_turn hooks skip invalid arguments and out-of-turn calls', async () => {
   const started: string[] = [];
   const resultsSeen: { itemId: string; ok: boolean; text: string }[] = [];
   const endTurnTool: ToolDefinition = {
@@ -2982,7 +3039,6 @@ test('MCP end_turn hooks skip invalid arguments, coordinator denials and out-of-
     mode: () => 'full',
     rules: () => new Set(),
     addRules: () => {},
-    checkCoordinator: () => 'helpers do not call end_turn',
     onToolStart: (name) => (started.push(name), 'id-1'),
     onToolResult: (itemId, ok, text) => resultsSeen.push({ itemId, ok, text }),
   });
@@ -2995,7 +3051,6 @@ test('MCP end_turn hooks skip invalid arguments, coordinator denials and out-of-
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'end_turn', arguments: args } }),
       })).json();
     await post({ needs: 'invalid' });
-    await post({ needs: 'nothing' });
     assert.deepEqual(started, []);
     assert.deepEqual(resultsSeen, []);
   } finally {
@@ -3381,7 +3436,7 @@ test('ACP: a turn that ends without end_turn is sent back once to call it, in th
   assert.equal(results(r.outputs).length, 1, 'one turn, one result');
 });
 
-test('ACP: a turn that took end_turn, was never offered it, is in plan mode, or is a helper is not sent back', async () => {
+test('ACP: a turn that took end_turn, was never offered it, or is in plan mode is not sent back', async () => {
   const offered = rig({ mode: 'full', toolsFor: () => [takenEndTurnTool()] });
   await turn(offered, offered.start(), 'endturn');
   const called = offered.log().find((l) => 'endTurn' in l)?.endTurn as { isError?: boolean } | undefined;
@@ -3398,11 +3453,6 @@ test('ACP: a turn that took end_turn, was never offered it, is in plan mode, or 
   await turn(plan, plan.start(), 'hello');
   assert.equal(plan.log().filter((l) => 'prompt' in l).length, 1);
   assert.ok(!plan.outputs.some((o) => o.kind === 'endTurnNudge'));
-
-  const helper = rig({ mode: 'full', toolsFor: () => [takenEndTurnTool()], opts: { coordinator: { role: 'helper', checkTool: () => undefined } } });
-  await turn(helper, helper.start(), 'hello');
-  assert.equal(helper.log().filter((l) => 'prompt' in l).length, 1);
-  assert.ok(!helper.outputs.some((o) => o.kind === 'endTurnNudge'));
 });
 
 test('ACP: an unread nextPrompt refusal skips the end_turn nudge so the queued message runs next', async () => {
@@ -3637,7 +3687,7 @@ test('edit waiting for approval allows runsAsCode risk decrease (unsure/true -> 
   }
 });
 
-test('switching to Full access while an approval waits allows a plain allow even if its target changed, without bypassing allowAlways or coordinator frame checks', async () => {
+test('switching to Full access while an approval waits allows a plain allow even if its target changed, without bypassing allowAlways', async () => {
   // 1. Plain allow after switching to Full access: allowed even when the file inode changed.
   {
     let release!: () => void;
@@ -3679,29 +3729,6 @@ test('switching to Full access while an approval waits allows a plain allow even
     assert.deepEqual(rep[0], { outcome: { outcome: 'selected', optionId: 'reject' } });
     assert.equal((s as unknown as { rules: Set<string> }).rules.size, 0, 'no rule saved for changed folder');
   }
-  // 3. Coordinator scoped approval must still reject if its frame changes before switching to Full access.
-  {
-    let release!: () => void;
-    const r = rig({
-      mode: 'auto',
-      opts: { coordinator: { role: 'coordinator', checkTool: () => undefined } },
-      answer: () => new Promise((res) => (release = () => res({ decision: 'allow' }))),
-    });
-    const s = r.start();
-    await ready(r, s);
-    const outside = path.join(fs.realpathSync(r.root), 'sibling');
-    fs.mkdirSync(outside);
-    frame(s, { toolCallId: 'f3', kind: 'search', name: 'grep', locations: [{ path: outside }], rawInput: { path: outside, pattern: 'foo' } });
-    const rep = fakeRequest(r, s, { toolCallId: 'f3', kind: 'search', name: 'grep', locations: [{ path: outside }], rawInput: { path: outside, pattern: 'foo' } });
-    await until(() => r.cards.length === 1);
-    // Mutate the pending call's frame while waiting, then switch to Full access.
-    frame(s, { toolCallId: 'f3', sessionUpdate: 'tool_call_update', kind: 'edit', rawInput: { path: outside, content: 'mutated' } });
-    await s.setPermissionMode('full');
-    release();
-    await until(() => rep.length === 1);
-    assert.deepEqual(rep[0], { outcome: { outcome: 'selected', optionId: 'reject' } });
-    assert.ok(events(r.outputs, 'system.note').some((e) => /changed while it waited/.test((e as { text: string }).text)));
-  }
 });
 
 
@@ -3719,7 +3746,8 @@ test('Runner + ACP: a bare internal error after an accepted end_turn and its rep
     log: nullLogger,
     env: { PATH: process.env.PATH, FAKE_ACP_NAME: 'Cursor', FAKE_ACP_LOG: path.join(root, 'agent.log') },
     timings: { closeWaitMs: 300 },
-    toolsFor: (threadId) => buildThreadbearTools(runnerRef!, threadId, Date.now, undefined, undefined, undefined, { provider: 'codex', oneReply: () => true }),
+    // The fake calls once. Skip the wording reminder so it gets an accepted card.
+    toolsFor: (threadId) => buildThreadbearTools(runnerRef!, threadId, Date.now, undefined, undefined, undefined, { provider: 'codex', oneReply: () => true, plainCardNote: false }),
   });
   const startAcp = acp.start.bind(acp);
   acp.start = (opts, sink) => {
@@ -3734,7 +3762,7 @@ test('Runner + ACP: a bare internal error after an accepted end_turn and its rep
   const internal = { code: -32603, message: 'Internal error' };
   try {
     const { thread } = h.runner.create({
-      text: say({ endTurn: { headline: 'Landed fix and ready to push', needs: 'you', asks: [{ question: 'Push main to GitHub?' }] }, reply: 'All checks passed and landed.', error: internal }),
+      text: say({ endTurn: { headline: 'Landed fix and ready to push', needs: 'you', asks: [{ question: 'Push main to GitHub?', options: [{ label: 'Push', does: 'Push main to GitHub' }, { label: 'Wait', does: 'Keep the commit local' }] }] }, reply: 'All checks passed and landed.', error: internal }),
       accountId: 'cursor-main',
       permissionMode: 'full',
     });
@@ -3745,6 +3773,7 @@ test('Runner + ACP: a bare internal error after an accepted end_turn and its rep
     assert.equal(completed?.needs, 'you');
     assert.equal(completed?.needsFrom, 'tool');
     assert.equal(completed?.asks?.[0]?.action, 'Push main to GitHub?');
+    assert.deepEqual(completed?.asks?.[0]?.options, ['Push', 'Wait']);
     assert.equal(evs.some((e) => e.type === 'error'), false);
     assert.equal(h.runner.get(thread.id).preview, 'Landed fix and ready to push');
 
@@ -4147,7 +4176,8 @@ test('ACP turn watch: a stall stop names the messages it never sent', { timeout:
   assert.deepEqual(r.unreceivedAtExit(), ['typed-1']);
 });
 
-test('ACP stall watchdog: does NOT fire during external MCP tools (even with kind=read), delegate, fetch, or think/subagent tools', { timeout: 5000 }, async (t) => {
+test('ACP stall watchdog: does NOT fire during external MCP tools (even with kind=read), delegate, fetch, or think/subagent tools', { timeout: 20_000 }, async (t) => {
+  // Four sessions, each its own process: over a second apiece on a busy computer.
   for (const [label, call] of [
     ['external MCP with kind=read', { toolCallId: 'mcp-1', name: 'read_archive_thread', kind: 'read', status: 'in_progress', _meta: { mcp: { server: 'agent-archive', tool: 'read_archive_thread' } } }],
     ['delegate tool', { toolCallId: 'del-1', name: 'delegate', kind: 'other', status: 'in_progress', rawInput: { prompt: 'review' } }],
@@ -5033,7 +5063,7 @@ test("Antigravity: a call_mcp_tool frame with no wrapper that says it's a read i
   assert.deepEqual(ok[0], { outcome: { outcome: 'selected', optionId: 'once' } }, 'its own read goes ahead');
 });
 
-test("Antigravity: any frame named call_mcp_tool is an unknown server's tool without a whole wrapper: no saved rule or coordinator read lets it through", async () => {
+test("Antigravity: any frame named call_mcp_tool is an unknown server's tool without a whole wrapper: no saved rule or read in the folder lets it through", async () => {
   const r = agy({ mode: 'ask', deny: true, opts: { allowRules: [EDIT_RULE] } });
   const s = r.start();
   await ready(r, s);
@@ -5042,7 +5072,7 @@ test("Antigravity: any frame named call_mcp_tool is an unknown server's tool wit
   const out = fakeRequest(r, s, edit);
   await until(() => out.length === 1);
   assert.deepEqual(out[0], { outcome: { outcome: 'selected', optionId: 'reject' } }, 'the edit rule');
-  const c = agy({ mode: 'full', opts: { coordinator: { role: 'coordinator', checkTool: () => undefined } } });
+  const c = agy({ mode: 'ask', deny: true });
   const cs = c.start();
   await ready(c, cs);
   const file = path.join(c.cwd, 'notes.txt');
@@ -5051,7 +5081,8 @@ test("Antigravity: any frame named call_mcp_tool is an unknown server's tool wit
   frame(cs, read);
   const got = fakeRequest(c, cs, read);
   await until(() => got.length === 1);
-  assert.deepEqual(got[0], { outcome: { outcome: 'selected', optionId: 'reject' } }, "a coordinator's native read");
+  assert.deepEqual(got[0], { outcome: { outcome: 'selected', optionId: 'reject' } }, 'a read in the folder still asks');
+  assert.equal(c.cards.length, 1);
   assert.equal(antigravityInput({ CommandLine: 'ls', Cwd: '/tmp' }, { name: 'call_mcp_tool' }).command, undefined, 'its arguments are never renamed');
 });
 
@@ -5111,7 +5142,8 @@ test("Antigravity: a repository's .agents or .gemini that's a link isn't gone in
     assert.equal(shadowed(repo), false);
     fs.symlinkSync(elsewhere, path.join(repo, '.agents'));
     assert.equal(shadowed(repo), true, '.agents a link');
-    fs.rmSync(path.join(repo, '.agents'));
+    // Node 24.3 can treat a directory link as its target in rmSync, or leave a dangling link in place.
+    fs.unlinkSync(path.join(repo, '.agents'));
     fs.symlinkSync(elsewhere, path.join(repo, '.gemini'));
     assert.equal(shadowed(repo), true, '.gemini a link');
   } finally {
@@ -5168,7 +5200,7 @@ test("Antigravity: a repository's plugin manifests and folders are never followe
     fs.rmSync(path.join(agents, 'plugins'), { recursive: true });
     fs.symlinkSync(path.join(root, 'nowhere'), path.join(agents, 'plugins.json'));
     assert.equal(shadowed(sub), true, 'a broken link named plugins.json');
-    fs.rmSync(path.join(agents, 'plugins.json'));
+    fs.unlinkSync(path.join(agents, 'plugins.json'));
     // A link to a folder inside the repository walks the repository.
     fs.writeFileSync(path.join(agents, 'mcp_config.json'), shadowJson);
     const link = path.join(root, 'link');
@@ -5295,25 +5327,40 @@ test('agy usage runs as a group of its own, ended whole at its deadline even whe
   const registry = new ProcessRegistry(path.join(root, 'run'), nullLogger);
   const kidFile = path.join(root, 'kid');
   const script = path.join(root, 'agy');
-  // Ignores SIGTERM, and leaves a grandchild holding its output open.
-  fs.writeFileSync(script, `#!/bin/sh\ntrap '' TERM\nsleep 30 &\necho $! > ${JSON.stringify(kidFile)}\nwait\n`, { mode: 0o755 });
+  // Ignores SIGTERM, and leaves a grandchild holding its output open. The
+  // grandchild's sleep is far past any wait here, so settling well before it
+  // can only be the deadline's doing.
+  fs.writeFileSync(script, `#!/bin/sh\ntrap '' TERM\nsleep 3600 &\necho $! > ${JSON.stringify(kidFile)}\nwait\n`, { mode: 0o755 });
   const started = Date.now();
-  const r = await runUsageCli(script, ['usage', '--json'], { cwd: root, env: process.env, registry, deadlineMs: 300, graceMs: 300 });
+  // The deadline leaves the script time to start its grandchild and say so:
+  // at 300 ms a fork at load ~386 ended it before then, and its file never
+  // came. Waits after it are long for the same reason; each ends as soon as
+  // what it waits for is true.
+  const r = await runUsageCli(script, ['usage', '--json'], { cwd: root, env: process.env, registry, deadlineMs: 5_000, graceMs: 300 });
   assert.ok(r.err, 'gave up on it');
-  assert.ok(Date.now() - started < 5_000, 'settled soon after its deadline');
+  assert.ok(Date.now() - started < 5_000 + 60_000, 'settled soon after its deadline, not when its grandchild ends');
+  assert.ok(fs.existsSync(kidFile), 'the script started its grandchild before its deadline');
   const kid = Number(fs.readFileSync(kidFile, 'utf8'));
-  await until(() => {
+  try {
+    await until(() => {
+      try {
+        process.kill(kid, 0);
+        return false;
+      } catch {
+        return true;
+      }
+    }, 60_000);
+    // Its entry goes once its group has emptied: on a loaded CI box the group
+    // can outlive the SIGKILL by a moment (a child not yet reaped), and the
+    // entry then goes a grace period later (run 48719275481).
+    await until(() => registry.pids().length === 0, 60_000);
+  } finally {
     try {
-      process.kill(kid, 0);
-      return false;
+      process.kill(kid, 'SIGKILL');
     } catch {
-      return true;
+      // Gone, as it should be.
     }
-  });
-  // Its entry goes once its group has emptied: on a loaded CI box the group
-  // can outlive the SIGKILL by a moment (a child not yet reaped), and the
-  // entry then goes a grace period later (run 48719275481).
-  await until(() => registry.pids().length === 0);
+  }
 });
 
 test('agy usage that ends leaving a helper in its group with its output closed has the helper ended too', async () => {
@@ -5377,11 +5424,13 @@ test('agy usage ends the groups of its own its helpers made, as the registry not
   const registry = new ProcessRegistry(path.join(root, 'run'), nullLogger);
   const kidFile = path.join(root, 'kid');
   const script = path.join(root, 'agy');
-  // A helper in a session of its own, quiet, that would outlive it.
-  fs.writeFileSync(script, `#!/bin/sh\nperl -MPOSIX -e 'POSIX::setsid(); open(my $f, ">", $ARGV[0]); print $f $$; close $f; sleep 30' ${JSON.stringify(kidFile)} >/dev/null 2>&1 </dev/null &\nsleep 1\necho '{}'\n`, { mode: 0o755 });
-  const running = runUsageCli(script, ['usage', '--json'], { cwd: root, env: process.env, registry, deadlineMs: 10_000, graceMs: 200 });
-  await until(() => fs.existsSync(kidFile) && fs.readFileSync(kidFile, 'utf8') !== '');
+  // A helper in a session of its own, quiet, that would outlive it. It ends once the registry has looked, however slow that is.
+  const looked = path.join(root, 'looked');
+  fs.writeFileSync(script, `#!/bin/sh\nperl -MPOSIX -e 'POSIX::setsid(); open(my $f, ">", $ARGV[0]); print $f $$; close $f; sleep 30' ${JSON.stringify(kidFile)} >/dev/null 2>&1 </dev/null &\nwhile [ ! -e ${JSON.stringify(looked)} ]; do sleep 0.1; done\necho '{}'\n`, { mode: 0o755 });
+  const running = runUsageCli(script, ['usage', '--json'], { cwd: root, env: process.env, registry, deadlineMs: 60_000, graceMs: 200 });
+  await until(() => fs.existsSync(kidFile) && fs.readFileSync(kidFile, 'utf8') !== '', 30_000);
   await registry.scan();
+  fs.writeFileSync(looked, '');
   await running;
   const kid = Number(fs.readFileSync(kidFile, 'utf8'));
   try {

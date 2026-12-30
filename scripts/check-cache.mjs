@@ -131,9 +131,20 @@ export function readTree(file) {
   return out;
 }
 
+// MCP's instructions link to the guide if present. Only a regular file can
+// take the shortcut. Keep links and mode changes distinct. NUL can't occur
+// in a checkout path, and an independent content edge still wins.
+const GUIDE = 'docs/guide.md';
+const GUIDE_LINK = '\0guide-link';
+function inputStamp(tree, f) {
+  if (f !== GUIDE_LINK) return tree.get(f);
+  const stamp = tree.get(GUIDE);
+  return stamp?.startsWith('100644-') ? 'present' : stamp;
+}
+
 const keyOf = (tree, files, extra) => {
   const lines = [VERSION, ...extra];
-  for (const f of [...new Set(files)].sort()) lines.push(`${tree.get(f) ?? 'none'} ${f}`);
+  for (const f of [...new Set(files)].sort()) lines.push(`${inputStamp(tree, f) ?? 'none'} ${f}`);
   return sha(lines.join('\n'));
 };
 
@@ -197,14 +208,16 @@ const PLATFORM = `platform ${process.platform} ${process.arch}`;
 // a pass is never recorded under "no version".
 function toolVersion(treeFile, args, root) {
   const tool = args.some((a) => /(^|\/)cargo$/.test(a)) ? 'cargo'
-    : args.some((a) => /(^|\/)swift$/.test(a)) ? 'swift' : args.includes('npm') ? 'npm' : '';
+    : args.some((a) => /(^|\/)swift$/.test(a)) ? 'swift'
+    : args.some((a) => /(^|\/)xcodebuild$/.test(a)) ? 'xcodebuild' : args.includes('npm') ? 'npm' : '';
   if (!tool) return '';
   const memo = path.join(path.dirname(treeFile), `${tool}-version`);
   try { return fs.readFileSync(memo, 'utf8'); } catch {}
   let cargo = args.find((a) => /(^|\/)cargo$/.test(a));
   if (cargo && /(^|\/)shared-cargo\/cargo$/.test(cargo)) cargo = process.env.THREADBEAR_SHARED_CARGO_REAL || 'cargo';
   const cmd = tool === 'cargo' ? [cargo, ['--version', '--verbose']]
-    : tool === 'swift' ? ['swift', ['--version']] : ['npm', ['--version']];
+    : tool === 'swift' ? ['swift', ['--version']]
+    : tool === 'xcodebuild' ? ['xcodebuild', ['-version']] : ['npm', ['--version']];
   const cwd = tool === 'cargo' && root && fs.existsSync(path.join(root, 'desktop')) ? path.join(root, 'desktop') : path.dirname(treeFile);
   const env = { ...process.env, RUSTUP_AUTO_INSTALL: '0' };
   const r = spawnSync(cmd[0], cmd[1], { encoding: 'utf8', cwd, env });
@@ -616,6 +629,21 @@ function indexTree(tree) {
   return { byBase, dirs };
 }
 
+// The instructions only check for a file and print its path. Recognise
+// those uses narrowly. A fork can instead inline the guide, or a caller
+// can use guidePath to read it. Either needs the normal content key.
+function linksGuideOnly(text) {
+  const line = text.match(/^export function guideLine\(file = guidePath\(\), exists: [^\n]* = fs\.existsSync\).*?^\}/ms)?.[0];
+  const plugins = text.match(/^export function pluginsLine\(guide = guidePath\(\), exists: [^\n]* = fs\.existsSync\).*?^\}/ms)?.[0];
+  if (!line || !plugins) return false;
+  const other = text.replace(line, '').replace(plugins, '').replace('function guidePath(', '(');
+  const link = line.replace('file = guidePath()', '').replace('!exists(file)', '')
+    .replace(/return\s*\(?\s*`[^`$]*\$\{file\}([^`$]*\$\{path\.dirname\(path\.dirname\(file\)\)\})?[^`$]*`/, '');
+  const writing = plugins.replace('guide = guidePath()', '')
+    .replace("const how = path.join(path.dirname(guide), 'writing-plugins.md');", '');
+  return !/\bguidePath\b/.test(other) && !/\b(?:file|guidePath)\b/.test(link) && !/\b(?:guide|guidePath)\b/.test(writing);
+}
+
 export function makeReader(root, tree) {
   const { byBase, dirs } = indexTree(tree);
   const memo = new Map();
@@ -638,8 +666,8 @@ export function makeReader(root, tree) {
   //         that a test reaches: every name in it counts, and the names in
   //         the data it reads
   //   code  the app's own code (runner/src and the like), reached by an
-  //         import or started as a script beside it (patches.ts's
-  //         patch-child.ts): its imports count, and what it names beside
+  //         import or started as a script beside it (archive-search.ts's
+  //         archive-worker.ts): its imports count, and what it names beside
   //         itself or by a whole path, only as files it reads (it names
   //         scripts and docs all over, mostly to tell an agent or a person
   //         about them, and following those made nearly every test read
@@ -682,6 +710,15 @@ export function makeReader(root, tree) {
       out.set(f, m);
       if (testSide && !had && !runsAsProgram(f)) named(f, out);
     };
+    if (/\bguidePath\b|\b(?:guideLine|pluginsLine)\(\s*undefined\s*,/.test(text)) {
+      const link = "return path.join(release?.checkout ?? sourceRepo, 'docs', 'guide.md');";
+      if (file === 'runner/src/threadbear-mcp.ts' && text.includes(link) && linksGuideOnly(text)) {
+        text = text.replace(link, '');
+        out.set(GUIDE_LINK, 'leaf');
+      } else {
+        addFile(GUIDE);
+      }
+    }
     // Not a folder the file is in (join(import.meta.dirname, '..') is
     // where it starts from, not what it reads), nor the checkout's top.
     // What's in a folder it names is read, as text, not run: a test that
@@ -760,7 +797,7 @@ export function makeReader(root, tree) {
         if (lit.every((x) => x !== undefined)) for (const x of lit) byPath(path.posix.normalize(x), true);
       }
       // A test that runs a command in the checkout itself (git grep, git
-      // ls-files, a patch's command) can read any file of it: all of them.
+      // ls-files, a plugin's command) can read any file of it: all of them.
       // Blank string interiors first so fixture strings like "cwd: REPO" in
       // check-cache.test.ts don't trip wildcard detection.
       const codeText = MODULE.test(file) ? blankStrings(text) : text;
@@ -983,7 +1020,7 @@ export function releaseIn(root) {
 }
 
 export function sameAsRelease(tree, release, files) {
-  return files.every((f) => release.tree.get(f) === tree.get(f));
+  return files.every((f) => inputStamp(release.tree, f) === inputStamp(tree, f));
 }
 
 // When a key passed: the record's text, or undefined if there's none or it's

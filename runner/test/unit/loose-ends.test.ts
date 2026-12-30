@@ -9,8 +9,10 @@ import { makeHarness, tmpDir } from '../helpers/fakes.ts';
 import { sh, shPath } from '../helpers/platform.ts';
 import { checkSummary } from '../helpers/protocol-check.ts';
 import { PATIENCE_MS } from '../helpers/patience.ts';
-import { anyOpen, childLooseEnds, editedLooseEnds, githubRepo, newestPr, runningLooseEnds, scheduleLooseEnds, worktreeLooseEnds, type Pr, type PrLookup } from '../../src/loose-ends.ts';
-import { droppedOpenLines, needsFromTool } from '../../src/needs.ts';
+import { anyOpen, childLooseEnds, editedLooseEnds, githubRepo, newestPr, openPrsOf, runningLooseEnds, scheduleLooseEnds, worktreeLooseEnds, type Pr, type PrLookup } from '../../src/loose-ends.ts';
+import { droppedOpenLines, needsFromTool, OPEN_PR_NUDGE } from '../../src/needs.ts';
+import { pinItem, upsert, view, type Highlight, type HighlightState } from '../../src/highlights.ts';
+import type { Gh } from '../../src/land-gate.ts';
 import { buildThreadbearTools } from '../../src/threadbear-mcp.ts';
 import { Scrubber } from '../../src/scrub.ts';
 import { useScrubForCuts } from '../../src/safe-cut.ts';
@@ -98,6 +100,13 @@ test('looseEnds: threads it started count while working or waiting on Alex; chec
   ]);
   assert.deepEqual(booked, [{ kind: 'scheduled', text: 'Review the week', at: '2026-11-13T01:30:00Z' }]);
   assert.equal(anyOpen(booked), false);
+  // Its waiting line names only the soonest of its own work: the card leaves
+  // that one out (`work`) and still lists the rest.
+  const watching = scheduleLooseEnds('t1', [
+    sched({ id: '1', threadId: 't1', title: 'Render over', waitingFor: 'the render', nextRunAt: '2026-11-13T02:00:00Z' }),
+    sched({ id: '2', threadId: 't1', title: 'Upload over', waitingFor: 'the upload', nextRunAt: '2026-11-13T01:30:00Z' }),
+  ]);
+  assert.deepEqual(watching.map((e) => [e.text, e.work]), [['Upload over', true], ['Render over', undefined]]);
   assert.equal(anyOpen([...booked, ...ends]), true);
 });
 
@@ -196,6 +205,13 @@ test('looseEnds: a thread hibernating to wait for its own landing is checked aga
   // Its starter's card counts it as still working.
   h.runner.recheckStarter(st);
   await until(() => Boolean(h.runner.get(parent).looseEnds?.ends.some((e) => e.threadId === id)), 'the child listed as working');
+  // Waiting on a person instead, it isn't waiting to land: the sweep leaves it be.
+  h.clock.advance(10_000);
+  const run = st.rt.looseEndsRun;
+  st.rec.wakeWhen.person = 'Priya to reply';
+  h.runner.recheckWaitingToLand();
+  assert.equal(st.rt.looseEndsRun, run);
+  delete st.rec.wakeWhen.person;
   // A detached tb land puts it on main and tells nobody: the sweep sees it.
   sh(w.mainCheckout, 'git merge -q --ff-only thread/abcd1234');
   h.clock.advance(10_000);
@@ -371,11 +387,11 @@ test('looseEnds: work pushed to a branch that main lacks is open until its PR is
   // one (squashed, so the commit never reaches main) isn't open.
   sh(repo, `git remote set-url origin https://github.com/convex/website.git && git config remote.origin.pushurl ${remote}`);
   assert.deepEqual(await editedLooseEnds([a], [], undefined, { pushed: [sha], prs: lookup({ number: 1092, state: 'OPEN', isDraft: true }) }), [
-    { kind: 'unmerged', text: 'PR #1092 in website is still a draft' },
+    { kind: 'unmerged', text: 'PR #1092 in website is still a draft', url: 'https://github.com/convex/website/pull/1092', label: 'website #1092', after: 'is still a draft' },
   ]);
   assert.deepEqual(asked, ['convex/website alex/examples convex']);
   assert.deepEqual(await editedLooseEnds([a], [], undefined, { pushed: [sha], prs: lookup({ number: 1092, state: 'OPEN', isDraft: false }) }), [
-    { kind: 'unmerged', text: "PR #1092 in website isn't merged" },
+    { kind: 'unmerged', text: "PR #1092 in website isn't merged", url: 'https://github.com/convex/website/pull/1092', label: 'website #1092', after: "isn't merged" },
   ]);
   assert.deepEqual(await editedLooseEnds([a], [], undefined, { pushed: [sha], prs: lookup({ number: 1092, state: 'MERGED', isDraft: false, headRefOid: sh(repo, 'git rev-parse origin/alex/examples') }) }), []);
   assert.deepEqual(await editedLooseEnds([a], [], undefined, { pushed: [sha], prs: lookup({ number: 1092, state: 'CLOSED', isDraft: false, headRefOid: sh(repo, 'git rev-parse origin/alex/examples') }) }), []);
@@ -424,7 +440,9 @@ test("looseEnds: a fork's branch is done once the upstream repo merged its PR at
   };
   const pr = (state: Pr['state'], headRefOid = sha): Pr => ({ number: 136, state, isDraft: false, headRefOid });
   const notOnMain = [{ kind: 'unmerged', text: "Work it pushed to feat/x in app isn't on main" }];
-  const openPr = [{ kind: 'unmerged', text: "PR #136 in app isn't merged" }];
+  // Named and linked by the repo the PR is in: upstream's, unless the fork has its own open one.
+  const openPr = [{ kind: 'unmerged', text: "PR #136 in app isn't merged", url: 'https://github.com/mike/app/pull/136', label: 'app #136', after: "isn't merged" }];
+  const ownOpenPr = [{ ...openPr[0], url: 'https://github.com/fan/app/pull/136' }];
   // Merged upstream at the tip: done. Each repo is asked for a PR from the fork owner's branch.
   assert.deepEqual(await ends({ 'mike/app': pr('MERGED') }), []);
   assert.deepEqual(asked, ['fan/app feat/x fan', 'mike/app feat/x fan']);
@@ -436,7 +454,7 @@ test("looseEnds: a fork's branch is done once the upstream repo merged its PR at
   // The fork's own PR answers first; an old merged one there doesn't hide upstream's.
   assert.deepEqual(await ends({ 'fan/app': pr('MERGED') }), []);
   assert.deepEqual(asked, ['fan/app feat/x fan']);
-  assert.deepEqual(await ends({ 'fan/app': pr('OPEN'), 'mike/app': pr('MERGED') }), openPr);
+  assert.deepEqual(await ends({ 'fan/app': pr('OPEN'), 'mike/app': pr('MERGED') }), ownOpenPr);
   assert.deepEqual(await ends({ 'fan/app': pr('MERGED', 'f'.repeat(40)), 'mike/app': pr('MERGED') }), []);
   // One closed on the fork itself doesn't hide upstream's, and with none found upstream
   // (or a lookup that failed) the line stays.
@@ -450,6 +468,33 @@ test("looseEnds: a fork's branch is done once the upstream repo merged its PR at
     assert.deepEqual(await ends({ 'mike/app': pr('MERGED') }), notOnMain);
     assert.deepEqual(asked, ['fan/app feat/x fan']);
   }
+});
+
+// 17 Dec 2026: one PR showed twice on a done card, as "PR #59 in
+// csd-readme-images" and "PR #59 in components-submissions-directory": a
+// worktree and a clone of the same GitHub repo, each named by its folder.
+test('looseEnds: two checkouts of one GitHub repo give one line for its PR, named by the repo', async () => {
+  const root = fs.realpathSync(tmpDir('tb-loose-dup-'));
+  const remote = path.join(root, 'remote.git');
+  sh(root, `git init -q --bare -b main ${remote}`);
+  const clone = path.join(root, 'components-submissions-directory');
+  fs.mkdirSync(clone);
+  sh(clone, `git init -q -b main && git remote add origin ${remote} && echo one > a.txt && git add -A && git commit -qm init && git push -q -u origin main && git remote set-head origin main`);
+  sh(clone, 'git checkout -q -b readme-images && echo two > a.txt && git commit -qam images && git push -q -u origin readme-images && git checkout -q main');
+  const sha = sh(clone, 'git rev-parse readme-images');
+  // A worktree of it in a folder of another name, on the pushed branch.
+  const other = path.join(root, 'csd-readme-images');
+  sh(clone, `git worktree add -q ${other} readme-images`);
+  sh(clone, `git remote set-url origin https://github.com/mike/components-submissions-directory.git && git config remote.origin.pushurl ${remote}`);
+  const prs: PrLookup = async () => ({ number: 59, state: 'OPEN', isDraft: false });
+  const ends = await editedLooseEnds([path.join(other, 'a.txt'), path.join(clone, 'a.txt')], [], undefined, { pushed: [sha], prs });
+  assert.deepEqual(ends, [{
+    kind: 'unmerged',
+    text: "PR #59 in components-submissions-directory isn't merged",
+    url: 'https://github.com/mike/components-submissions-directory/pull/59',
+    label: 'components-submissions-directory #59',
+    after: "isn't merged",
+  }]);
 });
 
 test("looseEnds: a PR is read from GitHub's pulls list, merged when it was closed with merged_at", () => {
@@ -601,4 +646,114 @@ test('looseEnds: a running job cut short never sends part of a key the runner kn
   both.known.add(longKey.slice(0, 20));
   const sentBoth = both.doc({ t: cut.text }).t;
   for (let i = 0; i + 8 <= longKey.length; i++) assert.ok(!sentBoth.includes(longKey.slice(i, i + 8)), sentBoth);
+});
+
+// end_turn's open-PR check (threadbear-mcp.ts, openPrNote). On 21 Dec 2026
+// a thread said Done with the draft PR it had opened unmerged.
+const PR_A = 'https://github.com/acme/app/pull/7';
+const PR_B = 'https://github.com/acme/app/pull/8';
+const PR_C = 'https://github.com/acme/app/pull/9';
+// gh's GraphQL answer: each PR in the query in order, by `states`.
+function prGh(states: Record<string, { state: string; isDraft?: boolean; title?: string }>, calls: string[][] = []): Gh {
+  return async (args) => {
+    calls.push(args);
+    const query = args.find((a) => a.startsWith('query=')) ?? '';
+    const asked = [...query.matchAll(/pullRequest\(number:(\d+)\)/g)].map((m) => `https://github.com/acme/app/pull/${m[1]}`);
+    const data: Record<string, unknown> = {};
+    asked.forEach((url, i) => {
+      const s = states[url];
+      data[`p${i}`] = { pullRequest: s ? { title: s.title ?? 'A PR', state: s.state, isDraft: s.isDraft ?? false, commits: { nodes: [] }, reviewThreads: { nodes: [] } } : null };
+    });
+    return { ok: true, stderr: '', stdout: JSON.stringify({ data }) };
+  };
+}
+const item = (h: Partial<Highlight> & Pick<Highlight, 'id' | 'kind' | 'how'>): Highlight => ({ title: h.id, seq: 1, lastSeq: 1, at: '', ...h });
+
+test('openPrs: PRs it opened or pushed to that are still open, by a fresh look, and none when gh fails', async () => {
+  const items = [
+    item({ id: `pr:${PR_A}`, kind: 'pr', how: 'created', url: PR_A }),
+    // Only mentioned: someone else's PR it talked about.
+    item({ id: `pr:${PR_C}`, kind: 'pr', how: 'mentioned', url: PR_C }),
+    // Pushed to a branch with an open PR; one pushed to main has none.
+    item({ id: 'commit:abc', kind: 'commit', how: 'committed', sha: 'abc', pushed: true, repo: 'acme/app', branch: 'fix-picker' }),
+    item({ id: 'commit:def', kind: 'commit', how: 'committed', sha: 'def', pushed: true, repo: 'acme/app', branch: 'main' }),
+  ];
+  const asked: string[] = [];
+  const byBranch: PrLookup = async (repo, branch) => {
+    asked.push(`${repo}:${branch}`);
+    return { number: 8, state: 'OPEN', isDraft: false };
+  };
+  const calls: string[][] = [];
+  const gh = prGh({ [PR_A]: { state: 'OPEN', isDraft: true, title: 'Fix the picker' }, [PR_B]: { state: 'OPEN', title: 'Dock' }, [PR_C]: { state: 'OPEN' } }, calls);
+  assert.deepEqual(await openPrsOf(items, gh, byBranch), [
+    { url: PR_A, title: 'Fix the picker', draft: true },
+    { url: PR_B, title: 'Dock', draft: false },
+  ]);
+  assert.deepEqual(asked, ['acme/app:fix-picker']);
+  // Merged a moment ago: asked again rather than read from the cache.
+  const merged = prGh({ [PR_A]: { state: 'MERGED' }, [PR_B]: { state: 'CLOSED' } });
+  assert.deepEqual(await openPrsOf(items, merged, byBranch), []);
+  assert.deepEqual(await openPrsOf(items, async () => ({ ok: false, stdout: '', stderr: 'gh: not signed in' }), byBranch), []);
+  assert.deepEqual(await openPrsOf(items, gh, async () => { throw new Error('offline'); }), [{ url: PR_A, title: 'Fix the picker', draft: true }]);
+  assert.deepEqual(await openPrsOf([items[1]], gh, byBranch), [], 'a PR it only mentioned');
+});
+
+test('openPrs: a PR it made and then pinned still counts, and the mark stays off the wire', () => {
+  for (const order of [['created', 'pinned'], ['pinned', 'created']] as const) {
+    const state: HighlightState = { seq: 0, items: [], edited: [] };
+    for (const how of order) upsert(state, how === 'pinned' ? pinItem({ url: PR_A }, 2, '') : item({ id: `pr:${PR_A}`, kind: 'pr', how, url: PR_A }));
+    assert.equal(state.items[0].how, 'pinned');
+    assert.equal(state.items[0].created, true, order.join(' then '));
+    assert.ok(!('created' in view(state).highlights[0]));
+  }
+});
+
+// A thread that has opened PR_A, and its end_turn as the CLI reports it.
+function prThread(h: ReturnType<typeof setup>) {
+  const { thread } = h.runner.create({ text: 'Fix it', accountId: 'claude-main' });
+  const endTurn = buildThreadbearTools(h.runner, thread.id, Date.now, undefined, undefined, undefined, { oneReply: () => true, plainCardNote: false, sleep: async () => {} }).find((x) => x.name === 'end_turn')!;
+  const s = h.adapter.sessions.filter((x) => x.opts.threadId === thread.id).at(-1)!;
+  s.init();
+  s.out({ kind: 'event', event: { type: 'tool.call', itemId: 'pr', name: 'Bash', kind: 'command', title: '', input: { command: 'git push -u origin feat && gh pr create --draft --fill' } } });
+  s.out({ kind: 'event', event: { type: 'tool.result', itemId: 'pr', ok: true, text: `${PR_A}\n`, truncated: false, images: [] } });
+  s.text('m1', 'Opened the PR.');
+  return async (itemId: string, input: Record<string, unknown>) => {
+    s.out({ kind: 'event', event: { type: 'tool.call', itemId, name: END_TURN, kind: 'mcp', title: 'end_turn', input } });
+    const r = (await endTurn.handler(input as never, {})) as { content: { text: string }[]; isError?: boolean };
+    const text = r.content.map((c) => c.text).join('\n');
+    s.out({ kind: 'event', event: { type: 'tool.result', itemId, ok: !r.isError, text, truncated: false, images: [] } });
+    return { text, error: Boolean(r.isError) };
+  };
+}
+
+test("openPrs: end_turn's Done is refused once while a PR it opened is open, naming it, and the same call again is taken", async () => {
+  const h = setup();
+  h.runner.prWatchGh = prGh({ [PR_A]: { state: 'OPEN', isDraft: true, title: 'Fix the picker' } });
+  const call = prThread(h);
+  const done = { needs: 'nothing', headline: 'PR is up' };
+  const first = await call('e1', done);
+  assert.equal(first.error, true);
+  assert.ok(first.text.startsWith(OPEN_PR_NUDGE), first.text);
+  assert.ok(first.text.includes(`"Fix the picker" ${PR_A} (a draft)`), first.text);
+  assert.match(first.text, /needs "you" and an ask to approve the merge/);
+  assert.match(first.text, /call end_turn again as you were/);
+  const again = await call('e2', done);
+  assert.equal(again.error, false, again.text);
+});
+
+test('openPrs: a card that waits on the PR, asks about it, or comes once it has merged is taken at once', async () => {
+  const h = setup();
+  h.runner.prWatchGh = prGh({ [PR_A]: { state: 'OPEN', title: 'Fix the picker' } });
+  const ask = { headline: 'Merge it?', asks: [{ question: 'Merge the picker PR?', options: [{ label: 'Merge', does: 'I merge it' }, { label: 'Leave it', does: 'I leave it open' }] }] };
+  for (const input of [{ needs: 'nothing', waitForRuns: true }, { needs: 'nothing', snooze: '2h' }, ask]) {
+    const r = await prThread(h)('e1', input);
+    assert.equal(r.error, false, `${JSON.stringify(input)}: ${r.text}`);
+  }
+  h.runner.prWatchGh = prGh({ [PR_A]: { state: 'MERGED' } });
+  const merged = await prThread(h)('e1', { needs: 'nothing' });
+  assert.equal(merged.error, false, merged.text);
+  // gh that can't answer never holds the turn up.
+  h.runner.prWatchGh = async () => ({ ok: false, stdout: '', stderr: 'gh: not signed in' });
+  const failed = await prThread(h)('e1', { needs: 'nothing' });
+  assert.equal(failed.error, false, failed.text);
 });

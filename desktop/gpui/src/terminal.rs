@@ -9,14 +9,17 @@
 // worktree when it has one) and kept running while you look at other threads,
 // so switching back finds it as you left it. A thread on another machine gets
 // a shell on this Mac in your home folder, with a line saying so, as its folder
-// isn't here; with no thread open it's a shell in your home folder too.
+// isn't here; with no thread open it's a shell in your home folder too. A
+// project's page has the project's own shell, in the first of its folders
+// that's on this Mac, kept the same way.
 //
 // A shell only starts when you ask for one: ⌘J, clicking the empty panel, or a
 // shell block's play icon. Clicking through threads with the panel open, or
 // launching with it left open, starts nothing, as each login shell reads your
 // whole profile. A thread's shell stops when the thread is archived or deleted
 // (a dev server left running there would otherwise keep going in a worktree
-// the next thread gets), and every shell stops when the app quits.
+// the next thread gets), a project's when the project is, and every shell
+// stops when the app quits.
 use crate::app::Threadbear;
 use crate::style::{self, px};
 use crate::terminal_element::TerminalElement;
@@ -106,13 +109,138 @@ pub(crate) fn has_focus(window: &Window, cx: &App) -> bool {
 /// quitting ends every shell: a program running in it, or words at its
 /// prompt (core's `holds_a_restart`). Asked once a second (app_update.rs).
 pub(crate) fn holds_a_restart(cx: &App) -> bool {
+    unapproved_terminal_busy(&[], cx)
+}
+
+pub(crate) fn unapproved_terminal_busy(approved: &[TerminalWork], cx: &App) -> bool {
     let Some(terminals) = terminals(cx) else {
         return false;
     };
-    terminals.read(cx).sessions.values().any(|s| {
-        let s = s.read(cx);
-        rules::holds_a_restart(s.running(), s.shell_alone_in_front(), &s.line)
-    })
+    terminals
+        .read(cx)
+        .sessions
+        .values()
+        .any(|s| !approved.contains(&TerminalWork::of(s, cx)) && s.read(cx).holds_restart())
+}
+
+/// Approval belongs to this shell and the input it had when listed.
+/// Never copy keystrokes or program output into the warning.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TerminalWork {
+    id: EntityId,
+    input: u64,
+}
+
+impl TerminalWork {
+    fn of(session: &Entity<Session>, cx: &App) -> Self {
+        Self {
+            id: session.entity_id(),
+            input: session.read(cx).input_revision,
+        }
+    }
+}
+
+/// A snapshot for the restart warning. A thread can lose its shell and
+/// start another under the same key while the dialog is open.
+#[derive(Clone)]
+pub(crate) struct BusyTerminal {
+    pub work: TerminalWork,
+    pub target: Target,
+}
+
+pub(crate) fn busy_terminals(cx: &App) -> Vec<BusyTerminal> {
+    let Some(terminals) = terminals(cx) else {
+        return Vec::new();
+    };
+    terminals
+        .read(cx)
+        .sessions
+        .values()
+        .filter_map(|s| {
+            let session = s.read(cx);
+            session.holds_restart().then(|| BusyTerminal {
+                work: TerminalWork::of(s, cx),
+                target: session.target.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Show the existing shell, even if hidden. Never start a replacement.
+pub(crate) fn inspect_terminal(
+    app: &mut Threadbear,
+    busy: &BusyTerminal,
+    window: &mut Window,
+    cx: &mut Context<Threadbear>,
+) {
+    let Some(terminals) = terminals(cx) else {
+        return;
+    };
+    let Some(session) = terminals
+        .read(cx)
+        .sessions
+        .get(&busy.target.key)
+        .filter(|s| s.entity_id() == busy.work.id)
+        .cloned()
+    else {
+        return;
+    };
+    // Keep the current page for the shared Home shell, and don't raise
+    // a separate transcript window over the terminal.
+    match &busy.target.key {
+        TerminalKey::Home => {}
+        TerminalKey::Project(id) => {
+            if !shows_project(app, id) {
+                app.open_project_page(id, cx);
+            }
+        }
+        TerminalKey::Thread(id) => {
+            if !shows_thread(app, id) && !app.has_thread_panel(id, cx) {
+                app.open(id.clone(), window, cx);
+            }
+        }
+    }
+    show_panel(app, cx);
+    terminals.update(cx, |t, cx| {
+        // Navigation above will notify our observer. Keep this exact shell
+        // until the next selection change, even if its folder has moved.
+        t.seen = Some(showing_in(app));
+        let mut target = busy.target.clone();
+        match &target.key {
+            TerminalKey::Thread(id) if !shows_thread(app, id) => {
+                target.note = Some(format!("Terminal for {}", app.thread_title(id)));
+            }
+            // Its page wouldn't open: the project is on its way out.
+            TerminalKey::Project(id) if !shows_project(app, id) => {
+                target.note = Some("Terminal for a project that's gone".to_owned());
+            }
+            TerminalKey::Home => target.note = Some("Home terminal".to_owned()),
+            TerminalKey::Thread(_) | TerminalKey::Project(_) => {}
+        }
+        t.set_target(target, cx);
+        if let Some(panel) = app
+            .dock_view
+            .read(cx)
+            .floating_window(crate::shell::TERMINAL)
+        {
+            let _ = panel.update(cx, |_, panel, cx| {
+                panel.activate_window();
+                t.focus(&session, panel, cx);
+            });
+        } else {
+            t.focus(&session, window, cx);
+        }
+    });
+}
+
+/// Whether the Terminal is this thread's: it's the one picked, with no
+/// project's page in its place.
+fn shows_thread(app: &Threadbear, id: &str) -> bool {
+    app.selected.as_deref() == Some(id) && app.open_project().is_none()
+}
+
+fn shows_project(app: &Threadbear, id: &str) -> bool {
+    app.open_project().is_some_and(|p| p.id == id)
 }
 
 /// What the dock shows for the Terminal panel: the panel's own view, which
@@ -208,21 +336,24 @@ fn split_around<'a>(panel: &str, node: &'a DockNode) -> Option<&'a DockSplit> {
     None
 }
 
-/// The shell the open thread's Terminal is (`TerminalTarget.for`).
+fn is_dir(path: &str) -> bool {
+    threadbear_core::open_policy::local_metadata(std::path::Path::new(path))
+        .is_ok_and(|m| m.is_dir())
+}
+
+/// The shell the Terminal is: the open project page's, else the open
+/// thread's (`TerminalTarget.for`).
 fn target_of(app: &Threadbear) -> Target {
+    let home = crate::files::home_dir();
+    // The page is over whichever thread was open, as in the main panel.
+    if let Some(project) = app.open_project() {
+        return rules::target_for_project(project, &home, is_dir);
+    }
     let thread = app.open_thread();
     let runner = thread
         .and_then(|t| t.runner_id.as_deref())
         .map(|id| app.runner_name_of(id));
-    rules::target_for(
-        thread,
-        &crate::files::home_dir(),
-        runner.as_deref(),
-        |path| {
-            threadbear_core::open_policy::local_metadata(std::path::Path::new(path))
-                .is_ok_and(|m| m.is_dir())
-        },
-    )
+    rules::target_for(thread, &home, runner.as_deref(), is_dir)
 }
 
 /// The runner said a thread changed (`thread.updated`): an archive it's agreed
@@ -254,6 +385,24 @@ pub(crate) fn list_loaded(
     let keeping: HashSet<&str> = threads.keys().map(String::as_str).collect();
     let mut going = rules::gone(&keys, &keeping);
     going.extend(rules::archived(&keys, threads));
+    for key in going {
+        stop(&key, cx);
+    }
+}
+
+/// The runner's list of projects came: a project archived, deleted or merged
+/// into another stops its shell. As with a thread's, only the runner's word
+/// counts, not the app's own guess at a change it's still sending. `whole`:
+/// a project that isn't in it is gone.
+pub(crate) fn projects_loaded(
+    projects: &[threadbear_core::projects::Project],
+    whole: bool,
+    cx: &mut App,
+) {
+    let Some(terminals) = terminals(cx) else {
+        return;
+    };
+    let going = rules::finished_projects(terminals.read(cx).sessions.keys(), projects, whole);
     for key in going {
         stop(&key, cx);
     }
@@ -343,17 +492,16 @@ pub(crate) fn put_in_terminal(
 
 // ---------------------------------------------------------------- the panel
 
-/// Every shell the app has, by thread (`Terminals`), and the panel that shows
-/// the open thread's.
+/// Every shell the app has, by thread or project (`Terminals`), and the
+/// panel that shows the open one's.
 pub(crate) struct Terminals {
     pub(crate) app: WeakEntity<Threadbear>,
     sessions: HashMap<TerminalKey, Entity<Session>>,
-    /// The open thread's shell, as of the app's last change.
+    /// The open thread's or project page's shell, as of the app's last change.
     pub(crate) target: Target,
-    /// What the target was worked out from (the open thread, its folder, and
-    /// whether it's archived or another machine's), so the folder is only
-    /// looked for on disk when one of those changes, not at every event.
-    seen: Option<(Option<String>, String, bool, Option<String>)>,
+    /// What the target was worked out from, so a folder is only looked for
+    /// on disk when that changes, not at every event.
+    seen: Option<Showing>,
     /// Shells with a command on its way, so a second click while one is still
     /// starting doesn't queue another.
     putting: HashSet<TerminalKey>,
@@ -363,18 +511,47 @@ pub(crate) struct Terminals {
     _subs: Vec<Subscription>,
 }
 
+/// What's open, as far as the Terminal goes: a project's page (its folders,
+/// and whether it's archived), or else the thread (its folder, and whether
+/// it's archived or another machine's).
+#[derive(PartialEq)]
+enum Showing {
+    Project {
+        id: String,
+        folders: Vec<String>,
+        archived: bool,
+    },
+    Thread {
+        id: Option<String>,
+        cwd: String,
+        archived: bool,
+        runner_id: Option<String>,
+    },
+}
+
+fn showing_in(a: &Threadbear) -> Showing {
+    if let Some(project) = a.open_project() {
+        return Showing::Project {
+            id: project.id.clone(),
+            folders: project.folders.clone(),
+            archived: project.archived,
+        };
+    }
+    let thread = a.open_thread();
+    Showing::Thread {
+        id: a.selected.clone(),
+        cwd: thread.map(|t| t.cwd.clone()).unwrap_or_default(),
+        archived: thread.is_some_and(|t| t.is_archived()),
+        runner_id: thread.and_then(|t| t.runner_id.clone()),
+    }
+}
+
 impl Terminals {
     fn new(app: &Entity<Threadbear>, cx: &mut Context<Self>) -> Self {
         // Not read here: the app is still being made.
         let watching = cx.observe(app, |this: &mut Terminals, app, cx| {
             let a = app.read(cx);
-            let thread = a.open_thread();
-            let seen = (
-                a.selected.clone(),
-                thread.map(|t| t.cwd.clone()).unwrap_or_default(),
-                thread.is_some_and(|t| t.is_archived()),
-                thread.and_then(|t| t.runner_id.clone()),
-            );
+            let seen = showing_in(a);
             if this.seen.as_ref() != Some(&seen) {
                 let target = target_of(a);
                 this.seen = Some(seen);
@@ -468,8 +645,8 @@ impl Terminals {
         crate::web_panels::keyboard_to_app(window);
     }
 
-    /// Ends a thread's shell (it was archived or deleted). Never the shared
-    /// home shell, whatever a thread is called: its key is its own.
+    /// Ends a thread's or project's shell (it was archived or deleted). Never
+    /// the shared home shell, whatever a thread is called: its key is its own.
     fn stop(&mut self, key: &TerminalKey, cx: &mut Context<Self>) {
         if let Some(session) = self.sessions.remove(key) {
             session.update(cx, |s, _| s.shut_down());
@@ -478,13 +655,19 @@ impl Terminals {
         }
     }
 
-    /// A new shell in place of one that has exited (New Shell).
+    /// A new shell in place of one that has exited (New Shell). A thread's
+    /// is where the last one was, a project's in the folder it has now.
     fn restart(&mut self, key: &TerminalKey, window: &mut Window, cx: &mut Context<Self>) {
         let Some(old) = self.sessions.remove(key) else {
             return;
         };
-        let target = old.read(cx).target.clone();
+        let mut target = old.read(cx).target.clone();
         old.update(cx, |s, _| s.shut_down());
+        if let (TerminalKey::Project(id), Some(app)) = (key, self.app.upgrade()) {
+            let home = crate::files::home_dir();
+            let project = app.read(cx).project(id);
+            target = rules::next_project_shell(&target, project, &home, is_dir);
+        }
         let session = self.open(&target, cx);
         self.focus(&session, window, cx);
     }
@@ -556,7 +739,7 @@ impl Render for Terminals {
             threadbear_core::new_thread::abbreviate_home(&target.cwd, &crate::files::home_dir());
         let mut panel = v_flex().id("terminal-panel").size_full();
         if let Some(note) = target.note.clone() {
-            // Over the terminal, when its folder isn't the thread's.
+            // Over the terminal, when its folder isn't the thread's or project's.
             panel = panel.child(crate::highlights::tipped_as(
                 div()
                     .id("terminal-note")
@@ -580,7 +763,7 @@ impl Render for Terminals {
                 .w_full()
                 .child(session)
                 .into_any_element(),
-            // No shell for this thread yet: one starts on a click here or ⌘J,
+            // No shell for this thread or project yet: one starts on a click here or ⌘J,
             // not just from looking.
             None => {
                 let key = target.key;
@@ -770,6 +953,8 @@ pub(crate) struct Session {
     pub(crate) title: String,
     /// What's on its prompt, as far as keys and play icons say.
     pub(crate) line: Line,
+    input_revision: u64,
+    last_submit: Option<Instant>,
     pub(crate) focus: FocusHandle,
     pub(crate) size: GridSize,
     pub(crate) drawn_at: Option<DrawnAt>,
@@ -866,6 +1051,8 @@ impl Session {
             failed: None,
             title: String::new(),
             line: Line::Empty,
+            input_revision: 0,
+            last_submit: None,
             focus: cx.focus_handle(),
             size,
             drawn_at: None,
@@ -967,6 +1154,18 @@ impl Session {
         self.shared.sender.get()
     }
 
+    /// Only user input invalidates a confirmation. A terminal automatically
+    /// replying to a program's colour query doesn't count.
+    fn send_input(&mut self, bytes: Vec<u8>) {
+        // Activation can lag behind the handover. Never forward a late
+        // key or paste to a process the outgoing app is about to end.
+        if crate::handover::handed_over() {
+            return;
+        }
+        self.input_revision += 1;
+        self.write(bytes);
+    }
+
     pub(crate) fn write(&self, bytes: Vec<u8>) {
         if bytes.is_empty() {
             return;
@@ -1013,6 +1212,19 @@ impl Session {
     fn process(&self) -> Option<(i32, Born)> {
         let (pid, born) = (self.pid?, self.born?);
         self.running().then_some((pid, born))
+    }
+
+    fn holds_restart(&self) -> bool {
+        // Return clears the tracked line before the PTY has processed it.
+        // Give the command a restart polling interval to take the foreground.
+        let just_submitted = self
+            .last_submit
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(1));
+        rules::holds_a_restart(
+            self.running(),
+            !just_submitted && self.marked.is_empty() && self.shell_alone_in_front(),
+            &self.line,
+        )
     }
 
     fn running(&self) -> bool {
@@ -1083,13 +1295,14 @@ impl Session {
     /// when the shell has asked for them), so a newline in it runs nothing.
     fn put(&mut self, command: &str, cx: &mut Context<Self>) {
         self.scroll_to_bottom();
-        self.write(rules::paste_bytes(command, true));
+        self.send_input(rules::paste_bytes(command, true));
         self.set_line(Line::Put(command.to_owned()), cx);
     }
 
     /// Runs what's at the prompt, as Return pressed there would.
     fn press_return(&mut self, cx: &mut Context<Self>) {
-        self.write(b"\r".to_vec());
+        self.last_submit = Some(Instant::now());
+        self.send_input(b"\r".to_vec());
         self.set_line(Line::Empty, cx);
     }
 
@@ -1222,6 +1435,9 @@ impl Session {
         };
         match rules::encode_key(&key, modes) {
             KeyAction::Send(bytes) => {
+                if k.key == "enter" && self.line != Line::Empty {
+                    self.last_submit = Some(Instant::now());
+                }
                 self.note_key(&k.key, m);
                 self.typed(bytes, cx);
                 cx.stop_propagation();
@@ -1264,7 +1480,7 @@ impl Session {
                 term.scroll_display(Scroll::Bottom);
             }
         }
-        self.write(bytes);
+        self.send_input(bytes);
         self.blink_shown = true;
         self.blink_kept = true;
         cx.notify();
@@ -1294,6 +1510,7 @@ impl Session {
     }
 
     pub(crate) fn set_marked(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.input_revision += 1;
         self.marked = text.to_owned();
         cx.notify();
     }
@@ -1492,7 +1709,7 @@ impl Session {
     }
 
     fn report(
-        &self,
+        &mut self,
         button: rules::MouseButton,
         pressed: bool,
         motion: bool,
@@ -1504,7 +1721,7 @@ impl Session {
         if let Some(bytes) = rules::mouse_report(
             button, pressed, motion, col, row, m.shift, m.alt, m.control, sgr,
         ) {
-            self.write(bytes);
+            self.send_input(bytes);
         }
     }
 
@@ -1664,7 +1881,7 @@ impl Session {
                 (false, true) => "\x1bOB",
                 (false, false) => "\x1b[B",
             };
-            self.write(
+            self.send_input(
                 arrow
                     .repeat(lines.unsigned_abs().min(20) as usize)
                     .into_bytes(),
@@ -1778,10 +1995,14 @@ impl Render for Session {
             );
         }
         if self.exited {
-            let folder = threadbear_core::new_thread::abbreviate_home(
-                &self.target.cwd,
-                &crate::files::home_dir(),
-            );
+            // The panel's folder for it, where the next one starts: a
+            // project's may have changed since this one did.
+            let cwd = terminals(cx)
+                .map(|t| &t.read(cx).target)
+                .filter(|now| now.key == self.target.key)
+                .map_or(&self.target.cwd, |now| &now.cwd);
+            let folder =
+                threadbear_core::new_thread::abbreviate_home(cwd, &crate::files::home_dir());
             let words = match &self.failed {
                 Some(why) => format!("The shell couldn't start: {why}"),
                 None => "The shell has exited.".to_owned(),
@@ -1940,7 +2161,7 @@ impl EntityInputHandler for Session {
 // ---------------------------------------------------------------- the automation
 
 /// The Terminal for the dump, in the Swift app's shape: whether it's showing,
-/// the open thread's shell and its screen, and every shell.
+/// the open thread's or project page's shell and its screen, and every shell.
 #[cfg(feature = "automation")]
 pub(crate) fn dump(app: &Threadbear, cx: &App) -> Value {
     let Some(terminals) = terminals(cx) else {

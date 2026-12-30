@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { call, load, memoryBackend } from '../helpers/convex-memory.ts';
 import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
 import { nullLogger } from '../../src/log.ts';
-import { ARTIFACT_ACCESS_REQUESTS_API_VERSION, BACKEND_API_VERSION, ConvexSync } from '../../src/sync.ts';
+import { ARTIFACT_ACCESS_REQUESTS_API_VERSION, ARTIFACT_LIST_API_VERSION, BACKEND_API_VERSION, ConvexSync } from '../../src/sync.ts';
 import type { Notification } from '../../src/runner.ts';
 import { MAX_ARTIFACT_BYTES, slugFromUrl } from '../../../convex/artifactPage.ts';
 
@@ -48,9 +48,11 @@ test('sync stores large HTML in file storage as private by default, updates in p
   assert.ok(slug);
   assert.equal(await sync.storageInUse(b.ctx, f1), true);
 
-  // Hosted query reports storageId and private visibility.
+  // A private page never returns its file to the gate.
   const read1 = await call(b.ctx, sync.hostedArtifact, { slug });
-  assert.deepEqual(read1, { title: 'Phone sizes', storageId: f1, visibility: 'private' });
+  assert.deepEqual(read1, { gate: 'private' });
+  const { ticket } = await call(b.ctx, sync.issueArtifactView, { slug, token: TOKEN });
+  assert.deepEqual(await call(b.ctx, sync.hostedArtifact, { slug, ticket }), { title: 'Phone sizes', storageId: f1, visibility: 'private' });
 
   // Switch visibility to public; custom origin URL still matches by slug.
   const customUrl = `https://threadbear.example/a/${slug}`;
@@ -129,8 +131,11 @@ test('legacy inline HTML rows without visibility remain public on read and when 
   const b = await setup();
   const slug = 'f0c19bda392576b4eee9c2fa5dd1000a';
   await b.ctx.db.insert('artifacts', { slug, title: 'Legacy', html: '<h1>Old</h1>', source: SOURCE });
+  assert.deepEqual(await call(b.ctx, sync.artifactPreview, { key: OWNER, slug }), { html: '<h1>Old</h1>' });
+  await call(b.ctx, load('migrations').run, { name: 'artifactBodies' });
   const read = await call(b.ctx, sync.hostedArtifact, { slug });
   assert.deepEqual(read, { title: 'Legacy', html: '<h1>Old</h1>', visibility: 'public' });
+  assert.deepEqual(await call(b.ctx, sync.artifactPreview, { key: OWNER, slug }), { html: '<h1>Old</h1>' });
 
   const upgradedBlob = b.file('upgraded', 4096);
   const upgraded = await call(b.ctx, sync.manageArtifact, {
@@ -140,7 +145,113 @@ test('legacy inline HTML rows without visibility remain public on read and when 
   });
   assert.equal(upgraded.changed, true);
   assert.equal(upgraded.visibility, 'public');
+  assert.equal(b.rows('artifactBodies').length, 0);
   assert.equal((await call(b.ctx, sync.hostedArtifact, { slug })).visibility, 'public');
+});
+
+function pageRoute(b: ReturnType<typeof memoryBackend>) {
+  type Route = { pathPrefix: string; method: string; handler(ctx: unknown, req: Request): Promise<Response> };
+  const route = (load('http').__default.routes as Route[]).find((r) => r.pathPrefix === '/a/' && r.method === 'GET')!;
+  const run = (fn: unknown, args: Record<string, unknown>) => {
+    const parts = String(fn).split('.');
+    return call(b.ctx, load(parts.at(-2)!)[parts.at(-1)!], args);
+  };
+  return { route, run };
+}
+
+test('Live page limits leave room for the reload after the last status poll', async () => {
+  const b = await setup();
+  const artifacts = load('artifacts');
+  const { route, run } = pageRoute(b);
+  const url = await call(b.ctx, artifacts.publish, { title: 'Open', html: '<p>Home</p>' });
+  const get = (suffix: string) => route.handler({ runQuery: run, runMutation: run }, new Request(url + suffix));
+  assert.equal((await get('/access-status')).status, 200);
+  const [counter] = b.componentRows('writeLimits');
+  assert.ok(counter);
+  assert.equal(counter.count, 1);
+  counter.count = artifacts.PAGE_GET_LIMITS.shared - 1;
+  assert.equal((await get('/access-status')).status, 200);
+  assert.equal((await get('/access-status')).status, 429);
+  assert.equal((await get('')).status, 200);
+  const pageCounter = b.componentRows('writeLimits')[1]!;
+  pageCounter.count = artifacts.PAGE_GET_LIMITS.shared;
+  for (const suffix of ['', '/card?v=0']) {
+    const response = await route.handler({ runMutation: run }, new Request(url + suffix));
+    assert.equal(response.status, 429);
+    assert.ok(Number(response.headers.get('retry-after')) > 0);
+  }
+  const slug = slugFromUrl(url)!;
+  const from = (source: string) => call(b.ctx, artifacts.admitPageGet, { slug, source, poll: false });
+  for (let i = 0; i < artifacts.PAGE_GET_LIMITS.source; i++) assert.equal(await from('192.0.2.1'), 0);
+  assert.ok(await from('192.0.2.1') > 0);
+  assert.equal(await from('192.0.2.2'), 0);
+});
+
+test('the one-time inline migration pauses GETs until the last batch is done', async () => {
+  const b = await setup();
+  const slug = '8'.repeat(32);
+  const html = '<p>Plan</p>'.padEnd(512 * 1024);
+  for (let i = 0; i < 10; i++) {
+    await b.ctx.db.insert('artifacts', { slug: i ? i.toString().padStart(32, '0') : slug, title: 'Plan', html });
+  }
+  const { route, run } = pageRoute(b);
+  const get = () => route.handler({ runQuery: run, runMutation: run }, new Request('https://site.example/a/' + slug));
+  const steps = load('stepping').STEPPING as string[];
+  steps.push('artifactBodies');
+  try {
+    assert.equal((await get()).status, 503);
+    assert.equal(b.bytesRead(), 0);
+    const migrate = () => call(b.ctx, load('migrations').run, { name: 'artifactBodies' });
+    assert.equal((await migrate()).done, false);
+    assert.equal((await get()).status, 503);
+    assert.equal((await migrate()).done, true);
+    assert.equal(b.rows('artifactBodies').length, 10);
+    assert.equal((await get()).status, 200);
+  } finally {
+    steps.pop();
+  }
+});
+
+test('private Live page gates and polling read only metadata, including after the inline backfill', async () => {
+  const b = await setup();
+  const artifacts = load('artifacts');
+  const migrations = load('migrations');
+  const html = '<h1>Trip</h1>'.padEnd(512 * 1024);
+  const oldSlug = '3'.repeat(32);
+  await b.ctx.db.insert('artifacts', { slug: oldSlug, title: 'Before', visibility: 'private', html });
+  const url = await call(b.ctx, artifacts.publish, { title: 'Now', visibility: 'private', html });
+  for (let i = 0; i < 2; i++) assert.deepEqual(await call(b.ctx, migrations.run, { name: 'artifactBodies' }), { done: true });
+  assert.equal(b.rows('artifactBodies').length, 2);
+  const { route, run } = pageRoute(b);
+  for (const slug of [oldSlug, slugFromUrl(url)!]) {
+    const get = async (suffix = '', ticket?: string) => {
+      b.resetReads();
+      return route.handler({ runQuery: run, runMutation: run }, new Request('https://site.example/a/' + slug + suffix, {
+        headers: ticket ? { cookie: 'tb_a=' + ticket } : {},
+      }));
+    };
+    assert.deepEqual(await (await get('/access-status')).json(), { ok: true, public: false });
+    assert.ok(b.bytesRead() < 4096);
+    assert.equal((await get('/card?v=0')).status, 404);
+    assert.ok(b.bytesRead() < 4096);
+    assert.doesNotMatch(await (await get()).text(), /parts.push\("/);
+    assert.ok(b.bytesRead() < 4096);
+    b.resetReads();
+    const { ticket } = await call(b.ctx, sync.issueArtifactView, { slug, token: TOKEN });
+    assert.ok(ticket);
+    assert.ok(b.bytesRead() < 4096);
+    const page = await get('', ticket);
+    assert.equal(page.status, 200);
+    assert.ok(b.bytesRead() >= html.length);
+    assert.match(await page.text(), /parts.push\("PGgxPlRyaXA8L2gx/);
+    await get('', ticket);
+    assert.ok(b.bytesRead() < 4096);
+  }
+  await call(b.ctx, artifacts.publish, { slug: oldSlug, title: 'Updated', html: '<p>new</p>', visibility: 'public' });
+  assert.equal(b.rows('artifactBodies').length, 2);
+  assert.equal((await call(b.ctx, artifacts.readPreview, { slug: oldSlug, version: 1 })).html, '<p>new</p>');
+  await call(b.ctx, artifacts.unpublish, { slug: oldSlug });
+  assert.equal(b.rows('artifactBodies').length, 1);
 });
 
 test('private artifact view tickets require a valid token, match one slug, and are single-use', async () => {
@@ -406,4 +517,232 @@ test('ConvexSync watches artifact access requests on owner key >= API 129 and pu
   );
 
   await cs.stop();
+});
+
+test('artifactsList gives the owner every page for the Live pages list, and never the page itself', async () => {
+  const b = await setup();
+  const mine = await call(b.ctx, sync.manageArtifact, {
+    key: OWNER,
+    source: SOURCE,
+    change: { action: 'sync', title: 'Phone sizes', storageId: b.file('html-v1', 2048), digest: DIGEST_A },
+  });
+  // A row from before visibility and sources: inline HTML, public, made by the CLI.
+  const legacyId = await b.ctx.db.insert('artifacts', { slug: 'c'.repeat(32), title: 'Old report', html: '<p>old</p>' });
+  await call(b.ctx, load('migrations').run, { name: 'artifactBodies' });
+  const rows = await call(b.ctx, sync.artifactsList, { key: OWNER });
+  assert.equal(rows.length, 2);
+  const row = rows.find((r: { title: string }) => r.title === 'Phone sizes');
+  assert.equal(row.url, mine.url);
+  assert.equal(row.visibility, 'private');
+  assert.equal(row.hasTables, false);
+  assert.equal(row.source, SOURCE);
+  assert.equal(row.bytes, 2048);
+  assert.equal(typeof row.updatedAt, 'number');
+  assert.deepEqual(
+    rows.find((r: { title: string }) => r.title === 'Old report'),
+    { url: `https://site.example/a/${'c'.repeat(32)}`, title: 'Old report', visibility: 'public', hasTables: false, updatedAt: (await b.ctx.db.get(legacyId))?._creationTime },
+  );
+  const slug = slugFromUrl(mine.url);
+  assert.deepEqual(await call(b.ctx, sync.artifactPreview, { key: OWNER, slug }), { download: 'https://files.example/html-v1' });
+  assert.deepEqual(await call(b.ctx, sync.artifactPreview, { key: OWNER, slug: 'c'.repeat(32) }), { html: '<p>old</p>' });
+  assert.equal(await call(b.ctx, sync.artifactPreview, { key: OWNER, slug: 'd'.repeat(32) }), null);
+  await assert.rejects(call(b.ctx, sync.artifactPreview, { key: 'someone-else', slug }));
+  assert.ok(!JSON.stringify(rows).includes('<p>old</p>'));
+  await assert.rejects(call(b.ctx, sync.artifactsList, { key: 'someone-else' }));
+});
+
+test('phone:livePages lists hosted pages newest first for a paired phone, and phone:livePage gives one with its guard', async () => {
+  const b = await setup();
+  const phone = load('phone');
+  const mine = await call(b.ctx, sync.manageArtifact, {
+    key: OWNER,
+    source: SOURCE,
+    change: { action: 'sync', title: 'Phone sizes', storageId: b.file('html-v1', 2048), digest: DIGEST_A },
+  });
+  await b.ctx.db.insert('artifacts', { slug: 'c'.repeat(32), title: 'Old report', html: '<p>old</p>', updatedAt: 5 });
+  await call(b.ctx, load('migrations').run, { name: 'artifactBodies' });
+  const rows = await call(b.ctx, phone.livePages, { token: TOKEN });
+  assert.deepEqual(rows.map((r: { title: string }) => r.title), ['Phone sizes', 'Old report']);
+  assert.deepEqual(Object.keys(rows[0]).sort(), ['hasTables', 'title', 'updatedAt', 'url', 'visibility']);
+  assert.equal(rows[0].visibility, 'private');
+  assert.ok(!JSON.stringify(rows).includes('<p>old</p>'));
+  const file = await call(b.ctx, phone.livePage, { token: TOKEN, slug: slugFromUrl(mine.url) });
+  assert.equal(file.download, 'https://files.example/html-v1');
+  assert.match(file.guard, /RTCPeerConnection/);
+  assert.equal((await call(b.ctx, phone.livePage, { token: TOKEN, slug: 'c'.repeat(32) })).html, '<p>old</p>');
+  assert.equal(await call(b.ctx, phone.livePage, { token: TOKEN, slug: 'd'.repeat(32) }), null);
+  await assert.rejects(call(b.ctx, phone.livePages, { token: 'someone-else' }));
+  await assert.rejects(call(b.ctx, phone.livePage, { token: 'someone-else', slug: 'c'.repeat(32) }));
+});
+
+test('phone:livePages names the project the runner filed each page under, as it is titled now', async () => {
+  const b = await setup();
+  const phone = load('phone');
+  await call(b.ctx, sync.manageArtifact, { key: OWNER, source: SOURCE, change: { action: 'sync', title: 'Phone sizes', storageId: b.file('html-v1', 2048), digest: DIGEST_A } });
+  const head = await b.ctx.db.insert('projectHeads', { runnerId: 'mac1', id: 'p_app', title: 'App', createdBy: 'mike', archived: false, createdAt: '', updatedAt: '', threadCount: 1 });
+  const mac = await b.ctx.db.insert('runners', { runnerId: 'mac1', byOwner: true });
+  await b.ctx.db.insert('backendMarks', { name: 'projectHeads' });
+  const row = async () => (await call(b.ctx, phone.livePages, { token: TOKEN }))[0];
+  const file = (projectId: string | null, source = SOURCE) => call(b.ctx, sync.fileArtifacts, { key: OWNER, pages: [{ source, projectId }] });
+  const before = await row();
+  assert.ok(!('project' in before));
+  await file('p_app');
+  // The page isn't newer for it, and its project's id and path hash stay here.
+  assert.deepEqual(await row(), { ...before, project: 'App' });
+  await b.ctx.db.patch('projectHeads', head, { title: 'Phone app' });
+  assert.equal((await row()).project, 'Phone app');
+  assert.equal((await call(b.ctx, sync.artifactsList, { key: OWNER }))[0].projectId, 'p_app');
+  // A project of a runner that isn't the owner's isn't its name.
+  await b.ctx.db.patch('runners', mac, { byOwner: false });
+  assert.ok(!('project' in (await row())));
+  await b.ctx.db.patch('runners', mac, { byOwner: true });
+  // Saving the page again keeps it, and a project that has gone isn't named.
+  await call(b.ctx, sync.manageArtifact, { key: OWNER, source: SOURCE, change: { action: 'sync', title: 'Phone sizes', storageId: b.file('html-v2', 2048), digest: 'b'.repeat(64) } });
+  assert.equal((await row()).project, 'Phone app');
+  await file('p_gone');
+  assert.ok(!('project' in (await row())));
+  await file(null);
+  assert.ok(!('projectId' in (await call(b.ctx, sync.artifactsList, { key: OWNER }))[0]));
+  await file('p_app', 'e'.repeat(64));
+  await assert.rejects(file('p_app', 'not-a-hash'));
+  await assert.rejects(call(b.ctx, sync.fileArtifacts, { key: 'someone-else', pages: [] }));
+});
+
+test('ConvexSync lists hosted pages only from an owner backend of API 137, with links at the site the user opens', async () => {
+  const make = (apiVersion: number, key = OWNER) => {
+    const h = makeHarness();
+    const asked: string[] = [];
+    const cs = new ConvexSync({
+      config: { enabled: true, url: 'https://test.convex.cloud', runnerId: 'mac1', name: 'Mac' },
+      key,
+      version: '0.1.0',
+      startedAt: '2026-12-11T00:00:00Z',
+      home: tmpDir('artifact-list-sync'),
+      download: async (url) => {
+        assert.equal(url, 'https://files.example/preview');
+        return Buffer.from('<p>Stored page</p>');
+      },
+      runner: {
+        onNotification: (fn) => h.runner.onNotification(fn),
+        list: (inc) => h.runner.list(inc),
+        get: (id) => h.runner.get(id),
+        events: (id, o) => h.runner.events(id, o),
+      },
+      clock: h.clock,
+      log: nullLogger,
+      publish: () => {},
+      post: async (_kind, fn, args) => {
+        asked.push(fn);
+        if (fn === 'sync:heartbeat') return { apiVersion };
+        if (fn === 'sync:artifactPreview') return args.slug === 'a'.repeat(32) ? { html: '<h1>RSVP</h1>' } : { download: 'https://files.example/preview' };
+        if (fn === 'sync:artifactsList') return [{ url: `https://test.convex.site/a/${'a'.repeat(32)}`, title: 'RSVP', visibility: 'public', hasTables: true, source: SOURCE }];
+        return null;
+      },
+    });
+    return { cs, asked };
+  };
+  const now = make(BACKEND_API_VERSION);
+  // Before the backend has answered there is nothing to go by.
+  assert.equal(await now.cs.artifactsList(), undefined);
+  now.cs.start();
+  await tick();
+  await tick();
+  const rows = await now.cs.artifactsList();
+  assert.equal(rows?.length, 1);
+  assert.equal(rows?.[0].source, SOURCE);
+  assert.match(rows?.[0].url ?? '', /\/a\/a{32}$/);
+  assert.ok(rows);
+  assert.deepEqual(await now.cs.fetchArtifactPreview(rows[0].url), { html: '<h1>RSVP</h1>' });
+  assert.equal(await now.cs.fileArtifacts([{ source: SOURCE, projectId: 'p1' }]), true);
+  assert.deepEqual(await now.cs.fetchArtifactPreview(`https://test.convex.site/a/${'b'.repeat(32)}`), { html: '<p>Stored page</p>' });
+  await assert.rejects(now.cs.fetchArtifactPreview('https://example.org/other'), /page link/);
+  now.cs.stop();
+
+  const listOnly = make(139);
+  listOnly.cs.start();
+  await tick();
+  await tick();
+  assert.equal((await listOnly.cs.artifactsList())?.length, 1);
+  assert.equal(await listOnly.cs.fileArtifacts([{ source: SOURCE, projectId: 'p1' }]), false);
+  assert.ok(!listOnly.asked.includes('sync:fileArtifacts'));
+  await assert.rejects(listOnly.cs.fetchArtifactPreview(rows[0].url), /Update/);
+  assert.ok(!listOnly.asked.includes('sync:artifactPreview'));
+  listOnly.cs.stop();
+
+  const old = make(ARTIFACT_LIST_API_VERSION - 1);
+  old.cs.start();
+  await tick();
+  await tick();
+  assert.equal(await old.cs.artifactsList(), undefined);
+  assert.ok(!old.asked.includes('sync:artifactsList'));
+  await assert.rejects(old.cs.fetchArtifactPreview(rows[0].url), /Update/);
+  assert.ok(!old.asked.includes('sync:artifactPreview'));
+  old.cs.stop();
+});
+
+test('only a currently public Live page serves its preview, including cached and in-flight images', async () => {
+  const b = await setup();
+  const { route, run } = pageRoute(b);
+  const change = (params: object) => call(b.ctx, sync.manageArtifact, { key: OWNER, source: SOURCE, change: params });
+  const html = '<title>Picnic &amp; lunch</title><meta name="description" content="&quot;&gt;&lt;script&gt;">';
+  const storageId = b.file('picnic', html.length);
+  const { url } = await change({ action: 'sync', title: 'index', storageId, digest: DIGEST_A });
+  let renders = 0;
+  let duringRender = async () => {};
+  const get = (href: string) => route.handler({
+    storage: { get: async (id: string) => id === storageId ? new Blob([html]) : null },
+    runQuery: run,
+    runMutation: run,
+    runAction: async (_fn: unknown, args: Record<string, unknown>) => {
+      assert.deepEqual(args, { title: 'Picnic & lunch', description: '"><script>' });
+      renders++;
+      await duringRender();
+      return new Uint8Array([1, 2, 3]).buffer;
+    },
+  }, new Request(href));
+  const share = (visibility: string) => change({ action: 'setVisibility', visibility, expected: url });
+  const image = (page: string) => {
+    const link = page.match(/property="og:image" content="([^"]+)"/)?.[1];
+    assert.ok(link?.startsWith(url + '/card?v='));
+    return link!;
+  };
+  assert.doesNotMatch(await (await get(url)).text(), /og:|twitter:|Picnic/);
+  await share('public');
+  const page = await (await get(url + '?owner=0')).text();
+  assert.match(page, /property="og:title" content="Picnic &amp; lunch"/);
+  assert.match(page, /property="og:description" content="&quot;&gt;&lt;script&gt;"/);
+  assert.match(page, /name="twitter:card" content="summary_large_image"/);
+  assert.ok(page.includes('property="og:url" content="' + url + '"'));
+  assert.match(page, /property="og:image:type" content="image\/png"/);
+  const link = image(page);
+  const oldLink = link.replace('/card?', '/card.png?');
+  const redirect = await get(oldLink);
+  assert.equal(redirect.status, 302);
+  assert.equal(new URL(redirect.headers.get('Location')!, oldLink).href, link);
+  const response = await get(link);
+  assert.equal(response.headers.get('Content-Type'), 'image/png');
+  assert.match(response.headers.get('Cache-Control')!, /no-store/);
+  assert.deepEqual(new Uint8Array(await (await get(link)).arrayBuffer()), new Uint8Array([1, 2, 3]));
+  assert.equal(renders, 1);
+  await share('private');
+  assert.equal((await get(link)).status, 404);
+  assert.equal((await get(oldLink)).status, 404);
+  assert.equal(b.rows('artifactCards').length, 0);
+  await share('public');
+  const next = image(await (await get(url)).text());
+  assert.notEqual(next, link);
+  assert.equal((await get(link)).status, 404);
+  duringRender = () => share('private');
+  assert.equal((await get(next)).status, 404);
+  assert.equal(b.rows('artifactCards').length, 0);
+  await share('public');
+  duringRender = async () => {};
+  const again = image(await (await get(url)).text());
+  assert.equal((await get(again)).status, 200);
+  await change({ action: 'sync', title: 'index', html: '<h1>Revised</h1>', expected: url });
+  assert.equal((await get(again)).status, 404);
+  assert.equal(b.rows('artifactCards').length, 0);
+  assert.match(await (await get(url)).text(), /property="og:title" content="Revised"/);
+  await change({ action: 'unpublish', expected: url });
+  assert.equal((await get(again)).status, 404);
 });

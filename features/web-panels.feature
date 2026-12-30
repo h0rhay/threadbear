@@ -40,6 +40,31 @@ Feature: Web pages in a thread's panels
     When I press Escape
     Then the panel shows the page "Panel home"
 
+  @panel.web @tour.intros @web-runtime
+  Scenario: A page's intro card comes up over the panel's page, not behind it
+    Given the web runtime is installed
+    And the pages' intros are on
+    When I open the thread "Add dark mode to the dashboard"
+    And the thread's url panel shows the page server
+    And I show the "mock.page" section of the pane
+    Then the panel shows the page "Panel home"
+    When I switch to the Scheduled view
+    Then the tour shows "Scheduled" as a single card
+    And the panel's page is out of sight under the card
+    When I go on in the tour
+    Then the panel shows the page "Panel home"
+
+  # On 28 Dec Google's sign-in, offered them, asked for a passkey, and Chromium
+  # looking for a phone over Bluetooth ended the app.
+  @panel.web @web-runtime
+  Scenario: A panel's page isn't offered passkeys or this machine's hardware
+    Given the web runtime is installed
+    When I open the thread "Add dark mode to the dashboard"
+    And the thread's url panel shows the page server
+    And I show the "mock.page" section of the pane
+    Then the panel shows the page "Panel home"
+    And the page isn't offered passkeys, Bluetooth, USB, HID or serial devices
+
   # Chromium sizes the layer it draws a page in by adding each change of the
   # view's size to what it had, so half points left over built up: on 16 Nov
   # Mike's YouTube panel was drawn 12 points or more above where its clicks
@@ -84,7 +109,8 @@ Feature: Web pages in a thread's panels
     Then the panel shows the page "Panel home"
     When I press the control "Pin notes on the page for the agent"
     And I pin the note "Make this bigger" on the panel page's "#next"
-    And I press the control "Send these notes to the message box"
+    Then a note pinned at the right edge of the panel's page is all on it
+    When I press the control "Send these notes to the message box"
     Then the message box has a picture and '1. ' and 'pages": Make this bigger'
     And the panel's bar has "Pin notes on the page for the agent"
 
@@ -190,7 +216,7 @@ Feature: Web pages in a thread's panels
     When I click the panel page's button "#many"
     Then only the first of them went to the browser
     # Its last try, a timer's change of location, did run: with no click
-    # behind it, it loads in a patch's panel, as a sign-in's would.
+    # behind it, it loads in a thread's panel, as a sign-in's would.
     And the panel shows the page "Video"
 
   # A new window first is another matter: Chromium uses up a click's
@@ -261,6 +287,20 @@ Feature: Web pages in a thread's panels
     When the panel's page has the keyboard
     And I press ⌘A
     Then the page's own text is selected
+
+  # A press in a page goes to the page's own view, so the dock never hears it.
+  @panel.web @dock.closepanel @web-runtime
+  Scenario: ⌘W in a page that has the keyboard closes its panel
+    Given the web runtime is installed
+    When I open the thread "Add dark mode to the dashboard"
+    And the thread's url panel shows the page server
+    And I show the "mock.page" section of the pane
+    Then the panel shows the page "Panel home"
+    When the panel's page has the keyboard
+    And I press "w" with "cmd"
+    Then the panel's page is out of sight and its sound is off
+    And the app has the keyboard
+    And the open thread is "Add dark mode to the dashboard"
 
   # GPUI draws its caret where its own focus is, but AppKit gives letters to
   # whichever view has the window's keyboard, and GPUI's view never took it
@@ -396,6 +436,29 @@ Feature: Web pages in a thread's panels
     When I press the control "Open busy-bear-456 in browser"
     Then "https://dashboard.convex.dev/d/busy-bear-456" opened in the browser
 
+  # Mike's Threadbear folder was on a local deployment (11 Dec 2026): the
+  # panel loaded Convex's own dashboard, whose sign-in went to Chrome and
+  # failed there.
+  @panel.convex @web-runtime
+  Scenario: A project on a local deployment gets its dashboard with a key too, beside its cloud ones
+    Given the web runtime is installed
+    When I open the thread "Add dark mode to the dashboard"
+    And the thread has the Convex panel for a local deployment, with a deploy key
+    And I show the "convex.dashboard" section of the pane
+    Then the Convex panel is for the project "walkies", showing "Local · local-alex-walkies"
+    And the Convex panel's menu offers "Local · local-alex-walkies | Development · happy-otter-123 | Production · busy-bear-456"
+    And the panel shows the page "Credentials for local-alex-walkies with a key"
+    And the panel's page may reach this Mac
+    # Its key is the Convex CLI's own, so there's none to make; Reload asks
+    # the runner again, which looks at whether it's still running.
+    And the panel's bar has no "Make a new deploy key for local-alex-walkies, if the old one was revoked"
+    When I press the control "Reload panel"
+    Then the runner was asked for a new deploy key for "local-alex-walkies"
+    And the panel shows the page "Credentials for local-alex-walkies with a key"
+    When I choose the deployment "happy-otter-123" in the Convex panel
+    Then the panel shows the page "Credentials for happy-otter-123 with a key"
+    And the panel's page can't reach this Mac
+
   @panel.convex @web-runtime
   Scenario: Signed out of Convex, the panel signs the runner in and then shows the dashboard
     Given the web runtime is installed
@@ -407,3 +470,15 @@ Feature: Web pages in a thread's panels
     Then Convex's sign-in page opened in the browser
     And the Convex panel waits for the sign-in with the code "MOCK-1234"
     And the panel shows the page "Credentials for happy-otter-123 with a key"
+
+  @panel.web @web-runtime
+  Scenario: A web link in Highlights draws a live page until I go back
+    Given the web runtime is installed
+    When I open the thread "Morning brief"
+    And the agent pins the page server as "Local preview"
+    And I choose "Open in Panel" from the menu of the highlight "Local preview"
+    Then the linked page is showing "Panel home"
+    And nothing was opened in the browser
+    When I press Back in the pane
+    Then the pane shows Highlights
+    And the linked page "Panel home" is closed

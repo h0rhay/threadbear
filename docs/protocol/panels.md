@@ -5,7 +5,7 @@ Part of the runner protocol. [docs/protocol.md](../protocol.md) has the rules fo
 ## Highlights
 
 The Mac app's right-hand rail (like VS Code's secondary side bar) has a
-button per panel, Patches at its foot, and Highlights at its head: what a
+button per panel, Setup and hooks at its foot, and Highlights at its head: what a
 thread has made, shared and pinned for Mike, so it doesn't scroll away
 with the transcript.
 
@@ -15,7 +15,8 @@ type Highlight = {
   id: string            // "<kind>:<path, url or sha>"
   kind: HighlightKind
   title: string         // the file's name, a link's text (else host and
-                        // path), "owner/repo#12", a commit's first line
+                        // path), "owner/repo#12", a commit's first line.
+                        // Never GitHub's title for a PR (see Pull requests)
   url?: string          // link, pr
   path?: string         // file: absolute
   how: "pinned" | "written" | "opened" | "mentioned" | "created" | "committed"
@@ -111,27 +112,30 @@ sent as `brief`. No extra model call: it's the same look.
 ### Worktrees
 
 A repo can ask for each new thread to get a git worktree of its own
-(docs/thread-worktrees.md has the why and the details). A patch file's
-default export says so, beside its actions:
+(docs/thread-worktrees.md has the why and the details). Its
+`.threadbear/worktree.json` says so:
 
-```ts
-export default {
-  worktree: {
-    setup: "./scripts/setup.sh",    // run in the new worktree before the first turn; optional
-                                    // (one script and plain words: see "Trusting a repo's patches")
-    check: "./check.sh --quick",    // run by `tb land` before main moves; optional
-    teardown: "./scripts/teardown.sh", // run in the worktree's root when the thread is archived
-                                    // or deleted, before the cleanup; optional (as setup)
-    keep: [".build"],               // folders inside the repo (relative, no ..) kept between threads, so a
-                                    // build cache survives; optional (see below)
-  },
+```json
+{
+  "setup": "./scripts/setup.sh",
+  "check": "./check.sh --quick",
+  "teardown": "./scripts/teardown.sh",
+  "keep": [".build"]
 }
 ```
 
-The first patch in the thread's own folder chain with a `worktree` wins;
-`~/.threadbear/patches/` and project folders never count. The repo is the
+- `setup` runs in the new worktree before the first turn; optional (one script
+  and plain words: see "Trusting a repo's worktree setup").
+- `check` is run by `tb land` before main moves; optional.
+- `teardown` runs in the worktree's root when the thread is archived or deleted,
+  before the cleanup; optional (as setup).
+- `keep` is folders inside the repo (relative, no `..`) kept between threads, so a
+  build cache survives; optional (see below).
+
+The nearest one in the thread's own folder chain wins; one in the home folder
+and project folders' never count. The repo is the
 git toplevel of the folder holding `.threadbear/`, and its main checkout
-is the one with `main` checked out. A malformed `worktree` (not an object,
+is the one with `main` checked out. A malformed one (not an object,
 a `setup`, `check` or `teardown` that isn't a command, or a `keep` that isn't a non-empty list of relative folders inside the repo) is the file's `error`.
 
 A new thread in such a repo (from `threads.create`, `create_thread` or a
@@ -140,7 +144,8 @@ schedule, unless `worktree: false`) gets, before its first turn starts:
 the main checkout (`<id8>` is the thread id's first 8 characters; with `keep`, a spare is reused or a new `<repo>-threads/slot-<n>` is made, which outlives the thread, as docs/thread-worktrees.md says), a `cwd`
 in the same subfolder of it, `setup` run in its root (an `action.run` with
 `trigger: "worktree.setup"`, under the first turn; a failure is shown and
-the turn goes on), and a few lines in the agent's appended system prompt
+the turn goes on; on Windows its agent is asked to run it instead, see
+"Trusting a repo's worktree setup"), and a few lines in the agent's appended system prompt
 saying where it is and that `tb land` puts it on main. If the worktree
 can't be made (a leftover folder or branch of that name, no checkout on
 `main`), a `system.note` says why and the thread starts in the folder
@@ -149,7 +154,7 @@ asked for. The summary carries `worktree` from then on.
 `tb land` rebases first (refusing straight away on a conflict), then takes
 an OS lock at `threadbear-land.lock` in the repo's common git directory,
 rebases again on the main it finds, and holds the lock through the check
-and fast-forward. The CLI reads the patch's check after rebasing.
+and fast-forward. The CLI reads worktree.json's check after rebasing.
 Other landings of that repo wait, even from
 other CLI processes; exiting releases it. Those waiting are queued in
 `threadbear-land-queue/` there, and the next holder checks them all
@@ -157,7 +162,7 @@ together with its own and lands them at once (docs/thread-worktrees.md,
 "Landing together"). A failed grouped check prints its exit code and the
 last 40 lines of output (up to 8,000 characters) before retrying smaller
 groups; it only refuses an individual landing if that landing's own check
-fails. A patch load error,
+fails. A worktree.json that can't be used,
 or a check that changes the branch or leaves changed or untracked files,
 stops the landing.
 The Land command action has an hour for its wait and check, rather than
@@ -190,8 +195,8 @@ worktree whose branch is on main
 (or has nothing of its own) is removed with its branch; otherwise both stay,
 with a `system.note` saying how to land or drop them. A thread whose
 worktree was removed gets a fresh one with its next message, made from main
-as a new thread's is (same branch name, the patch's setup run), with a note;
-only if none can be made (no patch asks for one, or making it fails, which
+as a new thread's is (same branch name, its setup run), with a note;
+only if none can be made (no worktree.json asks for one, or making it fails, which
 is said) does it carry on in the main checkout. One whose
 worktree stayed carries on in it, and its next turn says (to Mike and the
 agent) that the teardown ran, so what setup made may be gone.
@@ -204,12 +209,13 @@ panel rather than a file or a link (those are `pin` with `show`). It opens
 the panel, or brings it to the front wherever Mike put it. It never moves
 or resizes a panel that's open: Mike's layout is his.
 
-`panel` is `highlights`, `browser` (`threadbear.browser`) or `patches` (the thread's own; Patches only when
-it has patches), one of the thread's `panels` by id or title (any case),
-or `usage`, `updates` or `connectors` (the app's Usage, Updates and
-Connectors panels). `reload: true` loads a
+`panel` is `highlights`, `browser` (`threadbear.browser`) or `patches` (Setup and hooks, only when
+the thread's folder has either), one of the thread's `panels` by id or title (any case),
+or `usage`, `updates` or `connectors` (the app's Usage and Updates
+panels, and Settings > Connectors, which was a panel until 11 Dec 2026).
+`reload: true` loads a
 web panel's page afresh as it's shown, for an agent that has just changed
-it (a patch's page served from its folder, say). `where`
+it (a page served from its folder, say). `where`
 says where a closed one opens: `tab` (a tab beside the thread, which
 closes again when the main panel moves on, as a review's does), `left`,
 `right`, `top` or `bottom` (along that side of the window), or `window`
@@ -221,7 +227,7 @@ ignores `where`.
 ```ts
 type PanelRequest = {
   id: string            // the request's own id
-  panel: string         // "highlights", "patches", "usage", "updates", "connectors", or one of the thread's panels' ids
+  panel: string         // "highlights", "patches" (Setup and hooks), "usage", "updates", "connectors", or one of the thread's panels' ids
   title: string         // the panel's name: "Highlights", "Convex"
   where?: "tab" | "left" | "right" | "top" | "bottom" | "window"
   highlight?: string    // pin with show: the pin to open (panel is "highlights")
@@ -274,15 +280,18 @@ message, so a later return to the thread still shows the handoff.
 
 The desktop app's Browser panel (`desktop/gpui/src/agent_browser.rs`) uses BrowserBear's existing private Unix socket
 (`~/Library/Application Support/BrowserBear/browserbear.sock`). It lists the
-pages a thread is using, each with a still and a Show window button. It doesn't
-stream pages or send input to them (since 8 Nov 2026): the page is used in its
-own real window, in the agents' browser (Helium) or in one of the user's Chrome
-profiles.
+pages a thread is using, each with a still and, when the page has a window, a
+Show window button. It doesn't stream pages or send input to them (since 8 Nov
+2026): the page is used in its own real window, in one of the user's Chrome
+profiles or in the agents' browser (Helium) when that has windows.
 
 - `panelState` reports connected Chrome profiles and the pages in them that
   ordinary BrowserBear commands associated with threads. Pages in the agents'
   browser come from `agent/tabs.json` in BrowserBear's folder, which also names
   the browser (`browser`).
+- A page with `windowless: true` has no window to bring forward (the agents'
+  browser runs without any unless `browserbear agent-window on`), so its row has
+  no Show window. False or missing, as from an older BrowserBear, keeps it.
 - `{cmd:"panelStill",thread,args:{tab,profile,width}}` returns
   `{data,at}`: a small base64 JPEG of the page, or `data: null` when there's
   none just now. BrowserBear refreshes it at most every 3 s in the agents'
@@ -307,9 +316,13 @@ than in the browser. Un-moved PR panels follow their thread (closing on
 switch and returning with the thread); dragging one to another group or a
 window of its own keeps it open across threads. The runner reads it with
 the gh CLI (`runner/src/github-pr.ts`), signed in as whoever `gh auth` is
-on this Mac: `github.pr` runs `gh pr view`, `gh pr diff` and `gh repo view`
-with `-R owner/repo` from the temp folder, never inside a checkout, so no
-repo's git config or hooks run.
+on this Mac: `github.pr` runs `gh pr view` and `gh pr diff` with `-R
+owner/repo`, and one `gh api graphql` (owner, repo and number passed as
+variables) for the repo's merge settings and who wrote each comment and
+review (avatar, and whether it's a bot), all from the temp folder, never
+inside a checkout, so no repo's git config or hooks run. If that GraphQL
+read fails, the PR still shows, with no merge methods (so no Merge) and no
+`bot` or `avatar` on its activity.
 
 ```ts
 type PrView = {
@@ -323,13 +336,72 @@ type PrView = {
   canMerge: boolean;       // gh's account has write access and it's open
   mergeMethods: ('rebase' | 'squash' | 'merge')[];   // what the repo allows
   checks: { name: string; state: 'passed' | 'failed' | 'running' | 'pending' | 'skipped'; url?: string; seconds?: number }[];  // failed first
-  activity: { kind: 'comment' | 'review'; author, body, at: string; review?: 'approved' | 'changes' | 'commented' }[];  // oldest first
+  activity: { kind: 'comment' | 'review' | 'line'; author, body, at: string; review?: 'approved' | 'changes' | 'commented';
+              bot?: boolean;     // written by a GitHub App or bot account
+              avatar?: string;   // the author's avatars.githubusercontent.com picture
+              id?: string;       // GitHub's node id, for an edit or a reaction
+              url?: string;      // the entry's own address
+              mine?: boolean;    // gh's account wrote it
+              reactions?: { content: 'THUMBS_UP' | 'THUMBS_DOWN' | 'LAUGH' | 'HOORAY' | 'CONFUSED' | 'HEART' | 'ROCKET' | 'EYES'; count: number; mine: boolean }[];
+              code?: PrCode;       // where on the code a 'line' entry is
+              replies?: Activity[]; // said under a 'line' entry, oldest first (no code or replies of their own)
+            }[];  // oldest first
   files: { path: string; from?: string; additions, deletions: number; hunks: Hunk[]; binary?: boolean }[];
   filesError?: string;     // the diff couldn't be read
   filesCut?: number;       // lines left out past 20,000
   filesLater?: boolean;    // asked for with files: false
+  attach?: boolean;        // gh is 2.99.0 or later, so a comment can take pictures
+  linesError?: string;     // some or all of the comments on code couldn't be read, or came too late
+  linesCut?: number;       // threads on code left out, past the newest 100
+};
+type PrCode = {
+  thread: string;          // GitHub's node id for the thread, for reply and resolve
+  path: string; line?: number; startLine?: number;  // no line: about the whole file
+  outdated?, resolved?: boolean;
+  canReply, canResolve: boolean;   // canResolve: may resolve it, or open it again
+  hunk?: Hunk;             // the lines it's about, or the 4 up to its one line
+  more?: number;           // replies past the first 100
 };
 ```
+
+`bot` and `avatar` are joined onto each entry by its author's login, so
+both are missing for a login the GraphQL read didn't see (its last and
+first 100 comments and reviews). An app reading an older runner, with
+neither, draws every entry as a person's, with a letter for the picture.
+The app fetches an `avatar` only where it fetches a PR's own pictures
+(`pr_pictures.rs`).
+
+`url`, `mine` and `reactions` are joined by the entry's `id`. An app reading
+an older runner has none of them, nor `attach`, and leaves out what needs
+them (Copy link, Edit, reactions, pictures).
+
+A comment on a line of code (GitHub's review threads) is one entry of kind
+`line`, from a GraphQL read of its own (`runner/src/pr-line-comments.ts`), at
+the time its first comment was published. Comments in a review nobody's
+submitted are left out. An older app draws one as an ordinary comment, without
+its code or replies.
+
+`github.prAct` does one thing to the PR and answers `{}`:
+
+| `action` | With | Does |
+| --- | --- | --- |
+| `merge` | `method` | Merges it |
+| `close`, `reopen`, `ready` | | As named |
+| `comment` | `body`, `images?` | Comments. `images` are paths `media.import` answered with; any other file is refused. `gh pr comment --attach` uploads them, under plain names. `body` may be empty with pictures |
+| `approve`, `requestChanges` | `body` | Reviews it, without pictures |
+| `reply` | `thread`, `body` | Replies on a line of code, without pictures. Answers `{ pending: true }` when gh's account has a review begun on GitHub, as GitHub puts the reply in that until it's submitted |
+| `resolve` | `thread`, `on` | Resolves a comment on code, or opens it again with `on: false` |
+| `edit` | `id`, `body` | Changes a comment, a review or a comment on code |
+| `react` | `id`, `content`, `on` | Adds a reaction, or takes it off with `on: false` |
+
+`github.prDraft` (`{ url, text?, replyTo?, threadId? }`) writes a comment for
+the user to edit and answers `{ text, read: 'thread' | 'pr', note? }`. It
+posts nothing. `text` is what's in the box, which steers it; `replyTo` is an
+entry's or a reply's `id`, or the last comment by someone else without one; `threadId` is
+the thread it may read as well as the PR. That's the thread's last messages
+and replies, never its tools, and never a thread in a private folder (`note`
+says so). It can take 90 seconds. `~/.threadbear/pr-reply.md`, when it's
+there, says how the user writes (`runner/src/pr-draft.ts`).
 
 A big PR's diff is the slowest read (two seconds for 600 KB), so the app
 asks `github.pr` with `files: false` and `github.prFiles` together, and
@@ -337,10 +409,27 @@ shows the PR while its files are on their way. A runner older than that
 ignores `files` and answers `github.prFiles` with `-32601`, and the app
 keeps the files the first answer brought.
 
-`github.prStates` gives the coloured state of each PR link in a transcript,
-one `gh pr list` per repo (its latest 300), kept a minute; `github.prAct`
-forgets that repo's states so the icons catch up. `github.repoPrs` lists a
-project's open (or all) pull requests across the GitHub repos resolved from
+`github.prStates` gives the state and title of each PR link in a transcript, for its pill or mark,
+one `gh pr list` per repo (its latest 300), kept a minute, and where that list
+is full one `gh api graphql` call for the older PRs asked about (up to 40);
+`github.prAct` forgets that repo's states so the icons catch up. A PR it can't
+read (no `gh`, signed out, offline, someone else's private repo) is left out
+of the answer, which isn't an error, and the app asks about it again after 10
+minutes at the soonest. Every PR title the runner reads is somebody else's
+text, so it's sent as one line of at most 256 characters with no control,
+zero-width or direction-changing ones, and shown as plain text.
+
+A link to a PR whose own title only says which PR it is (`owner/repo#84`,
+"PR #84", its address, or `github.com`, which a project's link added without a
+title gets) is shown with GitHub's title from that same answer: a pinned `pr`
+highlight, with `owner/repo#84` where its address was, and a project's link.
+The app does this as it draws. The highlight and the project keep the title
+they have, so a title changed meanwhile is never overwritten, and an agent, a
+tool or the librarian reading them never gets GitHub's words as the user's.
+No other link's page is read for a title. The phones and the website show
+neither Highlights nor a project's links.
+
+`github.repoPrs` lists a project's open (or all) pull requests across the GitHub repos resolved from
 its folders (through `safe-git.ts`'s `untrustedGitRunSync`, never executing
 repo hooks, and `gh pr list -R owner/repo` from the temp folder), cached 45
 seconds per repo and cleared on `github.prAct`; clicking one opens the normal
@@ -355,8 +444,10 @@ app asks `github.prStatus` for them: one `gh api graphql` call for up to 40 PRs,
 each answer kept 30 seconds (`PrStatus`: `title`, `state`, `ci`, `review`,
 `mergeable`, `unresolved`, `updatedAt`). Each open PR row has an auto-fix wand
 (`prWatch.set`, `prWatch.list`, kept in `pr-watch.json`). While any PR is
-watched, the runner checks GitHub every minute and sends the thread a message
-for new problems (conflict, failing CI, unresolved review threads, changes
+watched, the runner checks GitHub for the ones due a look (a minute apart for
+a PR's first quiet hour, 5 minutes up to a day, 15 up to a week, hourly
+after; quiet is since it last changed on GitHub, its wand went on or a
+message was sent for it) and sends the thread a message for new problems (conflict, failing CI, unresolved review threads, changes
 requested, or new non-bot reviews/comments), asks whether to merge once
 approved, and snoozes for a day while all watched PRs wait for review. The
 message has the thread fix what's obvious and ask about the rest. An archived
@@ -370,6 +461,23 @@ stays with it. An `auto` watch leaves out review threads, reviews and comments
 whose author can't push to the repo (`authorAssociation` other than `OWNER`,
 `MEMBER` or `COLLABORATOR`, and not a bot or you), and never snoozes its
 thread. With the setting off, the next look drops the `auto` watches.
+
+An `auto` watch is only kept in a repo whose owner is the login `gh` is signed
+in as, or one `Settings.prAutoFixAlso` names, and never in one
+`Settings.prAutoFixNever` names (an owner, `owner/repo`, or `*`; `owner/*`
+is the owner). A PR opened where the login of the last look, or
+`prAutoFixAlso`, says it may be is watched at once; anywhere else `gh` is
+asked who it is first, and the PR is watched only if that makes the repo its
+own (so not at all when `gh` can't say). Every look re-checks the watches
+against the login and both lists before anything is sent, so a change to
+either, or `gh auth switch`, takes effect at the next look. An `auto` watch
+is also let go once its PR has been quiet for 30 days, or GitHub has left
+it out three looks running with nothing known to have happened on it for
+that long (a repo deleted). A wand turned on by hand is kept
+in any repo, for as long as the PR is open, and clicking the wand of an
+`auto` watch on makes it one. A thread's watched PRs are looked at together,
+at the pace of its least quiet one. In a hand-edited `runner.json` an entry
+of either list that isn't an owner or a repo is ignored, the rest kept.
 
 ## Connectors
 
@@ -427,7 +535,7 @@ connectUrl? }`, and unknown fields are ignored. A service with no
 `connectUrl` of its own gets `<base>/admin/connect/<id>`. A relative one
 is made absolute against the base; anything but http(s) is dropped.
 
-The app's Connectors panel lists the services with their state and a
+The app's Settings > Connectors lists the services with their state and a
 Connect button (Reconnect for one in `error`) that opens `connectUrl` in
 the browser. Its icon in the activity bar gets the accent dot while a
 service is `signed_out` (only Mike can fix that), and a grey dot while the
@@ -464,3 +572,105 @@ is refused once that turn, with an error result that starts `Not ended
 yet: this turn ran into`, names each service and its page, and asks for
 an ask with that page as a link if the work needs it. Called again, it's
 taken as it is. Nothing new reaches the app: the ask is an ordinary one.
+
+### Shared MCP connections
+
+Desktop-only `connectors.shared` returns `state` (available, starting, running,
+remote, unavailable, error), optional `origin`, `managed` or `error`, `offered`, `services`
+(id, title, enabled, state, message?, tools?, setup?) and `matches` (id, service,
+provider, action, evidence, applied). Older runners return method-not-found.
+`connectors.status` still covers a separate gateway. `connectors.configure`
+returns fresh status for `action` dismiss, enable/disable/open with a service
+`id`, apply/undo with a match `id`, or reload. Owner-only reload applies the
+on-disk settings without restarting the runner. It takes no path or credentials,
+waits up to 30 s for local calls to finish, and refuses if any are still
+running then or remote connector sessions are active. Long polls (Gmail's
+`wait_for_mail` with a `historyId`) don't hold it up: it ends them early, each
+answering as if its wait ran out. Open starts sign-in on the host.
+Changes affect new sessions.
+
+`setup: "agent"` marks a built-in service that only works through an app the
+user makes for themselves (Slack) and has no keys for it yet. Enable refuses
+it. `connectors.configure` `action: "setup"` with its `id` starts a thread
+that walks the user through making the app, and returns status plus
+`threadId` and `thread` (a thread summary) for the app to open. The thread
+saves the app's keys with `connectors.saveClient` (`id`, `clientIdFile` or
+`clientId`, `secretFile`): the files are `ask_secret` answers that thread
+asked for, the only files it reads (by name in the answers folder), and are
+deleted once saved. A client ID must look like the service's own (Slack's
+digits, a dot, digits), so a secret can't pass as one. It writes
+`secrets/clients/<id>.json`, adds the service and returns `id`, `state` and
+`opened`. Auto and Full threads may call it, only the thread `setup` last
+started for that service (kept in `choices.json` as `setups`, until its
+save succeeds), and only while nobody has signed in to that service; their user then clicks Connect, as a thread
+never opens the sign-in (that hands the browser a connector admin session).
+The app, or `tb` outside a thread, may also pass `clientSecret`, opens the
+sign-in, and may replace a signed-in service's app, which signs it out.
+Only a catalog entry for the service's own server (Slack's
+`https://mcp.slack.com/mcp`) takes keys. `connectors.serviceStatus` (`id`) returns that
+service's `id`, `state` and `message?`, for any thread. A client that doesn't
+know `setup` shows the row with Add, which then says to set it up first. Local held calls use thread approval cards.
+
+Only the connector agent that uploaded a file through `POST /uploads` can
+attach it in Gmail. The host passes the authenticated agent ID to the built-in
+Google helper on each call. A missing or different owner gives the same
+response as an expired upload. A thread can reuse its own file until expiry.
+
+On a Tailscale host the gateway checks that the client end of the loopback
+connection belongs to Tailscale Serve before accepting its login on
+`/admin`, `/admin/*` and `/oauth/*`. An unknown peer gets a 403.
+The public host, login allowlist and form checks still apply. The local
+mode sign-in code and cookie work as before.
+
+On hosts with provider limits,
+each session gets only services allowed for its provider and its runner.
+Clients with `sendProvider` set include the provider ID in the signed `tb1`
+claim. Omit it for older hosts. Missing or unlisted providers get no services
+on a restricted host. See [setup](../shared-connectors.md).
+
+A managed host keeps Add and Remove in its existing profile. Show each
+service once when its ID and host origin match the gateway monitor.
+A remote `connectors.shared` response lists enabled services for the enrolled
+runner. An older host may return only its origin. Remote `open` opens that
+service's sign-in page on the configured host. Add and Remove stay on the host.
+
+The private HTTPS host accepts signed POSTs at `/runner/connectors` for
+`status`. These use a separate signature over the whole request including
+its origin and expiry. MCP grants cannot sign them. The host checks
+enrollment on each request and lists only the services that runner may use.
+Older runners also send `pending` and `decide`, from when the host held
+calls for approval; the host answers those 401, which they read as nothing
+waiting.
+
+**The host's own tools.** Beside each service's tools (`<prefix>__<tool>`) a
+session's MCP grant lists the host's: `connectors__status` and, for a
+session with at least one service, `connectors__search` and
+`connectors__open` (`connectors_search` and so on for a client on the `_`
+naming). They come with the grant, so a thread on
+another runner has them with nothing more to send
+(`connector-engine/src/gateway.ts`, `search.ts`). A session that listed
+tools before approvals were removed may still call
+`connectors__await_approval`: it answers an error saying approvals were
+removed and nothing waiting ran.
+
+- `connectors__search` takes `query`, and optionally `keywords` (strings),
+  `since` and `until` (`YYYY-MM-DD`, the host's time zone), `sources`
+  (service prefixes) and `limit` (per service, 4 unless given, 10 at most).
+  Unknown arguments are ignored. It answers in plain text: a `Keywords:`
+  line, a `## <service>` heading per service with one `- title · who · when
+  [<ref>]` line and an indented snippet per result, then `Nothing found in:`
+  and `Couldn't search:` lines, then one line naming the open tool and the
+  time zone, and one saying to search again with other words if the thing
+  isn't there.
+- `connectors__open` takes a `ref` and optionally `find`, `offset` and
+  `maxChars` (6000 unless given, 20000 at most). It answers with a header
+  line (title, length, the range shown and the offset to go on from), an
+  empty line, then the text.
+- A ref is `<prefix>:<id>`: a mail thread id, a calendar event id, a Notion
+  page id, Slack's `<channel>/<ts>`, a chat's `<chatId>@<sentAt>` (split on
+  the last `@`, as a chat id can hold one), or the id a `context_search`
+  service gave.
+- Each call either tool makes gets the policy decision and the call log row
+  a direct call would. One the policy denies is skipped, and a service the
+  session can't use is never called.
+  The whole search or open counts as one call against the per-agent limit.

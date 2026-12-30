@@ -138,7 +138,7 @@ pub(crate) struct TourState {
     pub(crate) intros_off: bool,
     /// What the intros watch, as of the last frame: the sidebar's view and
     /// the panels under the threads.
-    watched: Option<(SidebarMode, bool, bool, bool)>,
+    watched: Option<(SidebarMode, bool, bool)>,
     pools_seen: usize,
     /// The first-run check has been made this launch.
     checked_new: bool,
@@ -187,7 +187,6 @@ impl Threadbear {
             Target::SetupPanel => Some(shell::SETUP),
             Target::Panel("usage") => Some(shell::USAGE),
             Target::Panel("updates") => Some(shell::UPDATES),
-            Target::Panel("connectors") => Some(shell::CONNECTORS),
             _ => None,
         };
         let Some(panel) = panel else {
@@ -259,8 +258,7 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Samples to try things on, from the runner, in the Welcome folder
-        // with its example patch (trusted, so Roll a die shows without asking).
+        // Samples to try things on, from the runner, in the Welcome folder.
         let client = self.client.clone();
         cx.spawn_in(window, async move |this, cx| {
             let res = crate::call(
@@ -563,7 +561,6 @@ impl Threadbear {
             self.mode,
             dock.is_showing(shell::USAGE),
             dock.is_showing(shell::UPDATES),
-            dock.is_showing(shell::CONNECTORS),
         );
         let was = self.tour.watched.replace(now);
         if let Some(was) = was {
@@ -574,14 +571,13 @@ impl Threadbear {
                     SidebarMode::Projects => due.push(Intro::Projects),
                     SidebarMode::Librarian => due.push(Intro::Librarian),
                     SidebarMode::Recipes => due.push(Intro::Recipes),
-                    SidebarMode::Inbox => {}
+                    SidebarMode::Inbox
+                    | SidebarMode::Tasks
+                    | SidebarMode::LivePages
+                    | SidebarMode::Plugins => {}
                 }
             }
-            for (on, w, intro) in [
-                (now.1, was.1, Intro::Usage),
-                (now.2, was.2, Intro::Updates),
-                (now.3, was.3, Intro::Connectors),
-            ] {
+            for (on, w, intro) in [(now.1, was.1, Intro::Usage), (now.2, was.2, Intro::Updates)] {
                 if on && !w {
                     due.push(intro);
                 }

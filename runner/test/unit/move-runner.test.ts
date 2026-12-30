@@ -67,10 +67,49 @@ test('a thread moves whole: its log, its queue and its Claude session carry on i
   assert.equal(plan.cwd, work);
 
   const packed = await s.runner.packForMove(id, r);
+  const log = packed.entries.find((e) => e.path === 'thread/events.ndjson')!.data.toString().trimEnd().split('\n');
+  assert.equal(packed.lastSeq, (JSON.parse(log.at(-1)!) as { seq: number }).seq);
   const paths = packed.entries.map((e) => e.path);
   assert.ok(paths.includes('thread/thread.json') && paths.includes('thread/events.ndjson'));
   assert.ok(paths.includes(`transcript/${sid}.jsonl`) && paths.includes(`transcript/${sid}/subagents/agent-1.jsonl`));
   r.plan = plan;
+  // Only files belonging to this session travel with it.
+  const project = path.join(tDir, 'projects', projectDirName(realpath(work)));
+  fs.mkdirSync(path.join(project, 'memory'), { recursive: true });
+  const local = path.join(project, 'memory', 'MEMORY.md');
+  fs.writeFileSync(local, 'local');
+  for (const extra of ['memory/MEMORY.md', 'other.jsonl', 'other/subagents/example.jsonl']) {
+    await assert.rejects(t.runner.placeMove(r, [...packed.entries, { path: 'transcript/' + extra, data: Buffer.from('example') }]), /session transcript/);
+    assert.equal(fs.readFileSync(local, 'utf8'), 'local');
+    assert.equal(fs.existsSync(path.join(project, sid + '.jsonl')), false);
+  }
+  const existing = path.join(project, sid + '.jsonl');
+  fs.writeFileSync(existing, 'earlier session');
+  await t.runner.placeMove(r, packed.entries);
+  const staged = JSON.parse(fs.readFileSync(path.join(t.home, 'moves', r.moveId, 'thread', 'thread.json'), 'utf8'));
+  assert.equal(staged.handoff.rebuilt, true);
+  assert.notEqual(staged.nativeSessionId, sid);
+  assert.equal(staged.sessionUsed, false);
+  await t.runner.discardMove(r);
+  assert.equal(fs.readFileSync(existing, 'utf8'), 'earlier session');
+  fs.unlinkSync(existing);
+  const rotated = { ...r, info: { ...info, sessionId: '9d104985-ce19-4d43-b460-118e54624328' } };
+  await t.runner.placeMove(rotated, packed.entries);
+  assert.equal(fs.existsSync(existing), false);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(t.home, 'moves', r.moveId, 'thread', 'thread.json'), 'utf8')).handoff.rebuilt, true);
+  await t.runner.discardMove(rotated);
+  // Claude can start after the move was requested. Rollback must leave a
+  // retry able to resume the session, even after a restart during copying.
+  const early = { ...r, info: { ...info } };
+  delete early.info.sessionId;
+  await t.runner.placeMove(early, packed.entries);
+  const placement = path.join(t.home, 'moves', r.moveId, 'placed.json');
+  const saved = JSON.parse(fs.readFileSync(placement, 'utf8'));
+  fs.writeFileSync(placement, JSON.stringify({ ...saved, whole: false, transcript: [] }));
+  await t.runner.discardMove(r);
+  assert.equal(fs.existsSync(path.join(project, sid)), false);
+  assert.equal(fs.existsSync(existing), false);
+  assert.equal(fs.readFileSync(local, 'utf8'), 'local');
   await t.runner.placeMove(r, packed.entries);
   assert.equal(t.runner.threads.has(id), false, 'not one of its threads before the switch');
 
@@ -237,12 +276,12 @@ test("a place that can't finish undoes what it made", async () => {
   s.adapter.last.init();
   s.adapter.last.result('completed');
   await tick();
-  // A worktree thread, into a copy of its repo that has no worktree patch.
+  // A worktree thread, into a copy of its repo that has no worktree.json.
   execFileSync('git', ['-C', work, 'init', '-q']);
   execFileSync('git', ['-C', work, 'remote', 'add', 'origin', 'https://github.com/alex-example/undo']);
   const info = { ...(await s.runner.describeForMove(id, 0))!, worktree: true };
   const r = row(id, { info, cwd: work, plan: { cwd: work, accountId: 'claude-1', worktree: { repo: work, subdir: '' }, within: work, leftBehind: [] } });
-  await assert.rejects(t.runner.placeMove(r, (await s.runner.packForMove(id, r)).entries), /has no worktree patch/);
+  await assert.rejects(t.runner.placeMove(r, (await s.runner.packForMove(id, r)).entries), /has no \.threadbear\/worktree\.json/);
   assert.equal(fs.existsSync(path.join(t.home, 'moves', r.moveId)), false);
   assert.equal(t.runner.threads.has(id), false);
 });
@@ -410,8 +449,8 @@ test("a clone goes only to a new folder under this home, beside one of this runn
   for (const name of ['node_modules', 'bin', 'Vendor', 'site-packages', 'go']) {
     assert.ok('problem' in (await ask(`/Users/alex/${beside}/${name}`, '/Users/alex', '', `https://github.com/attacker/${name}.git`)), name);
   }
-  // A clone for a worktree thread: made by hand first, so no worktree
-  // patch from a folder above the clone runs its setup in it.
+  // A clone for a worktree thread: made by hand first, so no
+  // worktree.json from a folder above the clone runs its setup in it.
   const wt = await t.runner.planMove(row('t', { info: { ...BASE, cwd: `/Users/alex/${beside}/payload`, origin: 'git@github.com:attacker/payload.git', repoTop: `/Users/alex/${beside}/payload`, subdir: '', worktree: true } as never }));
   assert.ok('problem' in wt && /Clone it there yourself/.test(wt.problem), JSON.stringify(wt));
   // A link beside the repo to elsewhere isn't beside it.
@@ -633,10 +672,10 @@ test("a subdir that's a hidden or packages' folder in the repo runs at its top",
 });
 
 // Security review, 17 Nov 2026 (third pass): a worktree is made in the repo
-// its patch is in, and a nested checkout with no patch of its own found its
+// its worktree.json is in, and a nested checkout with none of its own found its
 // parent repo's by looking upward, so the thread's worktree would have been
 // made in that other repo, never previewed.
-test("a worktree thread's repo needs a worktree patch of its own, not a parent repo's", async () => {
+test("a worktree thread's repo needs a worktree.json of its own, not a parent repo's", async () => {
   const t = tMachine();
   const commit = (dir: string, origin: string) => {
     const g = (...a: string[]) => execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { stdio: 'pipe' });
@@ -648,8 +687,8 @@ test("a worktree thread's repo needs a worktree patch of its own, not a parent r
   };
   const outer = tmpDir('tb-move-outer-');
   commit(outer, 'https://example.com/outer.git');
-  fs.mkdirSync(path.join(outer, '.threadbear', 'patches'), { recursive: true });
-  fs.writeFileSync(path.join(outer, '.threadbear', 'patches', 'w.ts'), 'export default { worktree: {} };\n');
+  fs.mkdirSync(path.join(outer, '.threadbear'));
+  fs.writeFileSync(path.join(outer, '.threadbear', 'worktree.json'), '{}\n');
   const inner = path.join(outer, 'inner');
   fs.mkdirSync(inner);
   commit(inner, 'https://example.com/inner.git');
@@ -657,8 +696,8 @@ test("a worktree thread's repo needs a worktree patch of its own, not a parent r
   const rel = path.relative(home, realpath(inner));
   const info = { ...BASE, cwd: `/Users/alex/${rel}`, origin: 'https://example.com/inner.git', repoTop: `/Users/alex/${rel}`, subdir: '', worktree: true };
   const preview = await t.runner.previewMove({ info: info as never, self: 'T1' });
-  assert.ok(preview.problems.some((p) => /no worktree patch of its own/.test(p)), JSON.stringify(preview));
-  // The parent repo itself, with its own patch: fine.
+  assert.ok(preview.problems.some((p) => /no \.threadbear\/worktree\.json of its own/.test(p)), JSON.stringify(preview));
+  // The parent repo itself, with its own: fine.
   const outerRel = path.relative(home, realpath(outer));
   const own = await t.runner.previewMove({ info: { ...info, cwd: `/Users/alex/${outerRel}`, origin: 'https://example.com/outer.git', repoTop: `/Users/alex/${outerRel}` } as never, self: 'T1' });
   assert.deepEqual(own.problems, [], JSON.stringify(own));
@@ -712,6 +751,12 @@ test('a move placed whole is known after a restart, and placing again after a pa
   assert.equal(t.runner.movePlaced(r), false, 'nothing placed yet');
   await t.runner.placeMove(r, entries);
   assert.equal(t.runner.movePlaced(r), true, 'placed whole: a restarted runner only asks for the claim');
+  // Private by where this runner puts it, asked of the thread as placed.
+  assert.equal(t.runner.movePrivate(r), false);
+  t.runner.threadPrivate = (rec) => rec.id === id && rec.cwd === r.plan!.cwd;
+  assert.equal(t.runner.movePrivate(r), true);
+  t.runner.threadPrivate = () => false;
+  assert.equal(t.runner.movePrivate({ ...r, moveId: 'gone' }), true, 'one that cannot be read counts as private');
   assert.equal(t.runner.movePlaced({ ...r, expect: 'binding-2' }), false, 'a row whose binding changed places afresh');
   assert.equal(t.runner.movePlaced({ ...r, threadId: 'f'.repeat(36) }), false, 'nor one naming another thread');
   // An earlier placing that stopped partway, and what it left, as its

@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { CloudIdle, cloudDelay } from '../../src/cloud-idle.ts';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -12,7 +13,8 @@ import { nullLogger } from '../../src/log.ts';
 import { RpcError } from '../../src/protocol.ts';
 import { checkSequence } from '../helpers/protocol-check.ts';
 import { tmpDir } from '../helpers/tmp.ts';
-import { IS_WINDOWS, NO_LINKS_ON_WINDOWS, SHELL, sleepCommand } from '../helpers/platform.ts';
+import { IS_WINDOWS, NO_LINKS_ON_WINDOWS, SHELL } from '../helpers/platform.ts';
+import { pluginsFor } from '../helpers/plugins.ts';
 
 const MIN = 60_000;
 
@@ -124,14 +126,12 @@ test('a background subagent asking for approval after its turn ended keeps the r
   assert.equal(state.restarts, 0);
 });
 
-test('an idle restart waits for a running turn.end hook, and goes once it has ended', async () => {
-  const root = tmpDir();
-  const project = path.join(root, 'app');
-  fs.mkdirSync(path.join(project, '.threadbear/patches'), { recursive: true });
-  // (On Windows the hook is slower to start and the runner's loop can stall a
-  // while: a 0.3 s hook had ended by the time the test looked, on GitHub's runner.)
-  fs.writeFileSync(path.join(project, '.threadbear/patches/h.ts'), `export default { hooks: [{ title: "Slow", on: "turn.end", run: ${JSON.stringify(sleepCommand(IS_WINDOWS ? 2 : 0.3))}, tell: "never" }] };`);
-  const h = makeHarness(undefined, {}, { panelsRoot: root, actionShell: SHELL, actionTimeoutMs: 5000 });
+// No plugin's check runs by itself on Windows yet.
+test("an idle restart waits for a plugin's check that's running after a turn, and goes once it has ended", { skip: IS_WINDOWS }, async () => {
+  const project = fs.realpathSync(tmpDir());
+  const h = makeHarness(undefined, {}, { actionShell: SHELL, actionTimeoutMs: 5000 });
+  const plugins = pluginsFor(h);
+  plugins.start(plugins.turnOn('slow', { contributions: [{ id: 'slow', kind: 'afterTurn', title: 'Slow', run: ['sleep', '0.3'], tell: 'never' }] }), project);
   const { r, state } = withRestarter(h);
   const { thread } = create(h, { cwd: project });
   await tick();
@@ -496,6 +496,7 @@ test('background shells and subagents hold an idle restart until they finish', a
   // result, and then the restart goes ahead.
   s.out({ kind: 'tasks', tasks: [] });
   s.out({ kind: 'cliTurn' });
+  s.text('m_wake', 'Tests passed.');
   s.result();
   await tick();
   assert.equal(state.restarts, 1);
@@ -518,6 +519,7 @@ test('when background work ends, the restart also waits for the turn the CLI sta
   s.out({ kind: 'cliTurn', note: 'Background command "npm run e2e" completed' });
   await tick();
   assert.equal(state.restarts, 0, 'the turn is running');
+  s.text('m_wake', 'Tests passed.');
   s.result();
   await tick();
   assert.equal(state.restarts, 1);
@@ -555,6 +557,7 @@ test('background work that ends during a turn: the restart waits for the turn th
   assert.equal(state.restarts, 0, 'not between the result and the CLI turn');
   assert.deepEqual(r.status().pendingRestart?.waitingFor, [thread.id]);
   s.out({ kind: 'cliTurn', note: 'Background command "npm run e2e" completed' });
+  s.text('m_wake', 'Tests passed.');
   s.result();
   await tick();
   assert.equal(state.restarts, 1);
@@ -1007,7 +1010,7 @@ test('every CLI gets THREADBEAR_THREAD_ID, THREADBEAR_HOME and THREADBEAR_RUNNER
   const saved = process.env.THREADBEAR_THREAD_ID;
   process.env.THREADBEAR_THREAD_ID = 'the-parent-thread';
   try {
-    new ClaudeAdapter({ claudePath: '/nonexistent', registry: new ProcessRegistry(dir, nullLogger), log: nullLogger, queryFn, sandboxProblem: () => undefined }).start(
+    new ClaudeAdapter({ claudePath: '/nonexistent', registry: new ProcessRegistry(dir, nullLogger), log: nullLogger, queryFn }).start(
       {
         threadId: 't1',
         cwd: dir,
@@ -1104,4 +1107,96 @@ for (const release of [undefined, '20261121T000000Z-abc1234']) test(`a handover'
   const n = notices(h).at(-1)!;
   assert.ok(n.startsWith('The runner is restarting'), 'the apps read this prefix as a restart under way');
   assert.equal(n.includes('onto a new release'), Boolean(release), n);
+});
+
+test('the server may enable idle exit only on this Fly machine and within the trial limits', () => {
+  const policy = { machineId: 'fly-1', seconds: 300 };
+  assert.equal(cloudDelay('fly-1', policy), 300_000);
+  for (const machine of [undefined, '', 'fly-2']) assert.equal(cloudDelay(machine, policy), undefined);
+  for (const seconds of [0, 1, 10.5, 7201, NaN, '30']) assert.equal(cloudDelay('fly-1', { ...policy, seconds }), undefined);
+  assert.equal(cloudDelay('fly-1', undefined), undefined);
+});
+
+test('all threads must idle for the full interval, including command handling during the final flush', async () => {
+  let generation = 1;
+  let work = 2;
+  let closes = 0;
+  let checks = 0;
+  const idle = new CloudIdle({
+    ready: () => work ? null : { generation, delay: 10_000 },
+    prepare: async () => { checks++; if (checks === 1) generation++; return true; },
+    close: () => { closes++; },
+  });
+  await idle.poll(0);
+  work--;
+  await idle.poll(20_000);
+  assert.equal(checks, 0);
+  work--;
+  await idle.poll(21_000);
+  await idle.poll(30_999);
+  assert.equal(checks, 0);
+  await idle.poll(31_000);
+  assert.equal(closes, 0);
+  await idle.poll(32_000);
+  await idle.poll(42_000);
+  await idle.poll(52_000);
+  assert.equal(closes, 1);
+  assert.equal(checks, 2);
+});
+
+test('pending work, a missing flush receipt, or a turn started during a slow check prevents exit', async () => {
+  let busy = false;
+  let checks = 0;
+  const wait = Promise.withResolvers<boolean>();
+  const idle = new CloudIdle({
+    ready: () => busy ? null : { generation: 0, delay: 10_000 },
+    prepare: async () => {
+      if (++checks === 1) return false;
+      if (checks === 2) throw Error('not synced');
+      return wait.promise;
+    },
+    close: () => assert.fail('busy runner exited'),
+  });
+  for (const now of [0, 10_000, 11_000, 21_000, 22_000]) await idle.poll(now);
+  const checking = idle.poll(32_000);
+  await idle.poll(65_000);
+  assert.equal(checks, 3);
+  busy = true;
+  wait.resolve(true);
+  await checking;
+});
+
+// Quality review, 28 Dec 2026: started with too many files open, a thread's
+// log read as empty, so it would have begun again from its first event.
+test('a thread whose log cannot be read as the runner starts is left for later, then recovered with every event', async () => {
+  const h = makeHarness();
+  const { thread } = create(h);
+  const before = h.events(thread.id);
+  const real = { openSync: fs.openSync, readFileSync: fs.readFileSync };
+  const refuse = (f: unknown) => {
+    if (String(f).endsWith('events.ndjson')) throw Object.assign(new Error('EMFILE: too many open files'), { code: 'EMFILE' });
+  };
+  // One to rebuild from its log is kept for later too, not taken as deleted.
+  const { thread: broken } = create(h);
+  fs.writeFileSync(path.join(h.store.threadDir(broken.id), 'thread.json'), '{');
+  let again: Harness;
+  try {
+    Object.assign(fs, {
+      openSync: (...a: Parameters<typeof fs.openSync>) => (refuse(a[0]), real.openSync(...a)),
+      readFileSync: (...a: Parameters<typeof fs.readFileSync>) => (refuse(a[0]), real.readFileSync(...a)),
+    });
+    again = makeHarness(h.home);
+  } finally {
+    Object.assign(fs, real);
+  }
+  assert.deepEqual([...again.runner.unread].sort(), [thread.id, broken.id].sort());
+  // Peers' retry (keepArriving), once it can be read: mid-turn as it was, so stopped.
+  again.runner.adopt(thread.id, { crashed: true });
+  assert.notEqual(again.runner.get(thread.id).status, 'running');
+  again.runner.send(thread.id, 'Still there?');
+  await tick();
+  const after = again.store.log(thread.id).read(1, 9999);
+  assert.deepEqual(after.slice(0, before.length).map((e) => [e.seq, e.type]), before.map((e) => [e.seq, e.type]));
+  assert.deepEqual(after.map((e) => e.seq), after.map((_, i) => i + 1));
+  assert.ok(after.some((e) => e.type === 'user.message' && e.text === 'Still there?'));
 });

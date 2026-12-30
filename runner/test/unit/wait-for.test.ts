@@ -54,7 +54,7 @@ test('waitFor: hibernates until the thread finishes, then wakes and carries on w
   const sent = msg.text as string;
   assert.match(sent, /Saved 4\.1 MB on the restart\./);
   assert.match(sent, /Carry on from here/);
-  assert.ok(h.events(waiter).some((e) => e.type === 'system.note' && /^Woke up.*: ".+" finished\.$/.test(e.text)));
+  assert.ok(h.events(waiter).some((e) => e.type === 'system.note' && /^Woke up.*: ".+" finished\.$/.test(e.text) && !e.woke));
 });
 
 test('waitFor: a target that ends needing Alex, or hibernates itself, has not finished', () => {
@@ -544,4 +544,31 @@ test('waitFor: a job that ended just before a turn longer than the wake grace st
   assert.ok(h.runner.get(waiter).snoozedUntil, 'the CLI may still read the result after this turn');
   h.clock.advance(20_000);
   assert.equal(h.runner.get(waiter).snoozedUntil, undefined);
+});
+
+// Event watches (gone since 22 Dec 2026) kept what they looked for on the
+// record. One still asleep on the day it went has only its latest time left.
+test('a stored record that still has an eventWatch wakes at its snoozedUntil, as a plain snooze does', async () => {
+  const h = makeHarness();
+  const { thread } = h.runner.create({ text: 'Quote for the shed roof', accountId: 'claude-3' });
+  h.adapter.last.init();
+  h.adapter.last.result();
+  const until = new Date(h.clock.now() + 3_600_000).toISOString();
+  h.runner.update({ threadId: thread.id, snoozedUntil: until });
+  const old = h.runner.threads.get(thread.id)!.rec as unknown as Record<string, unknown>;
+  old.eventWatch = { id: 'w1', phase: 'watching', title: 'Roofer call', until, since: new Date(h.clock.now()).toISOString(), sources: [{ kind: 'chat', label: 'Roofer', chatId: 'c1', status: 'ready' }] };
+  h.runner.markDirty(h.runner.threads.get(thread.id)!);
+  await h.runner.shutdown();
+
+  const next = h.restart();
+  next.runner.start();
+  const asleep = next.runner.get(thread.id);
+  assert.deepEqual(checkSummary(asleep), []);
+  assert.equal(asleep.snoozedUntil, until);
+  assert.equal('eventWatch' in asleep, false, 'the apps no longer hear of it');
+  next.clock.advance(3_600_000);
+  const back = next.runner.get(thread.id);
+  assert.equal(back.snoozedUntil, undefined);
+  assert.equal(back.needsYou, true);
+  assert.match(next.events(thread.id).at(-1).text as string, /^Woke up after /);
 });

@@ -4,7 +4,7 @@ import ThreadbearKit
 // A project's State and its tasks and open questions (docs/protocol/projects.md,
 // "Tasks"), as the Mac's project page groups them. The phone has no side rail,
 // so this is a sheet: from the project in a thread's title, or Projects in the
-// Inbox's top bar.
+// bar at the bottom of the Inbox.
 
 extension AppModel {
     var hasProjectTasks: Bool { isFake || (apiVersion ?? 0) >= BackendCompatibility.projectTasksAPIVersion }
@@ -41,7 +41,8 @@ struct ProjectSheet: View {
     @State private var loaded = false
     /// Ticks sent and not yet in the live list: task id to the state shown.
     @State private var ticking: [String: Bool] = [:]
-    @State private var open: Set<TaskStatus> = []
+    @State private var open: Set<TaskStatusGroup> = []
+    @ScaledMetric(relativeTo: .title3) private var markSize = 18
 
     private var project: PhoneProject? { model.project(target.projectId, runnerId: target.runnerId) ?? model.project(target.projectId, runnerId: "") }
 
@@ -69,13 +70,15 @@ struct ProjectSheet: View {
                         .foregroundStyle(.secondary)
                         .listRowSeparator(.hidden)
                 }
-                ForEach(groups, id: \.0) { status, rows in
+                ForEach(groups, id: \.0) { group, rows in
+                    let folded = group.folded && !open.contains(group)
                     Section {
-                        if !status.folded || open.contains(status) {
-                            ForEach(rows) { row($0).listRowSeparator(.hidden) }
+                        // Folded, the ones that need you still show: nothing else here would say so.
+                        ForEach(folded ? rows.filter(\.needsYou) : rows) { r in
+                            row(r, depth: folded ? 0 : r.depth).listRowSeparator(.hidden)
                         }
                     } header: {
-                        heading(status, count: rows.count)
+                        heading(group, count: rows.count)
                     }
                 }
             }
@@ -102,15 +105,15 @@ struct ProjectSheet: View {
         .task(id: target) { await follow() }
     }
 
-    private func heading(_ status: TaskStatus, count: Int) -> some View {
+    private func heading(_ group: TaskStatusGroup, count: Int) -> some View {
         Button {
-            if status.folded { if open.contains(status) { open.remove(status) } else { open.insert(status) } }
+            if group.folded { if open.contains(group) { open.remove(group) } else { open.insert(group) } }
         } label: {
             HStack(spacing: 4) {
-                Text(status.heading)
-                if status.folded {
+                Text(group.title)
+                if group.folded {
                     Text("· \(count)")
-                    Image(systemName: open.contains(status) ? "chevron.down" : "chevron.right").font(.caption2)
+                    Image(systemName: open.contains(group) ? "chevron.down" : "chevron.right").font(.caption2)
                 }
                 Spacer()
             }
@@ -119,15 +122,19 @@ struct ProjectSheet: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(!status.folded)
-        .accessibilityHint(status.folded ? (open.contains(status) ? "Hides these tasks" : "Shows these tasks") : "")
+        .disabled(!group.folded)
+        .accessibilityHint(group.folded ? (open.contains(group) ? "Hides these tasks" : "Shows these tasks") : "")
     }
 
-    private func row(_ row: TaskRow) -> some View {
+    private func row(_ row: TaskRow, depth: Int) -> some View {
         let t = row.task
         let closed = t.isClosed
         return HStack(spacing: 10) {
-            Button { Task { await tick(t) } } label: { circle(row) }
+            Button { Task { await tick(t) } } label: {
+                TaskStatusMark(status: row.status, size: markSize)
+                    .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
+            }
                 .buttonStyle(.plain)
                 .disabled(ticking[t.id] != nil)
                 .accessibilityLabel(closed ? "Open \(t.title) again" : "Tick off \(t.title)")
@@ -137,14 +144,22 @@ struct ProjectSheet: View {
                 openThread(id)
             } label: {
                 HStack(spacing: 6) {
-                    Text(t.title)
-                        .strikethrough(closed)
-                        .foregroundStyle(closed ? .secondary : .primary)
-                        .multilineTextAlignment(.leading)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(t.title)
+                            .strikethrough(closed)
+                            .foregroundStyle(closed ? .secondary : .primary)
+                            .multilineTextAlignment(.leading)
+                        if row.needsYou || row.status.rowTitle != nil {
+                            HStack(spacing: 6) {
+                                if row.needsYou { NeedsYouBadge() }
+                                if let word = row.status.rowTitle { Text(word).font(.caption).foregroundStyle(.secondary) }
+                            }
+                        }
+                    }
                     Text("#\(t.number)").font(.caption).foregroundStyle(.tertiary)
                     Spacer(minLength: 4)
                     if let tag = t.ownerLabel {
-                        Text(tag).font(.caption).foregroundStyle(row.status == .needsYou && t.owner?.kind == "you" ? Look.needsYou : .secondary)
+                        Text(tag).font(.caption).foregroundStyle(.secondary)
                     }
                     if !t.threadIds.isEmpty {
                         Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
@@ -156,29 +171,8 @@ struct ProjectSheet: View {
             .disabled(t.threadIds.isEmpty)
             .accessibilityHint(t.threadIds.isEmpty ? "" : "Opens its thread")
         }
-        .padding(.leading, CGFloat(row.depth) * 22)
+        .padding(.leading, CGFloat(depth) * 22)
         .font(.subheadline)
-    }
-
-    @ViewBuilder private func circle(_ row: TaskRow) -> some View {
-        let t = row.task
-        ZStack {
-            if t.isClosed {
-                Image(systemName: t.state == .dropped ? "xmark.circle" : "checkmark.circle.fill")
-                    .foregroundStyle(.secondary)
-            } else if t.type == .question {
-                Image(systemName: "questionmark.circle").foregroundStyle(Look.needsYou)
-            } else if row.status == .doing {
-                Image(systemName: "circle.lefthalf.filled").foregroundStyle(.blue)
-            } else if row.status == .waiting {
-                Image(systemName: "circle.dashed").foregroundStyle(.yellow)
-            } else {
-                Image(systemName: "circle").foregroundStyle(.secondary)
-            }
-        }
-        .font(.title3)
-        .frame(width: 26, height: 26)
-        .contentShape(Rectangle())
     }
 
     private func follow() async {
@@ -259,5 +253,176 @@ struct ProjectsList: View {
                 }
             }
         }
+    }
+}
+
+struct TaskActivityView: View {
+    @Environment(AppModel.self) private var model
+    let runner: String
+    let task: PhoneTask
+    /// In place of the title: the Tasks page's open task (TaskDetailSheet).
+    var header: AnyView?
+    @State private var page: PhoneActivityPage?
+    @State private var comment = ""
+    @State private var saving = false
+    @State private var failure: String?
+
+    init(runner: String, task: PhoneTask, header: AnyView? = nil) {
+        self.runner = runner
+        self.task = task
+        self.header = header
+    }
+
+    var body: some View {
+        List {
+            if let header { header } else { Text(task.title).font(.headline) }
+            Section("Comment") {
+                TextField("Add a comment", text: $comment, axis: .vertical).disabled(saving)
+                Button { Task { await post() } } label: {
+                    if saving { ProgressView() } else { Text("Post comment") }
+                }
+                .disabled(saving || comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || comment.utf16.count > 2000)
+                if comment.utf16.count > 2000 { Text("Keep the comment to 2,000 characters or fewer.") }
+                if let failure { Text(failure).foregroundStyle(.red) }
+            }
+            Section("Recent activity") {
+                if let page {
+                    if page.items.isEmpty { Text("No activity yet") }
+                    // Newest first, under the comment box.
+                    let rows = Array(TaskActivityWords.turns(page.items).reversed())
+                    ForEach(rows) { turn in
+                        ActivityTurnRow(turn: turn, last: turn.id == rows.last?.id)
+                            .listRowSeparator(.hidden)
+                            .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+                    }
+                } else if failure == nil { ProgressView() }
+            }
+        }
+        .navigationTitle("Task")
+        .task(id: task.id) {
+            guard let backend = model.backend else { return }
+            do {
+                for try await list in backend.taskActivity(runnerId: runner, taskId: task.id) { page = list }
+            } catch { failure = error.localizedDescription }
+        }
+    }
+
+    private func post() async {
+        guard let backend = model.backend, !saving else { return }
+        saving = true
+        defer { saving = false }
+        do {
+            try await backend.commentTask(runnerId: runner, taskId: task.id, body: comment)
+            comment = ""
+            failure = nil
+        } catch { failure = error.localizedDescription }
+    }
+}
+
+/// One row on a task's activity timeline, as the Mac's drawer: a mark on a
+/// rail (an agent comment's model logo, a status move's status, else what
+/// the change touched), a sentence ("Opus 5.5 moved this to [Waiting] from
+/// To do and commented") and the comment under it.
+private struct ActivityTurnRow: View {
+    let turn: TaskActivityWords.Turn
+    let last: Bool
+
+    private var said: [TaskActivityWords.Phrase] { turn.change.map { TaskActivityWords.phrases($0.body) } ?? [] }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 9) {
+            ZStack { mark }
+                .frame(width: 22, height: 22)
+                .background(Circle().fill(Color(.secondarySystemFill)))
+                .overlay(Circle().strokeBorder(Color(.separator), lineWidth: 1))
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(sentence).font(.subheadline)
+                    Spacer(minLength: 4)
+                    if let at = Self.date(turn.head.createdAt) {
+                        Text(RelativeTime.short(at, now: .now)).font(.caption).monospacedDigit().foregroundStyle(Look.faint)
+                    }
+                }
+                if let comment = turn.comment {
+                    Text(comment.body)
+                        .font(.subheadline)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(Color(.secondarySystemFill)))
+                }
+            }
+            .padding(.top, 2)
+        }
+        .padding(.top, 8)
+        .padding(.bottom, last ? 8 : 6)
+        // The rail down to the next row.
+        .background(alignment: .topLeading) {
+            if !last {
+                Rectangle().fill(Color(.separator)).frame(width: 1).padding(.top, 30).padding(.leading, 10.5)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder private var mark: some View {
+        let head = turn.head
+        if turn.comment != nil, head.by == "agent", let provider = head.provider {
+            ProviderMark(provider: provider == "antigravity" ? "gemini" : provider, size: 12)
+        } else if let change = turn.change {
+            if let symbol = TaskActivityWords.changeSymbol(kind: change.kind, body: change.body) {
+                Image(systemName: symbol).font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary)
+            } else {
+                statusMark(said.first?.tone)
+            }
+        } else {
+            Image(systemName: "bubble.left").font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary)
+        }
+    }
+
+    private func statusMark(_ tone: TaskActivityWords.Tone?) -> some View {
+        let state: String? = if case let .status(s) = tone { s } else { nil }
+        return TaskStatusMark(status: state.flatMap(TaskStatus.init(rawValue:)) ?? .todo, size: 13, turns: false)
+    }
+
+    /// A tone's colour, as the Mac's status_color and priority_color.
+    private static func color(_ tone: TaskActivityWords.Tone?) -> Color {
+        switch tone {
+        case .status("doing"), .priority("low"), .date: .blue
+        case .status("done"): .green
+        case .priority("urgent"), .priority("high"): .red
+        case .priority: .orange
+        case .status: .secondary
+        default: .primary
+        }
+    }
+
+    private var sentence: AttributedString {
+        func part(_ text: String, _ color: Color) -> AttributedString {
+            var a = AttributedString(text)
+            a.foregroundColor = color
+            return a
+        }
+        let head = turn.head
+        var out = AttributedString(TaskActivityWords.actor(by: head.by, provider: head.provider, model: head.model))
+        out.foregroundColor = .primary
+        out.font = .subheadline.weight(.semibold)
+        for (i, p) in said.enumerated() {
+            out += part(i > 0 ? " · " : " ", Look.faint)
+            out += part(p.verb, .secondary)
+            if let value = p.value {
+                let tint = Self.color(p.tone)
+                var v = AttributedString("\u{2009}\(value)\u{2009}")
+                v.foregroundColor = tint == .secondary ? .primary : tint
+                v.backgroundColor = (tint == .secondary || tint == .primary ? Color.primary : tint).opacity(0.12)
+                out += part(" ", .secondary) + v
+            }
+            if let rest = p.rest { out += part(" " + rest, Look.faint) }
+        }
+        if turn.comment != nil { out += part(said.isEmpty ? " commented" : " and commented", .secondary) }
+        return out
+    }
+
+    private static func date(_ iso: String) -> Date? {
+        (try? Date(iso, strategy: .iso8601.time(includingFractionalSeconds: true))) ?? (try? Date(iso, strategy: .iso8601))
     }
 }

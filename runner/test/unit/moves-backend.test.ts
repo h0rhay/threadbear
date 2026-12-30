@@ -336,6 +336,27 @@ test("a removal naming its runner leaves a thread that moved to another runner a
   assert.equal(await outcome(call(s.ctx, sync.removeThreads as never, { key: MINI_KEY, threadIds: ['T7'], runnerId: LAPTOP })), 'forbidden', 'a runner key names only its own runner');
 });
 
+// Cloud may be asleep when its time comes (docs/cloud-runner.md, "Tidying while it's asleep").
+test('a hibernating thread moved to Cloud has its time looked at from then on, one moved elsewhere does not', async () => {
+  for (const [to, by, looks] of [[CLOUD, 'cloud', 1], [MINI, 'mini', 0]] as const) {
+    const s = await setup();
+    await s.ctx.db.insert('cloudHosts', {
+      runnerId: CLOUD, name: 'Cloud', ownerRunnerId: LAPTOP, app: 'threadbear-abc', org: 'Personal', region: 'syd', url: (process.env.CONVEX_CLOUD_URL ??= 'https://dep.convex.cloud'), disk: 'tb_disk', commit: 'a'.repeat(40),
+      sealed: 'x', keyExpiresAt: Date.now() + 1e10, bootTokenHash: '', keyId: s.rows('runnerKeys').find((k) => k.runnerId === CLOUD)!._id, busyUntil: 0, createdAt: 1, hostState: { kind: 'ready', machineId: 'abc', at: 1 }, hostStateTimers: [],
+    });
+    const snoozedUntil = new Date(Date.now() + 3_600_000).toISOString();
+    await s.owner.upsert(thread('T1', LAPTOP, { view: 'hibernating', snoozedUntil }));
+    const { moveId } = await s.owner.start('T1', to);
+    await s.owner.info(moveId);
+    await s[by].ready(moveId);
+    await s.owner.frozen(moveId);
+    await s.owner.packed(moveId, [s.file('chunk1')]);
+    s.scheduled.length = 0;
+    await s[by].claim(moveId);
+    assert.deepEqual((s.scheduled as { fn: string; args: unknown }[]).filter((j) => /cloudRunner\.due/.test(j.fn)).map((j) => j.args), looks ? [{ threadId: 'T1', until: snoozedUntil, attempt: 0 }] : []);
+  }
+});
+
 test('the switch fails the move if the thread left its runner meanwhile', async () => {
   const s = await setup();
   await s.mini.upsert(thread('T6', MINI));
@@ -551,9 +572,13 @@ test('the backfill gives moves from before moveState their state and deadlines, 
 // moveFailed go through then, the way they did before the machine; the rest
 // say the backend is being updated.
 test('during the stepping stone, done and failed go through as before, and keep a backfilled row’s moveState in step', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-stepping-'));
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-stepping-'));
   try {
     const convex = path.join(import.meta.dirname, '../../../convex');
+    // Beside runner/ as in the repo, as the backend shares some of its files.
+    const root = path.join(top, 'convex');
+    fs.mkdirSync(root);
+    fs.symlinkSync(path.join(convex, '../runner'), path.join(top, 'runner'));
     for (const f of fs.readdirSync(convex)) if (f.endsWith('.ts')) fs.copyFileSync(path.join(convex, f), path.join(root, f));
     const stepping = path.join(root, 'stepping.ts');
     fs.writeFileSync(stepping, fs.readFileSync(stepping, 'utf8').replace('export const STEPPING: readonly string[] = [];', "export const STEPPING: readonly string[] = ['moveState'];"));
@@ -583,7 +608,7 @@ test('during the stepping stone, done and failed go through as before, and keep 
     // The rest wait for the machine.
     await assert.rejects(fn(m.cancelMove, { moveId: g }), /The backend is being updated/);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(top, { recursive: true, force: true });
   }
 });
 

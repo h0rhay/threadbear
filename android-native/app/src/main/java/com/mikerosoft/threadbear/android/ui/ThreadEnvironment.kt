@@ -2,6 +2,9 @@ package com.mikerosoft.threadbear.android.ui
 
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.staticCompositionLocalOf
+import com.mikerosoft.threadbear.kit.NoteButton
+import com.mikerosoft.threadbear.kit.NoteView
+import com.mikerosoft.threadbear.kit.PhoneMessage
 import com.mikerosoft.threadbear.kit.ThreadPictures
 
 // What the open thread hands down to its rows, as the iPhone's environment
@@ -12,6 +15,9 @@ import com.mikerosoft.threadbear.kit.ThreadPictures
  * Outside one, the link gate decides (a web page opens, anything else asks).
  */
 val LocalThreadLink = staticCompositionLocalOf<(url: String, seq: Int?) -> Unit> { { _, _ -> } }
+
+/** False where a link in agent text is only its words (a review's notes): nothing there would open it. */
+val LocalLinksOn = staticCompositionLocalOf { true }
 
 /** The open thread's pictures, for MarkdownText to find its images in. */
 val LocalThreadPictures = compositionLocalOf { ThreadPictures() }
@@ -31,3 +37,12 @@ val LocalLitStep = compositionLocalOf<Int?> { null }
  * message there stays open where later ones fold to a line.
  */
 val LocalOpeningMessage = compositionLocalOf<Int?> { null }
+
+/**
+ * A note's buttons in the open thread (NoteButton.of, with the thread as
+ * this phone shows it) and what pressing one does. Null outside a thread,
+ * where notes have none.
+ */
+class NoteActions(val buttons: (PhoneMessage, NoteView) -> List<NoteButton>, val press: (NoteButton) -> Unit)
+
+val LocalNoteActions = compositionLocalOf<NoteActions?> { null }

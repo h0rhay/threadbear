@@ -52,7 +52,9 @@ large_enum_variant = "allow" # Boxing to even out variants costs an allocation f
 # "can't select all the way to the start of the line"). And a test
 # snapshot's `visible_bounds`, what's drawn of an element inside its clips,
 # so scripted clicks land on it rather than its whole middle, which for one
-# scrolled half out of a pane is over its neighbour (13 Nov).
+# scrolled half out of a pane is over its neighbour (13 Nov). And a table
+# column holding a picture is sized for it, not for its header's text alone
+# (`TABLE_PICTURE_PX`; the PR panel's screenshot tables, 18 Dec 2026).
 # And links in a SelectableText (`links`), drawn in a colour and followed on a
 # click that isn't a drag, for the web addresses in Mike's bubble (16 Nov),
 # plus styled highlight runs (`highlights`) for syntax-highlighted diff lines
@@ -91,6 +93,7 @@ large_enum_variant = "allow" # Boxing to even out variants costs an allocation f
 # 18 Nov: "why doesn't the up arrow bring you to the start of text box ...
 # but it does in other apps?").
 [patch.crates-io]
+# Diff exposes its displayed lines and paints the current Find match (docs/gpui-port.md).
 gpui-component = { path = "vendor/gpui-component" }
 gpui-base = { path = "vendor/gpui-base" }
 # gpui-pre 0.3.11 as published, with file drags switching out of keyboard
@@ -137,6 +140,9 @@ gpui-base = { path = "vendor/gpui-base" }
 # key_dispatch.rs focus-interception regressions).
 # And Window::add_tooltip_exclusion records visible native child bounds
 # during prepaint; tooltip placement avoids those bounds (window.rs).
+# And Window::transact also undoes accessibility nodes (window/a11y.rs), so a
+# list that prepaints again to autoscroll doesn't repeat their ids
+# (gpui/tests/a11y_autoscroll.rs).
 # And TextSystem::try_font_id asks whether one family loads, without the
 # fallback stack, so gpui-component's theme no longer lists every installed
 # font at launch (text_system.rs).
@@ -178,7 +184,14 @@ gpui-pre-macos = { path = "vendor/gpui-pre-macos" }
 # `dispatch_pointer_left`, `pointer_left_to`). Upstream only cleared the
 # window's hovered flag, so a row's hover buttons and its tooltip stayed up
 # after the pointer went off the window onto the desktop (Mike's XPS, 25 Nov).
+# And a copy can be of files (clipboard.rs, `write_files`), as the quilt's Copy
+# video is. Upstream left them out.
 gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
+# gpui-pre-linux 0.3.11 as published (its first commit under vendor/), except
+# that a copied picture or file is offered to other apps (linux/offered.rs, for
+# X11 and Wayland). Upstream only offered words, so a copied picture pasted
+# nowhere but back into Threadbear (24 Dec).
+gpui-pre-linux = { path = "vendor/gpui-pre-linux" }
 # gpui-pre-apple 0.3.11 as published, except that the Metal display link asks
 # for the screen's full frame rate (display_link.rs). By default it drew at 60 on
 # Mike's 120 Hz MacBook screen, and scrolling looked juddery (25 Nov).
@@ -194,4 +207,14 @@ gpui-pre-apple = { path = "vendor/gpui-pre-apple" }
 [profile.dev.package.png]
 opt-level = 3
 [profile.dev.package.crc32fast]
+opt-level = 3
+# The quilt (gpui/src/quilt/art.rs) draws its pictures with these. Unoptimized,
+# a celebration's took 28 seconds on Tinker Desk against under 5, and its specs
+# gave up waiting on GitHub's Windows (22 Dec, run 51024646374).
+[profile.dev.package.tiny-skia]
+opt-level = 3
+[profile.dev.package.tiny-skia-path]
+opt-level = 3
+# The video of it (gpui/src/quilt/video_file.rs).
+[profile.dev.package.openh264-sys2]
 opt-level = 3

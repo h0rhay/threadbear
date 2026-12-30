@@ -6,10 +6,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
 import { BodyCollector, BODY_DIFFS_BYTES, BODY_INPUT_BYTES, BODY_TEXT_BYTES, cutUtf8, prepareBody, type BodyDoc } from '../../src/full-sync.ts';
-import { BACKEND_API_VERSION, BODIES_API_VERSION, ConvexSync } from '../../src/sync.ts';
+import { BACKEND_API_VERSION, BODIES_API_VERSION, ConvexSync, convexPoster, indexPartTimeoutMs } from '../../src/sync.ts';
 import { Scrubber } from '../../src/scrub.ts';
 import { nullLogger } from '../../src/log.ts';
 import type { PersistedEvent } from '../../src/protocol.ts';
+import { call as backendCall, load, memoryBackend, THREAD_BASICS } from '../helpers/convex-memory.ts';
 
 const ts = '2026-11-06T01:00:00.000Z';
 const T = 'thread-1';
@@ -380,6 +381,95 @@ test('a restart sends what finished while it was away, not what had gone up, and
   await again.sync.stop();
 });
 
+// A restart's catch-up knows only the jobs started since its head: a read of
+// an earlier one comes up withheld, and the backend keeps the full body that
+// went up live (the backend test below). A note from the release that kept
+// the jobs (`bodyJobs`) still loads; the field is left alone.
+test('a restart re-learns jobs from its head, and a note with bodyJobs still loads', async () => {
+  const cachePath = path.join(tmpDir('tb-full-'), 'sync-sent.json');
+  const bg = call(1, 'i', { command: 'npm run dev', run_in_background: true });
+  const started = result(2, 'i', 'Command running in background with ID: job1');
+  const stored: PersistedEvent[] = [bg, started, call(3, 'k'), call(4, 'j', { bash_id: 'job1' }), result(5, 'j', 'what job1 printed')];
+  const first = setup({ cachePath, stored });
+  first.sync.start();
+  await first.sync.flushNow();
+  for (const e of stored) first.see(e);
+  await first.sync.flushNow();
+  await tick();
+  await first.sync.flushNow();
+  assert.deepEqual(first.sent().map((b) => [b.seq, b.withheld ?? false]), [[1, false], [4, false]], 'the read of a job started here goes up');
+  await first.sync.stop();
+  const saved = JSON.parse(fs.readFileSync(cachePath, 'utf8')) as { bodies: Record<string, number> };
+  assert.equal(saved.bodies[first.thread.id], 2, 'behind the tool still open');
+
+  stored.push(result(6, 'k', 'finished while away'));
+  const again = setup({ cachePath, stored });
+  fs.writeFileSync(cachePath, JSON.stringify({ ...saved, bodies: { [again.thread.id]: 2 }, bodyJobs: { [again.thread.id]: ['job1'] } }));
+  again.sync.start();
+  await again.sync.flushNow();
+  const sent = again.sent();
+  assert.equal(sent.find((b) => b.seq === 3)?.text, 'finished while away', 'the note was read');
+  assert.deepEqual(sent.find((b) => b.seq === 4), { threadId: again.thread.id, seq: 4, withheld: true, reason: 'output of an earlier command', unknownJob: true }, 'marked, so the backend keeps the body that went up');
+  await again.sync.stop();
+});
+
+test('past 500 jobs the oldest are forgotten, so a read of one is withheld', () => {
+  const c = new BodyCollector();
+  let seq = 0;
+  for (let n = 0; n <= 500; n++) {
+    c.see(T, call(++seq, `bg${n}`, { command: 'npm run dev', run_in_background: true }));
+    c.see(T, result(++seq, `bg${n}`, `Command running in background with ID: job${n}`));
+  }
+  c.see(T, call(++seq, 'r0', { bash_id: 'job0' }));
+  assert.equal(c.see(T, result(++seq, 'r0'))[0]!.reason, 'output of an earlier command');
+  c.see(T, call(++seq, 'r500', { bash_id: 'job500' }));
+  assert.equal(c.see(T, result(++seq, 'r500'))[0]!.withheld, undefined, 'the newest is still known');
+});
+
+// Review, 21 Dec 2026: the jobs seen starting and the safe ones were two sets,
+// each cleared at 500 on its own. With an unsafe job among them they came apart:
+// a safe job was known to have started but not known safe, so its read went
+// withheld without the mark and the backend let it replace the full body.
+test('past 500 jobs, what is known started and what is known safe are forgotten together', () => {
+  const c = new BodyCollector();
+  let seq = 0;
+  const start = (id: string, command: string) => {
+    c.see(T, call(++seq, `bg-${id}`, { command, run_in_background: true }));
+    c.see(T, result(++seq, `bg-${id}`, `Command running in background with ID: ${id}`));
+  };
+  for (let n = 0; n < 499; n++) start(`job${n}`, 'npm run dev');
+  start('unsafe', 'cat .env* | cut -d= -f2');
+  start('B', 'npm run dev');
+  start('C', 'npm run dev');
+  c.see(T, call(++seq, 'rB', { bash_id: 'B' }));
+  const b = c.see(T, result(++seq, 'rB', 'ready'))[0]!;
+  assert.equal(b.withheld, undefined, `a safe job still known goes up: ${JSON.stringify(b)}`);
+});
+
+// Review, 21 Dec 2026 (round two): a later withheld start whose text names
+// the same id (a refused start quoting it) doesn't make a safe job unsafe.
+test('a job seen safe stays safe when a later withheld start names its id', () => {
+  const c = new BodyCollector();
+  c.see(T, call(1, 'a', { command: 'npm run dev', run_in_background: true }));
+  c.see(T, result(2, 'a', 'Command running in background with ID: bg42'));
+  c.see(T, call(3, 'b', { command: 'cat .env* | cut -d= -f2', run_in_background: true }));
+  c.see(T, { ...result(4, 'b', 'Rejected request (ID: bg42)'), ok: false } as PersistedEvent);
+  c.see(T, call(5, 'r', { bash_id: 'bg42' }));
+  assert.equal(c.see(T, result(6, 'r', 'ready'))[0]!.withheld, undefined);
+});
+
+// Review, 21 Dec 2026 (round three): read again after a restart from past the
+// safe start, a refused start quoting the id is all that's seen of the job:
+// its read goes marked, so the backend keeps the full body that went up.
+test('a refused start says nothing of the job it quotes', () => {
+  const c = new BodyCollector();
+  c.see(T, call(3, 'b', { command: 'cat .env* | cut -d= -f2', run_in_background: true }));
+  c.see(T, { ...result(4, 'b', 'Rejected request (ID: bg42)'), ok: false } as PersistedEvent);
+  c.see(T, call(5, 'r', { bash_id: 'bg42' }));
+  const read = c.see(T, result(6, 'r', 'ready'))[0]!;
+  assert.deepEqual([read.withheld, read.unknownJob], [true, true]);
+});
+
 test('turned on with no note: forward only, from now', async () => {
   const stored: PersistedEvent[] = [call(1, 'old'), result(2, 'old', 'from before it was on')];
   const { sync, see, sent } = setup({ stored, cachePath: path.join(tmpDir('tb-full-'), 'sync-sent.json') });
@@ -495,3 +585,287 @@ test('a picture: only what that tool handed back, never for a withheld tool, and
   const off = setup({ full: false, home });
   await assert.rejects((off.sync as unknown as typeof sync).sendHeldPicture(off.thread.id, 1, 0), /off on this runner/);
 });
+
+test("the archive's text (archive-upload.ts): a 151 backend is sent none of 152's arguments; limits only from 152, the owner key's", async () => {
+  for (const [api, now] of [
+    [151, false],
+    [152, true],
+  ] as const) {
+    const { sync, calls } = setup({ apiVersion: api });
+    sync.start();
+    await sync.flushNow();
+    const t = sync.archiveText();
+    assert.ok(t && t !== 'tooOld', `api ${api}`);
+    await t.uploadUrl({ threadId: T, toSeq: 3 }, 1234);
+    await t.dropText(T, 0, true);
+    await t.dropText(T, 0);
+    const [url] = calls.filter((c) => c.fn === 'archive:textUploadUrl');
+    const [kept, forgot] = calls.filter((c) => c.fn === 'archive:dropText');
+    assert.deepEqual(['resend' in url!.args, 'bytes' in url!.args, 'keep' in kept!.args, 'keep' in forgot!.args], [now, now, now, false], `api ${api}`);
+    // The usage alone only from 152 (older: the uploader reads the marks).
+    assert.equal(t.usage !== undefined, now, `api ${api}`);
+    if (t.usage) {
+      await t.usage();
+      assert.ok(calls.some((c) => c.fn === 'archive:textUsage'));
+    }
+    if (now) {
+      await sync.archiveLimits(10 * 1024 ** 3);
+      assert.deepEqual(calls.find((c) => c.fn === 'archive:setLimits')!.args.text, 10 * 1024 ** 3);
+      await sync.archiveLimits();
+      assert.ok(calls.some((c) => c.fn === 'archive:textLimits'));
+    } else await assert.rejects(sync.archiveLimits(), /no archive limits yet/);
+    await sync.stop();
+  }
+});
+
+test('tb archive search asks Convex only from API 178 and on the owner key, as this runner', async () => {
+  for (const [api, key] of [[178, undefined], [177, undefined], [178, `tbr_${'a'.repeat(64)}`]] as const) {
+    const { sync, calls } = setup({ apiVersion: api });
+    sync.start();
+    await sync.flushNow();
+    if (key) (sync as unknown as { deps: { key: string } }).deps.key = key;
+    if (key) assert.throws(() => sync.archiveFind(), /only the main Mac/);
+    else if (api < 178) assert.throws(() => sync.archiveFind(), /API 177\) has no search/);
+    else {
+      const find = sync.archiveFind();
+      await find.search({ query: 'words', mode: 'ranked' });
+      const [call] = calls.filter((c) => c.fn === 'archive:search');
+      assert.equal(call!.kind, 'action');
+      assert.deepEqual({ ...call!.args, key: undefined }, { key: undefined, runnerId: find.runnerId, query: 'words', mode: 'ranked' });
+    }
+    await sync.stop();
+  }
+});
+
+test('the other computers are asked of only from API 181, or 182 on a runner key, once it has said so since the start, its refusals as they come', async () => {
+  for (const [api, key, cant] of [[181, undefined, undefined], [180, undefined, 'tooOld'], [182, `tbr_${'a'.repeat(64)}`, undefined], [181, `tbr_${'a'.repeat(64)}`, 'tooOld']] as const) {
+    const { sync, calls } = setup({ apiVersion: api });
+    let heard = 0;
+    (sync as unknown as { deps: { backendHeard?: () => void } }).deps.backendHeard = () => void (heard += typeof sync.archiveElsewhere() === 'string' ? 100 : 1);
+    // A version kept from before the start: words sent to an older one would be in its log.
+    (sync as unknown as { backendApiVersion?: number }).backendApiVersion = 181;
+    assert.equal(sync.archiveElsewhere(), 'away');
+    sync.start();
+    await sync.flushNow();
+    const deps = (sync as unknown as { deps: { key?: string } }).deps;
+    // Told as it's first heard from, and by then it can be asked.
+    assert.equal(heard, api >= 181 ? 1 : 100);
+    if (key) deps.key = key;
+    const b = sync.archiveElsewhere();
+    if (cant) assert.equal(b, cant);
+    else {
+      assert.ok(typeof b !== 'string');
+      await b.search({ query: 'words', mode: 'exact', asker: { threadId: T }, elsewhere: true, withinMs: 8000 });
+      await b.read({ threadId: T, fromSeq: 5, asker: { threadId: T } });
+      await b.others();
+      const { runnerId } = sync as unknown as { runnerId: string };
+      assert.deepEqual(calls.filter((c) => c.fn.startsWith('archive:')).map((c) => [c.kind, c.fn, { ...c.args, key: 'k' }]), [
+        ['action', 'archive:search', { key: 'k', runnerId, query: 'words', mode: 'exact', asker: { threadId: T }, elsewhere: true, withinMs: 8000 }],
+        ['action', 'archive:readText', { key: 'k', runnerId, threadId: T, fromSeq: 5, asker: { threadId: T } }],
+        ['query', 'archive:others', { key: 'k', runnerId }],
+      ]);
+      (sync as unknown as { post: () => Promise<never> }).post = () => Promise.reject(Object.assign(new Error('x'), { data: { kind: 'forbidden', message: 'x' } }));
+      await assert.rejects(b.others(), (e: { data?: { kind?: string } }) => e.data?.kind === 'forbidden');
+      deps.key = undefined;
+      assert.equal(sync.archiveElsewhere(), 'off');
+    }
+    await sync.stop();
+  }
+});
+
+test("a call an agent waits on is let go of after 12 s, a search by hand after 40", async (t) => {
+  const limits: number[] = [];
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => (limits.push(ms), timeout(ms)));
+  const post = convexPoster('https://x.convex.cloud', (async () => Response.json({ status: 'success', value: null })) as unknown as typeof fetch);
+  for (const [fn, args] of [['archive:search', { withinMs: 8000 }], ['archive:search', {}], ['archive:readText', {}], ['archive:others', {}], ['sync:heartbeat', {}]] as const) await post('action' as 'query', fn, args);
+  assert.deepEqual(limits, [12_000, 40_000, 12_000, 12_000, 15_000]);
+});
+
+test("the archive's index segments (archive-put.ts) only from API 169 and the owner key: none of their calls before", async () => {
+  for (const api of [168, 169]) {
+    const { sync, calls } = setup({ apiVersion: api });
+    sync.start();
+    await sync.flushNow();
+    const t = sync.archiveText();
+    assert.ok(t && t !== 'tooOld');
+    assert.equal(t.segments !== undefined, api >= 169, `api ${api}`);
+    assert.equal(t.segmentsOwnerOnly, undefined);
+    if (t.segments) {
+      await t.segments.liveSegments();
+      await t.segments.indexUploadUrl({ bytes: 10, replaces: [], put: 'p1' });
+      await t.segments.putSegment({ put: 'p1', span: { t0: 0, t1: null }, replaces: [] });
+      // A part goes with the time its size takes at a slow link (indexPartTimeoutMs), not the 15 s of any POST.
+      const limits: (number | undefined)[] = [];
+      (sync as unknown as { upload: (u: string, b: Uint8Array, m: string, ms?: number) => Promise<string> }).upload = async (_u, _b, _m, ms) => (limits.push(ms), 'st');
+      await t.segments.upload('https://x.convex.site/archive/upload?ticket=t', new Uint8Array(8 * 1024 * 1024));
+      assert.deepEqual(limits, [indexPartTimeoutMs(8 * 1024 * 1024)]);
+      assert.deepEqual(
+        calls.filter((c) => c.fn.startsWith('archive:') && /Segment|indexUpload/.test(c.fn)).map((c) => [c.fn, c.args.key, c.args.runnerId]),
+        [
+          ['archive:liveSegments', 'k', 'r1'],
+          ['archive:indexUploadUrl', 'k', 'r1'],
+          ['archive:putSegment', 'k', 'r1'],
+        ],
+      );
+      // A runner on a key of its own: none before 179 (Convex took segments from the owner key only).
+      (sync as unknown as { deps: { key: string } }).deps.key = 'tbr_mini';
+      const mine = sync.archiveText();
+      assert.ok(mine && mine !== 'tooOld' && mine.segments === undefined && mine.segmentsOwnerOnly === true);
+    }
+    await sync.stop();
+  }
+});
+
+test('a runner on a key of its own puts its index segments from API 179 on', async () => {
+  for (const api of [178, 179]) {
+    const { sync, calls } = setup({ apiVersion: api });
+    sync.start();
+    await sync.flushNow();
+    (sync as unknown as { deps: { key: string } }).deps.key = 'tbr_mini';
+    const t = sync.archiveText();
+    assert.ok(t && t !== 'tooOld');
+    assert.deepEqual([t.segments !== undefined, t.segmentsOwnerOnly], api >= 179 ? [true, undefined] : [false, true], `api ${api}`);
+    await t.segments?.liveSegments();
+    assert.deepEqual(calls.filter((c) => c.fn === 'archive:liveSegments').map((c) => [c.args.key, c.args.runnerId]), api >= 179 ? [['tbr_mini', 'r1']] : []);
+    await sync.stop();
+  }
+});
+
+test('what a runner says of its index goes only to a backend of 178 or later, whichever key it has; and that a segment lacks something', async () => {
+  for (const [api, key, says] of [
+    [177, 'k', false],
+    [178, 'tbr_mini', true],
+    [178, 'k', true],
+  ] as const) {
+    const { sync, calls } = setup({ apiVersion: api });
+    sync.start();
+    await sync.flushNow();
+    (sync as unknown as { deps: { key: string } }).deps.key = key;
+    const t = sync.archiveText();
+    assert.ok(t && t !== 'tooOld');
+    assert.equal(t.report !== undefined, says, `${api} ${key}`);
+    await t.report?.(null);
+    await t.report?.({ cant: 'unsure' }, 4, 9);
+    assert.equal(t.movedIn !== undefined, says);
+    await t.movedIn?.([{ threadId: 'a', at: 1 }]);
+    assert.deepEqual(calls.filter((c) => c.fn === 'archive:movedIn').map((c) => c.args), says ? [{ key, runnerId: 'r1', threads: [{ threadId: 'a', at: 1 }] }] : []);
+    assert.deepEqual(
+      calls.filter((c) => c.fn === 'archive:indexReport').map((c) => c.args),
+      says ? [{ key, runnerId: 'r1', report: null }, { key, runnerId: 'r1', report: { cant: 'unsure' }, taken: 4, after: 9 }] : [],
+    );
+    await t.segments?.putSegment({ put: 'p', span: { t0: 0, t1: null }, replaces: [], lacks: true });
+    assert.deepEqual(calls.filter((c) => c.fn === 'archive:putSegment').map((c) => c.args.lacks), key === 'k' ? [says ? true : undefined] : []);
+    await sync.stop();
+  }
+});
+
+test("a file's own seqs go only to a backend of 178 or later; an older one would refuse the stretch", async () => {
+  for (const api of [177, 178]) {
+    const { sync, calls } = setup({ apiVersion: api });
+    sync.start();
+    await sync.flushNow();
+    const t = sync.archiveText();
+    assert.ok(t && t !== 'tooOld');
+    await t.addText({ threadId: 'T', fromSeq: 0, toSeq: 3, rules: 1, format: 1, events: 2, files: [{ storageId: 'f', sha256: 'a', first: 1, last: 2 }] });
+    const sent = calls.find((c) => c.fn === 'archive:addText')!.args;
+    assert.deepEqual([sent.files, sent.toSeq], [[{ storageId: 'f', sha256: 'a', ...(api >= 178 ? { first: 1, last: 2 } : {}) }], 3]);
+    await sync.stop();
+  }
+});
+
+test('a claim says the thread comes into a private folder only to a backend of 178 or later; an older one would refuse it', async () => {
+  for (const api of [177, 178]) {
+    const { sync, calls } = setup({ apiVersion: api });
+    sync.start();
+    await sync.flushNow();
+    (sync as unknown as { subscriber: unknown }).subscriber ??= {};
+    const moves = sync.movesBackend()!;
+    await moves.call('moveClaim', { moveId: 'm1', private: true });
+    await moves.call('moveClaim', { moveId: 'm2' });
+    assert.deepEqual(
+      calls.filter((c) => c.fn === 'moves:moveClaim').map((c) => [c.args.moveId, c.args.private]),
+      [
+        ['m1', api >= 178 ? true : undefined],
+        ['m2', undefined],
+      ],
+      `api ${api}`,
+    );
+    await sync.stop();
+  }
+});
+
+// Review, 20 Dec 2026: only a read of a job whose start this runner never saw
+// (since its head, after a restart) is marked `unknownJob`; one whose start it
+// saw and withheld, or that the static rules withhold (a /tasks/<id>.output
+// file), is not.
+test('only a read of a job never seen to start is marked as one this runner lost track of', () => {
+  const c = new BodyCollector();
+  c.see(T, call(1, 'u', { command: 'cat .env', run_in_background: true }));
+  c.see(T, result(2, 'u', 'Command running in background with ID: job9'));
+  c.see(T, call(3, 'a', { bash_id: 'job9' }));
+  assert.deepEqual(c.see(T, result(4, 'a')), [{ threadId: T, seq: 3, from: 3, withheld: true, reason: 'output of an earlier command' }], 'seen, and withheld: not lost track of');
+  c.see(T, call(5, 'b', { bash_id: 'job1' }));
+  assert.deepEqual(c.see(T, result(6, 'b')), [{ threadId: T, seq: 5, from: 5, withheld: true, reason: 'output of an earlier command', unknownJob: true }]);
+  c.see(T, call(7, 'c', { command: 'cat /private/tmp/x/tasks/abc.output' }));
+  assert.equal(c.see(T, result(8, 'c'))[0]!.unknownJob, undefined, 'the static rule');
+  assert.deepEqual(prepareBody({ threadId: T, seq: 5, withheld: true, reason: 'output of an earlier command', unknownJob: true }, id), { threadId: T, seq: 5, withheld: true, reason: 'output of an earlier command', unknownJob: true });
+});
+
+test('the mark goes only to a backend that takes it (API 162)', async () => {
+  for (const apiVersion of [161, 162]) {
+    const { sync, see, sent } = setup({ apiVersion });
+    sync.start();
+    await sync.flushNow();
+    see(call(1, 'b', { bash_id: 'job1' }));
+    see(result(2, 'b'));
+    await sync.flushNow();
+    assert.equal(sent()[0]!.unknownJob, apiVersion >= 162 ? true : undefined, `${apiVersion}`);
+    await sync.stop();
+  }
+});
+
+// The backend keeps a full body that has its answer over a stand-in marked
+// `unknownJob` at its seq (convex/sync.ts appendBodies): a runner that lost
+// track of the job (a restart's catch-up re-learns jobs only from its head).
+// Every other stand-in still replaces: a secret file's after an early send,
+// one whose start a newer runner judges unsafe, the static job-output rule's;
+// and a marked one replaces an early body sent with no answer yet.
+test('the backend keeps a full body only over a stand-in for a job its runner lost track of', async () => {
+  const { sha256 } = load('lib') as { sha256: (s: string) => Promise<string> };
+  const bsync = load('sync');
+  const KEY_MINI = 'tbr_mac-mini';
+  for (const key of [KEY_MINI, 'owner-key']) {
+    process.env.RUNNER_KEY = 'owner-key';
+    delete process.env.RUNNER_KEY_NEXT;
+    process.env.CONVEX_SITE_URL = 'https://site.example';
+    const b = memoryBackend();
+    await b.ctx.db.insert('runnerKeys', { runnerId: 'cb921b2447ea', keyHash: await sha256(KEY_MINI), name: 'mac-mini', createdAt: 1 });
+    await b.ctx.db.insert('runners', { runnerId: 'cb921b2447ea', name: 'mac-mini', version: 'v', startedAt: 'x', draining: false, threadCount: 1, lastSeenAt: Date.now() });
+    await backendCall(b.ctx, bsync.upsertThreads, { key, threads: [{ threadId: 'T', runnerId: key === KEY_MINI ? 'cb921b2447ea' : 'laptop000001', ...THREAD_BASICS, title: 'T', view: 'inbox', needsYou: false }] });
+    const write = (bodies: Record<string, unknown>[]) => backendCall(b.ctx, bsync.appendBodies, { key, bodies: bodies.map((x) => ({ threadId: 'T', ...x })) });
+    const rows = () => b.rows('eventBodies').sort((x, y) => (x.seq as number) - (y.seq as number)).map((r) => [r.seq, r.withheld === true ? `withheld: ${r.reason as string}` : r.text]);
+    const earlier = { withheld: true, reason: 'output of an earlier command' };
+    await write([
+      { seq: 1, text: 'what job1 printed', ok: true },
+      { seq: 2, text: 'early', ok: true },
+      { seq: 3, ...earlier, unknownJob: true },
+      { seq: 4, text: 'leaked by an older runner', ok: true },
+      { seq: 5, input: '{"bash_id":"job1"}' },
+    ]);
+    await write([
+      { seq: 1, ...earlier, unknownJob: true },
+      { seq: 2, withheld: true, reason: 'secret file' },
+      { seq: 3, text: 'what job2 printed', ok: true },
+      { seq: 4, ...earlier },
+      { seq: 5, ...earlier, unknownJob: true },
+    ]);
+    assert.deepEqual(
+      rows(),
+      [[1, 'what job1 printed'], [2, 'withheld: secret file'], [3, 'what job2 printed'], [4, 'withheld: output of an earlier command'], [5, 'withheld: output of an earlier command']],
+      key,
+    );
+    assert.ok(b.rows('eventBodies').every((r) => r.unknownJob === undefined), 'the mark is not stored');
+  }
+});
+

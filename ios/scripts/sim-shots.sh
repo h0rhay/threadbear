@@ -8,6 +8,7 @@
 #
 #   ios/scripts/sim-shots.sh [dir] [--dark]
 #   SIM_NAME="Threadbear App Store" ios/scripts/sim-shots.sh ios/appstore/screenshots
+#   SHOTS="tasks tasks-grouped" ios/scripts/sim-shots.sh   only the shots named
 set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT=${1:-/tmp/tb-shots}
@@ -31,29 +32,73 @@ xcrun simctl install "$SIM" "$DD/Build/Products/Debug-iphonesimulator/Threadbear
 # shot <name> [launch args...]: on the sample threads, unless the first arg is --unpaired.
 shot() {
   local name=$1; shift
+  [[ -n "${SHOTS:-}" && " $SHOTS " != *" $name "* ]] && return 0
   local args=(-ThreadbearFake)
   [[ "${1:-}" == --unpaired ]] && { args=(); shift; }
   xcrun simctl launch --terminate-running-process "$SIM" com.mikecann.threadbear "${args[@]}" "$@" >/dev/null
   sleep 3
-  xcrun simctl io "$SIM" screenshot "$OUT/$name.png" >/dev/null 2>&1
+  # A Duo has two screens, so one has to be named: the outer, as it starts folded.
+  local screen=()
+  [[ "${SIM_DEVICE:-}" == "iPhone Duo" ]] && screen=(--display=1)
+  xcrun simctl io "$SIM" screenshot "${screen[@]}" "$OUT/$name.png" >/dev/null 2>&1
   echo "$OUT/$name.png"
 }
 shot inbox
+shot avatar-menu -ThreadbearAvatarMenu
+[[ -z "${AVATAR:-}" ]] || shot avatar-picture -ThreadbearAvatarMenu -ThreadbearAvatar "$AVATAR" -ThreadbearTaskWorkspace -ThreadbearRunners
+shot inbox-tasks -ThreadbearTaskWorkspace
+shot tasks-in-inbox -ThreadbearTaskWorkspace -ThreadbearInboxTasks
 shot search -ThreadbearSearch settings
 shot approval -ThreadbearOpen a1
 shot question -ThreadbearOpen a2
 shot reply -ThreadbearOpen a3
+shot asks-note -ThreadbearOpen a3 -ThreadbearAskNote "Not yet, wait until they've replied. Can you put the prices on the page first?"
+shot worked-open -ThreadbearOpen a3 -ThreadbearWorkedOpen
 shot running -ThreadbearOpen a5
 shot folded -ThreadbearOpen a8
+shot notes -ThreadbearNotes -ThreadbearOpen notes
+shot notes-open -ThreadbearNotes -ThreadbearOpen notes -ThreadbearNotesOpen
+shot notes-wake -ThreadbearNotes -ThreadbearOpen nap -ThreadbearNotesOpen
+shot done-tasks -ThreadbearOpen a4
+shot save-task-row -ThreadbearOpen a4 -ThreadbearTaskWorkspace
+shot save-task -ThreadbearOpen a4 -ThreadbearTaskWorkspace -ThreadbearSaveTask
+shot saved-task -ThreadbearOpen a4 -ThreadbearTaskWorkspace -ThreadbearSavedTask
 shot project -ThreadbearProject p_garden
+shot live-pages -ThreadbearLivePages
+shot live-page -ThreadbearLivePages -ThreadbearLivePage
+shot tasks -ThreadbearTasks -ThreadbearTasksLayout list
+shot tasks-sorted -ThreadbearTasks -ThreadbearTasksLayout list -taskSort due
+shot tasks-sorted-tags -ThreadbearTasks -ThreadbearTasksLayout list -taskSort tagsReversed
+shot tasks-board -ThreadbearTasks -ThreadbearTasksLayout board
+shot tasks-month -ThreadbearTasks -ThreadbearTasksLayout month
+shot tasks-month-undated -ThreadbearTasks -ThreadbearTasksLayout month -ThreadbearTasksUndated
+shot task-open -ThreadbearTasks -ThreadbearTasksLayout list -ThreadbearTaskOpen t_work3
+shot task-status -ThreadbearTasks -ThreadbearTasksLayout list -ThreadbearTaskOpen t_work15 -ThreadbearTaskStatusMenu
+shot task-librarian -ThreadbearTasks -ThreadbearTasksLayout list -ThreadbearTaskOpen t_work3 -ThreadbearLibrarian
+shot task-librarian-button -ThreadbearTasks -ThreadbearTasksLayout list -ThreadbearTaskOpen t_work3 -ThreadbearLibrarian -ThreadbearLibrarianAsk "Don't we already have a task for this? Is it a duplicate?"
+shot task-librarian-undo -ThreadbearTasks -ThreadbearTasksLayout list -ThreadbearTaskOpen t_work3 -ThreadbearLibrarian -ThreadbearLibrarianAsk "Make this low priority"
+shot task-librarian-offline -ThreadbearOffline -ThreadbearTasks -ThreadbearTasksLayout list -ThreadbearTaskOpen t_work3 -ThreadbearLibrarian
+shot task-due -ThreadbearTasks -ThreadbearTasksLayout list -ThreadbearTaskDue t_work1
+shot new-task -ThreadbearTaskWorkspace -ThreadbearNewTask -ThreadbearNewTaskText "Get the bike brakes fixed this weekend, they're rubbing on the back wheel. Pretty urgent"
+shot tasks-grouped -ThreadbearTasks -ThreadbearTasksLayout list -taskGroup status -taskShowClosed YES
+shot tasks-views -ThreadbearTasks -ThreadbearTaskViews -ThreadbearTasksLayout list -ThreadbearTasksFilter view:v_garden
 shot december -ThreadbearOpen a5 -ThreadbearBearDate 2026-12-24T12:00
 shot dictating -ThreadbearOpen a3 -ThreadbearDictating
 shot typing-out -ThreadbearOpen a3 -ThreadbearTypingOut
 shot slash-commands -ThreadbearOpen a3 -ThreadbearDraft /co
 shot typed-out -ThreadbearOpen a3 -ThreadbearTypedOut
 shot heard-live -ThreadbearOpen a3 -ThreadbearHeardLive
+shot prs -ThreadbearPRs -ThreadbearOpen prs
+shot council -ThreadbearCouncil attacks -ThreadbearOpen council
+shot council-chair -ThreadbearCouncil chair -ThreadbearOpen council
 shot pictures -ThreadbearPictures -ThreadbearOpen pics
 shot review -ThreadbearOpen a3 -ThreadbearReview
+shot review-several -ThreadbearOpen a3 -ThreadbearReview -ThreadbearReviewTabs
+shot review-marked -ThreadbearOpen a3 -ThreadbearReview -ThreadbearReviewMark
+shot review-marking -ThreadbearOpen a3 -ThreadbearReview -ThreadbearReviewMarking
+shot review-sound -ThreadbearOpen a3 -ThreadbearReview -ThreadbearReviewTabs -ThreadbearReviewOption 3
+shot review-typing -ThreadbearOpen a3 -ThreadbearReview -ThreadbearReviewTabs -ThreadbearReviewTyping
 shot share -ThreadbearOpen a1 -ThreadbearShare
 shot new-thread -ThreadbearCompose "Add a dark mode to the garden planner, matching the system setting"
+shot new-thread-dictating -ThreadbearCompose "Add a dark mode to the garden planner" -ThreadbearDictating
 shot pair --unpaired

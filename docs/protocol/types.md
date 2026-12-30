@@ -85,13 +85,17 @@ type ResetHint = {
 }
 
 // "ultra" is Codex's multi-agent level. Claude never offers it.
-type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+// "persistent" is Codex's Persistent mode (GPT-6.3-Astra): a turn that keeps
+// working for hours, sent to Codex as turn/start's `effort`. Only a model
+// whose `effortLevels` list it takes it; apps that don't know it ignore it.
+type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent"
 
 type ModelChoice = {
   id: string            // what to send as `model` ("opus", "claude-fable-5-1[1m]", "gpt-6-luna")
   model: string         // the full id it runs as ("claude-opus-5-5")
   title: string         // "Opus 5.5"
   description?: string
+  supportsFastMode?: true // the login offers Fast for this model (local desktop only)
   effortLevels?: EffortLevel[] // absent when the model takes no effort level
   defaultEffort?: EffortLevel  // the model's own level, when the CLI says (Codex)
 }
@@ -113,6 +117,7 @@ type AccountUsage = {
   stale?: boolean       // Token Stats hasn't written for 15 minutes and
                         // there's no live reading since
   blocked?: boolean     // the provider says this login is at its limit
+  spendLimitUntil?: string // Claude spend limit, ISO time to retry this login
   notice?: string       // Token Stats' own note ("64,390 credits · 2 limit resets available")
   resets?: { available: number, nextExpiresAt?: string, readAt?: string }
                         // Codex: the usage resets it has left, from the newest
@@ -159,6 +164,7 @@ type Pool = {
   title: string         // "Claude"
   accountIds: string[]  // in order; may mix providers
   folders?: string[]    // ~ allowed; a new thread under one starts on this pool
+  keepThreads?: true    // with folders: their threads run on its logins only (Kept folders)
   icon?: string         // an SF Symbol name Mike picked ("leaf"); absent, the app picks one
   builtIn?: boolean     // from the code default, not runner.json
   backup?: Record<string, boolean> // per login id: true marks it a backup, false a main
@@ -179,11 +185,15 @@ type ThreadSummary = {
   cwd: string
   accountId: string     // the login it runs on now (a pool thread's can change; see Pools)
   poolId?: string       // the pool that picks its login. Absent: pinned to accountId
+  keptPoolId?: string   // the pool its folder keeps its threads on, as last seen (Kept folders)
   waitingForRoom?: { until: string, accountId?: string } // every login in its
                         // pool is out of room; it carries on by itself at
                         // `until`. accountId: the login it's waiting on
   carryOnAtReset?: false // Mike turned off carrying on by itself after a
                         // limit (Pools, "Waiting"). Absent: on
+  cloudStart?: { step: 'setup' | 'starting' | 'github' | 'failed'; message?: string;
+    repo?: string } // held on this Mac until it has started on Cloud
+    // (docs/protocol/cloud-start.md; GitHub's code is in `cloudRunner.state`)
   waitingForNetwork?: { since: string } // its last turn couldn't reach the
                         // API; it carries on by itself once the runner
                         // reaches it again (Pools, "A turn that lost the
@@ -207,7 +217,11 @@ type ThreadSummary = {
   asksAfterJobs?: true  // those asks wait until the thread's own shell jobs end (Needs you)
   createdAt: string
   updatedAt: string
-  lastActivityAt: string
+  lastActivityAt: string // moves as a turn starts and ends, and with each
+                        // message sent into one
+  turnStartedAt?: string // when the turn under way started, only during one:
+                        // what a working row's timer counts from (without
+                        // it, lastActivityAt)
   snoozedUntil?: string
   snoozedUntilRestart?: true // hibernating until the runner next starts;
                         // snoozedUntil is then 9999-12-31T00:00:00.000Z
@@ -215,12 +229,17 @@ type ThreadSummary = {
                         // if that comes first (hibernation.md, "Or if inbox empties")
   snoozedUntilRelease?: true // with snoozedUntilRestart: only a start on
                         // another release than the one it went to sleep on
-  wakeWhen?: { said: string, topic?: string, pending?: true, agent?: true }
+  wakeWhen?: { said: string, topic?: string, person?: string, watched?: true, pending?: true, agent?: true }
                         // hibernated in Mike's words (Hibernate in words);
                         // only while snoozedUntil is set. `agent`: its own
                         // agent set it (end_turn's snooze); with an
                         // "unlanded" loose end it's waiting to land, and
-                        // the sidebar puts it under Running
+                        // the sidebar puts it under Running. `person`: who
+                        // it waits for and to do what, when that's a person,
+                        // worded to follow "Waiting for" ("Priya to send the
+                        // test files"); then never waiting to land.
+                        // `watched`: an email or direct message can wake it
+                        // (hibernation.md, "The reply that woke it")
   waitingOn?: { threadId, title, until?, done?: true }[] // hibernating until these
                         // threads finish (end_turn's waitFor); only
                         // while snoozedUntil is set
@@ -231,14 +250,21 @@ type ThreadSummary = {
   awaitingRuns?: true   // hibernating until GitHub workflow runs finish
                         // (end_turn's waitForRuns); only while snoozedUntil
                         // is set. Under Running as "Until its GitHub workflows finish".
+  waitingForWork?: { what: string, line: string } // its own work a schedule
+                        // it booked watches (Schedule.waitingFor), and a line
+                        // on when that's looked at. Drawn "Waiting for <what>"
+                        // while waitState is job. The phone's row says it as `working`.
   awaitingApp?: { commit?, short? } // waiting to hear the app restarted onto
                         // a build with this commit (wait_for_app_restart),
                         // hibernating or not, and under a day old; {} when
                         // there's no commit to look for. The Updates panel
                         // lists these threads with whether the running,
                         // ready or building app has the commit.
-  startedBy?: { kind, label, icon?, threadId?, threadTitle?, why? } // who
-                        // started it when Mike didn't (Who started a thread)
+  startedBy?: { kind, label, icon?, threadId?, threadTitle?, why?, passedBack? } // who
+                        // started it when Mike didn't (Who started a thread);
+                        // passedBack: true when another runner passes its
+                        // replies back to that thread (runners.md, New
+                        // threads there), dropped when it moves
   outside?: { source: string, since: string } // outside content (an email)
                         // started its agent's work without Mike since he last
                         // wrote: until he does, it runs on no more than Auto
@@ -258,6 +284,11 @@ type ThreadSummary = {
                         // also adds a system.note ("Woke up after
                         // hibernating for a day.") Mirrored to the phone's
                         // row from backend API 13
+  keepWaiting?: { id: string, from: string, app?: string } // someone's
+                        // email or message woke it from a wait in words, and
+                        // threads.keepWaiting can still put it back: its id,
+                        // who sent it and the chat app, as on that message's
+                        // `reply` (hibernation.md, "Not it, keep waiting")
   archivedAt?: string
   archivedBy?: "mike" | "agent" | "threadbear" // who archived it; only
                         // while archivedAt is set (Who archived a thread)
@@ -268,15 +299,6 @@ type ThreadSummary = {
                         // and the strong model's one line on why you didn't
                         // need to see it. Only while archivedAt is set and
                         // archivedBy is "threadbear" (threads.md, "Inbox guess")
-  coordinatorProjectId?: string // Optional project coordinator. Nonempty project id;
-                        // identifies the project home to open on desktop. Sorts
-                        // through the ordinary sections (Hibernating when idle,
-                        // Inbox when needing the user, Starred when starred).
-                        // Missing or malformed: ordinary thread.
-                        // Mirrored in thread/index rows from backend API 102.
-                        // No registry on another Mac is required to show its row.
-                        // Reading leaves open questions waiting; replying uses
-                        // the ordinary message and card-answer paths.
   starredAt?: string    // Mike starred it, at this time: it stays in the
                         // Starred section above the Inbox, hibernating or
                         // not, oldest star first. Kept while archived, when
@@ -291,10 +313,11 @@ type ThreadSummary = {
   contextWindow?: number // the model's context window, when the CLI reports it
                         // (Claude: its result's modelUsage, for the session's model)
   costUsd?: number      // total for the thread so far, if known (Codex reports none)
-  panels?: Panel[]      // from the folder's patches (see Patches); absent when there are none
+  panels?: Panel[]      // plugins' and the built-in ones (see Patches); absent when there are none
   actions?: Action[]    // likewise
-  hooks?: Hook[]        // likewise
-  patches?: PatchInfo[] // the patches that apply to the folder; absent when there are none
+  patches?: PatchInfo[] // what of the folder's own has a say (see Patches): its
+                        // worktree.json, its Claude Code settings while they
+                        // wait, and what's built in; absent when there's none
   background?: BackgroundTask[] // what the live CLI is still running in
                         // the background: sub-agents and shell jobs
                         // started with run_in_background, Monitor and the
@@ -341,6 +364,21 @@ type ThreadWorktree = {
   path: string          // the worktree's root folder
 }
 
+// Something still open on a done card (see Loose ends in threads.md).
+type LooseEnd = {
+  kind: "unlanded" | "uncommitted" | "unpushed" | "unmerged" | "thread" | "running" | "scheduled"
+                        // show an unknown kind as its text
+  text: string          // the whole line in plain words: "PR #59 in
+                        // components-submissions-directory isn't merged"
+  threadId?: string     // thread: the thread it started
+  at?: string           // scheduled: when it runs next
+  url?: string          // unmerged with an open PR: the PR's address,
+                        // "https://github.com/<owner>/<repo>/pull/59"
+  label?: string        // with url: the chip's words, "<repo> #59"
+  after?: string        // with url: the words after the chip, "isn't merged"
+                        // or "is still a draft"
+}
+
 // A project a thread is in, as its summary shows it.
 type ThreadProject = {
   id: string
@@ -356,7 +394,7 @@ type ThreadProject = {
 }
 
 type Action = {
-  id: string            // "<patch>.<slug of the title>": "reseed.reseed-dev-db"
+  id: string            // "plugin.<plugin id>.<its id>", or a built-in's: "worktree.land"
   title: string
   kind: "command" | "prompt" | "url"
   command?: string      // kind "command": run by `actions.run`, in `folder`
@@ -366,101 +404,90 @@ type Action = {
                         // on: no RPC, nothing in the transcript. The phone
                         // gets these through Sync (`links`) for active
                         // (unarchived) threads; archived threads omit them so
-                        // listing the den never kicks off folder patch reads.
+                        // listing the den never reads their folders.
                         // An older
                         // client reads the unknown kind as a command and
                         // calls `actions.run`, which opens it on the runner's
                         // Mac and answers `{ ok: true, durationMs }`
-  patch: string
-  folder?: string       // where the command runs: the project folder the
-                        // patch came from. Absent: the thread's own folder
-  projectId?: string    // the project whose folder gave it (see Projects)
+  patch: string         // who gave it: "plugin:<plugin id>", or "worktree" or
+                        // "council" for the runner's own
+  folder?: string       // where the command runs: the project folder it's
+                        // for. Absent: the thread's own folder
   note?: string
-  icon?: string         // an SF Symbol for the chip: the action's own `icon`,
-                        // else its patch file's; absent: the client's default
-  badge?: number        // see Patches, "Live state"
-}
-
-type Hook = {
-  id: string            // "<patch>.<slug of the title>"
-  title: string
-  on: "turn.end"        // when it runs: after a turn the agent completed (not one it was interrupted in, or failed)
-  command: string       // run in `folder`, as an action's command is
-  exec?: string         // for a patch trusted by its hash: what the runner
-                        // really runs, `command`'s script by absolute path
-                        // (see "Trusting a repo's patches"); show `command`
-  edited?: string       // only after a turn that edited a file matching this glob, relative to `folder` ("**/*.ts")
-  tell: "failures" | "always" | "never"  // when its result is sent to the agent as a message (see Patches)
-  patch: string
-  folder?: string       // as Action's; a hook from a project folder only
-                        // sees edits inside that folder
-  projectId?: string
-  note?: string
+  icon?: string         // an SF Symbol for the chip; absent: the client's default
+  iconFile?: string     // or a picture for it instead (absolute path)
+  badge?: number        // a count on it, from what its plugin read
 }
 
 type PatchInfo = {
-  id: string            // "convex", "xcode", or a patch file's name without its extension
-  source: "builtin" | "home" | "project" | "claude" // claude: the thread
+  id: string            // "worktree-setup", "claude-settings", or a built-in's:
+                        // "convex", "xcode"
+  source: "builtin" | "project" | "claude" // project: the repo's
+                        // `.threadbear/worktree.json`. claude: the thread
                         // folder's Claude Code settings, listed only while
                         // they're waiting (see "Trusting a folder's Claude
                         // Code hooks"); a client that doesn't know it shows
                         // it as a project's
-  file?: string         // the module, for home and project patches
+  file?: string         // the worktree.json, or the first settings file
   folder?: string       // set (with projectId) when it came from one of
                         // the thread's projects' folders rather than its
-                        // own: the folder holding `.threadbear/`, or a
-                        // built-in's project folder
+                        // own: a built-in's project folder
   projectId?: string
-  error?: string        // the file couldn't be loaded, and gives nothing until it's fixed
-  untrusted?: "new" | "changed" // a project's patch file that isn't trusted, so
-                        // wasn't loaded and gives nothing: "new" when its repo
-                        // isn't trusted, "changed" when it is but this folder
-                        // waits again or a script it runs by itself changed
-                        // (see "Trusting a repo's patches")
+  error?: string        // it can't be used as it is, and nothing in it runs until it's fixed
+  liveError?: string    // why part of it doesn't run here (a teardown, on Windows)
+  untrusted?: "new" | "changed" // it isn't trusted, so nothing in it runs:
+                        // "new" when its repo's never was, "changed" when it
+                        // was but this folder waits again or a script it runs
+                        // by itself changed (see "Trusting a repo's worktree
+                        // setup")
   hash?: string         // with untrusted: the version patches.trust is checked against
-  helpers?: string[]    // with untrusted: the files in its .threadbear folder
-                        // it imports (absolute)
+  helpers?: string[]    // with untrusted: the other files the hash covers
+                        // (absolute)
+  grants?: string[]     // with untrusted, a folder's Claude Code settings in a
+                        // thread that asks first: what they'd let run without
+                        // asking, in words
   changes?: {          // with untrusted "changed": why (see "What changed")
     note?: string       // the folder waits again, and why
     since?: string      // ISO time the scripts were last approved
-    recheck?: true      // older runners only
     files?: { path: string; was: "changed" | "added" | "removed";
               commits?: { sha: string; subject: string }[]; moreCommits?: number;
               uncommitted?: true; diff?: string }[] // path from the folder holding
                         // .threadbear/; diff: "- ", "+ ", "  " lines, "…" between hunks
   }
-  editsAsk?: string     // a patch that loads without a hash runs something
-                        // Threadbear can't follow, so threads in Ask and Auto
-                        // ask before every file edit: which, why, and what to
-                        // change (see "Agent writes that run as code")
 }
 
 type Panel = {
-  id: string            // unique within the thread: "convex.dashboard", "xcode.simulator"
+  id: string            // unique within the thread: "convex.dashboard", "plugin.<plugin id>.<its id>"
   title: string         // the tab's label
   kind: "url" | "image" | "list" // a page in a web view, a picture the runner
-                        // draws on request, or rows the runner gets from the
-                        // patch on request (see Patches)
+                        // draws on request, or rows the runner gets from its
+                        // plugin on request
   url?: string          // kind "url": the page; also what Open in browser opens
   icon?: string         // an SF Symbol name for its button on the right-hand
                         // rail; absent: the client picks one by kind
-  patch: string         // the patch it came from: "convex", "xcode"
-  projectId?: string    // as Action's
+  iconFile?: string     // or a picture instead (absolute path)
+  patch: string         // where it's from: "plugin:<plugin id>", "convex", "xcode"
+  projectId?: string    // a built-in one's: the project whose folder gave it (see Projects)
   note?: string         // one line about it: the deployment, the project
-  convex?: {            // the built-in Convex panel for a cloud deployment:
+  badge?: number        // a count on its button, from what its plugin read
+  summary?: string      // a line or few (at most four) for its card in Highlights
+  convex?: {            // the built-in Convex panel for a cloud deployment,
+                        // or a project's local one (`local:`):
     deployment: string  // its name, "happy-otter-123"
     deploymentUrl: string // "https://happy-otter-123.convex.cloud": only
                         // ever the deployment's own <name>[.<region>].convex.cloud,
                         // as it's handed a deploy key and comes from an env
                         // file a cloned repo writes; any other URL, a custom
-                        // domain included, gets no `convex`
+                        // domain included, gets no `convex`. A local
+                        // deployment's is "http://127.0.0.1:3210": only
+                        // ever that host over http, with a port
     team?: string       // "mike" and "walkies": what `convex dev` notes
     project?: string    // after CONVEX_DEPLOYMENT in .env.local, if it did
   }                     // a client that knows it shows Convex's embedded
                         // dashboard with panels.convexKey (see "The Convex
                         // panel"); one that doesn't shows `url`
   from?: string         // a panel button's (see Reply buttons): the folder
-                        // whose patch it is, as the thread isn't there
+                        // it's from, as the thread isn't there
 }
 
 // One row of a `list` panel (panels.render).
@@ -480,15 +507,6 @@ type PanelItem = {
                         // section, drawn where it changes ("Waiting · 1"); at most 80 characters
   trailing?: string     // short and faint at the end of the title's line, like a date
                         // ("5d"); at most 24 characters
-  toggle?: {            // a switch drawn as an icon at the end of the title's line, lit
-                        // when on and faint when off; a press sends panels.toggle. Only
-                        // on rows of a panel whose patch has a `toggle` function (see
-                        // Patches, "Row toggles"); dropped from any other panel's rows
-    id: string          // what panels.toggle hands back; at most 200 characters
-    on: boolean
-    icon?: string       // an SF Symbol name; absent: "power"
-    title?: string      // its tooltip ("Auto-fix #812"); at most 80 characters
-  }
 }
 
 // A grouping above folders that carries goals, state and notes forward
@@ -496,7 +514,7 @@ type PanelItem = {
 type Project = {
   id: string            // "p_" and 8 hex characters
   title: string
-  folders: string[]     // absolute paths, in the order patches load from them
+  folders: string[]     // absolute paths, in the order their panels come
   goals: string         // a few lines: what it's for, what done looks like
   state: string         // a few lines: where it's up to, what's next
   notes: string         // markdown: decisions, gotchas, commands, links
@@ -565,6 +583,10 @@ type LibrarianReason =
                         // were rewritten shorter (an entry only: threadId is
                         // "", projectIds has the project; the old notes are
                         // kept in <data dir>/project-notes, the last 5 each)
+  | "tasks"             // a project's open tasks or questions nobody had
+                        // changed in a week, or past their date, were closed
+                        // as already settled or overtaken (an entry only:
+                        // threadId is "", projectIds has the project)
 
 type LibrarianJob = {
   threadId: string
@@ -628,6 +650,22 @@ type BackgroundTask = {
                         // to start a turn of its own to read its result
                         // (the runner counts it for up to 15 s, until that
                         // turn starts)
+  state?: BackgroundState // what it's really doing, between turns. Absent
+                        // when the runner can't tell (Codex, Windows, a
+                        // monitor, output it can't read): clients then say
+                        // "1 job", never a guess
+}
+
+// Worked out every 30 s by the runner (job-state.ts, docs/protocol/updates.md,
+// "What a background job is doing"). Clients count the minutes from `since`
+// themselves, so it's sent only when it changes. A client treats an `is` it
+// doesn't know as absent
+type BackgroundState = {
+  is: "queued"          // waiting for a turn: on a shared build machine, or to land
+    | "working"         // it has written output or used the CPU lately
+    | "quiet"           // 30 minutes without either
+  since: string         // ISO: when it joined the line, started (or got its
+                        // turn), or was last seen doing anything
 }
 
 type ImageRef = {
@@ -681,6 +719,9 @@ type Schedule = {
                         // against this; one not known counts as Ask for
                         // raising it and Full for what its runs reach.
                         // Never stored.
+  waitingFor?: string   // only with threadId: the work that thread started
+                        // outside its CLI and is waiting on ("the YouTube
+                        // upload"); puts it under Running (Wait state)
   paused: boolean
   createdAt: string
   updatedAt: string
@@ -715,45 +756,12 @@ type RunnerInfo = {
   online: boolean       // heard from in the last 3 minutes
   lastSeenAt?: string
   self: boolean         // the runner answering
-  // What its last heartbeat said, for the app's Runners panel. Absent from
+  // What its last heartbeat said, for the app's Settings > Runners. Absent from
   // an older runner.
   version?: string      // RUNNER_VERSION
   release?: string      // the release it runs (release.ts), when it runs one
   startedAt?: string    // when that runner process started
   draining?: boolean    // an old release finishing its threads in a handover
-  screenUrl?: string    // experiment runnerScreens: a web address for its
-                        // screen (a Voxl stream, say) from the answering
-                        // runner's runner.json `screens`, by name or id.
-                        // Only https, or http on loopback, and without its
-                        // query or fragment (a sign-in like `?token=` stays
-                        // out of a list any thread may read): screen.open
-                        // gives the app the whole address. Wins over `screen`
-                        // when both are there
-  screen?: RunnerScreen // experiment runnerScreens: the screen Threadbear
-                        // sets up on that Mac (runner/src/screen.ts). Only
-                        // while the answering runner has the experiment
-                        // on, and only for a runner that can have one (a
-                        // Mac, on a runner and backend new enough, API 132)
-}
-
-// A runner's own screen (experiment runnerScreens): Voxl on that Mac behind
-// `tailscale serve`, set up by runner/src/screen.ts.
-type RunnerScreen = {
-  state: "off" | "starting" | "needs-permission" | "on" | "failed"
-  // What macOS hasn't allowed yet. "screen" (Screen Recording) makes the
-  // state needs-permission; "input" (Accessibility) alone leaves it "on",
-  // view only: clicks and keys are ignored.
-  needs?: ("screen" | "input")[]
-  message?: string      // failed: why, one short sentence
-  host?: string         // its tailnet name (MagicDNS, no trailing dot), once
-                        // known: where the screen is, and what screen.approve's
-                        // thread reaches over VNC and ssh. Another runner's
-                        // is used only when the main Mac's own Tailscale
-                        // lists it as a peer
-  port?: number         // the port it's served on there, once known (from a
-                        // backend of API 133; 6901 when left out). A changed
-                        // screen.port in runner.json takes effect at the next
-                        // off and on
 }
 
 // The runner's settings, as the Settings window shows them. Everything here
@@ -812,6 +820,19 @@ type Settings = {
                         // (runner/src/runner/pr-watch.ts); runner.json
                         // prAutoFix, on unless false. Absent from an older
                         // runner: clients show no switch
+  prAutoFixAlso?: string[]   // where that happens by itself, beyond the gh
+  prAutoFixNever?: string[]  // login's own repos: each entry an owner
+                        // ("acme"), a repo ("acme/api") or "*" for every
+                        // repo. Never wins over Also and over your own.
+                        // runner.json prAutoFixAlso and prAutoFixNever,
+                        // empty unless set. Absent from an older runner:
+                        // clients show no boxes
+  outsideHold?: boolean // outside content (an email) reaching a thread with
+                        // nobody watching holds it back (docs/protocol/
+                        // outside.md); runner.json outsideHold, on unless
+                        // false. Only the user changes it: a thread key's
+                        // settings.update with it is refused. Absent from an
+                        // older runner: clients show no switch
   fullSync: boolean     // full sync, as runner.json's sync.full says; it
                         // takes effect when the runner next starts
                         // (docs/convex-backend.md, "Full sync"; `tb settings full on|off`)

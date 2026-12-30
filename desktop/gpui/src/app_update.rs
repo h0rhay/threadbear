@@ -4,7 +4,7 @@
 // desktop/ in the checkout it was built from, and when that differs from what's
 // running it waits for main to be quiet (runner.json's updateQuietMinutes, two
 // by default) before building the latest main into
-// ~/Applications/.Threadbear GPUI.app.next
+// ~/Applications/.Threadbear.app.next
 // (desktop/scripts/stage-update.sh, from the bundle). The Rust release build
 // takes every core for minutes, so the script builds on a Mac among
 // runner.json's updateBuildHosts and only the binaries come back. Check hosts
@@ -16,7 +16,7 @@
 // Quitting swaps the staged bundle in, so the next launch is the new app; a
 // launch that finds one staged (the app was killed rather than quit) swaps it
 // in and starts again. Restart to Update, in the app menu and the Updates
-// panel, does it now, and the app does it by itself once nothing typed would
+// panel, checks for busy terminals first. The app does it by itself once nothing typed would
 // be lost and nothing under way cut off, then puts back the list and the
 // thread he had open: straight away while Mike's in another app, and with the
 // app in front once he hasn't touched it for five seconds.
@@ -27,6 +27,8 @@
 // thread's scroll place comes with it (`restore_state`). Mike keeps this app
 // in front, so its updates never went in until he clicked (12 Nov); he'd
 // rather it went in by itself, and with the handover it goes unseen.
+mod restart_warning;
+
 use crate::app::Threadbear;
 use crate::installed;
 use gpui_kit::*;
@@ -92,6 +94,8 @@ pub(crate) struct AppUpdater {
     /// it's the installed app.
     pub(crate) disabled: Option<String>,
     restarting: bool,
+    /// Manual update only. The old window still takes input until handover.
+    approved_terminals: Option<Vec<crate::terminal::TerminalWork>>,
     /// The restart under way is one the app chose by itself, not Restart to
     /// Update: a handover's go waits for what that would have waited for.
     pub(crate) auto_restart: bool,
@@ -117,14 +121,10 @@ fn install_dir() -> PathBuf {
     installed::install_dir()
 }
 
-fn beside(name: &str) -> PathBuf {
-    install_dir()
-        .parent()
-        .map_or_else(|| PathBuf::from(name), |dir| dir.join(name))
-}
-
+/// Where the next build is staged: beside the installed bundle and named
+/// after it, ~/Applications/.Threadbear.app.next.
 fn next_dir() -> PathBuf {
-    beside(".Threadbear GPUI.app.next")
+    rules::beside_bundle(&install_dir(), "next")
 }
 
 /// The staged build, once one whose builder isn't trusted has gone
@@ -162,12 +162,12 @@ fn drop_untrusted_staged() -> bool {
 }
 
 fn old_dir() -> PathBuf {
-    beside(".Threadbear GPUI.app.old")
+    rules::beside_bundle(&install_dir(), "old")
 }
 
 /// The note a swap keeps while it happens (core's `swap`).
 fn swapping_note() -> PathBuf {
-    beside(".Threadbear GPUI.app.swapping")
+    rules::beside_bundle(&install_dir(), "swapping")
 }
 
 /// The update build's output, for Show the Log.
@@ -206,11 +206,101 @@ fn phase_file() -> PathBuf {
 
 fn script() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let script = threadbear_core::app_update::bundle_of(&exe)?
-        .join("Contents")
-        .join("Resources")
-        .join("stage-update.sh");
-    script.exists().then_some(script)
+    let own = threadbear_core::app_update::bundle_of(&exe)?;
+    // The installed bundle's, once this run's own has moved to its plain
+    // name (`take_plain_name`) and the path it started from has gone.
+    [own, install_dir()]
+        .into_iter()
+        .map(|bundle| {
+            bundle
+                .join("Contents")
+                .join("Resources")
+                .join("stage-update.sh")
+        })
+        .find(|script| script.exists())
+}
+
+/// The app installed under its old name, Threadbear GPUI.app, takes the plain
+/// one as it restarts (core's `take_plain_name` has the rules): true once
+/// it has, and `install_dir()` is then the new place, for whoever starts
+/// the next app. Only the installed app on a Mac, at its usual place: never
+/// a throwaway copy's (THREADBEAR_GPUI_APP_DIR). One that can't yet (the old
+/// Swift app is running where it would go) says why in the log and stays as
+/// it is, for the next restart to try.
+fn take_plain_name() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let installed::Names::Ours { plain, old } = installed::install_names() else {
+            return false;
+        };
+        if !installed::launch().installed || install_dir() != old {
+            return false;
+        }
+        // A second copy on other data (`open -n`, as a demo on the mock
+        // runner is started) runs from the same bundle, and would be left
+        // without it: its pictures' drawing process starts from that path.
+        if another_copy_running() {
+            note("another copy of the app is running, so it keeps its old name for now");
+            return false;
+        }
+        match rules::take_plain_name(&old, &plain, swift_app_running, move_to_trash) {
+            Ok(true) => {
+                installed::took_plain_name();
+                note(&format!(
+                    "renamed the app from {} to {}",
+                    old.display(),
+                    plain.display()
+                ));
+                true
+            }
+            Ok(false) => false,
+            Err(why) => {
+                note(&why);
+                false
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+/// Whether this app is running a second time, beside this process.
+#[cfg(target_os = "macos")]
+fn another_copy_running() -> bool {
+    use objc2_app_kit::NSRunningApplication;
+    use objc2_foundation::NSString;
+    let running = NSRunningApplication::runningApplicationsWithBundleIdentifier(
+        &NSString::from_str("com.mikerosoft.threadbear.desktop"),
+    );
+    let own = std::process::id() as i32;
+    (0..running.count()).any(|i| running.objectAtIndex(i).processIdentifier() != own)
+}
+
+/// Whether the old Swift app is running, wherever it's installed.
+#[cfg(target_os = "macos")]
+fn swift_app_running() -> bool {
+    use objc2_app_kit::NSRunningApplication;
+    use objc2_foundation::NSString;
+    NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(
+        "com.mikerosoft.threadbear",
+    ))
+    .count()
+        > 0
+}
+
+/// To the Trash through the system, which names it apart from one already
+/// there and lets it be put back.
+#[cfg(target_os = "macos")]
+fn move_to_trash(path: &Path) -> Result<(), String> {
+    use objc2_foundation::{NSFileManager, NSString, NSURL};
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+    NSFileManager::defaultManager()
+        .trashItemAtURL_resultingItemURL_error(&url, None)
+        .map_err(|e| e.localizedDescription().to_string())?;
+    if path.symlink_metadata().is_ok() {
+        return Err("macOS said it had, but it's still there".into());
+    }
+    Ok(())
 }
 
 /// Why the swap at launch failed, if it did: the app doesn't follow main for
@@ -238,15 +328,70 @@ pub(crate) fn apply_staged_at_launch() -> bool {
     ) {
         Ok(Some(staged)) => {
             note(&format!("swapped in {} at launch", staged.short));
+            take_plain_name();
             relaunch_after_exit(&install_dir(), false);
             true
         }
-        Ok(None) => false,
+        // Still under its old name: renamed, and started again from the new.
+        Ok(None) if take_plain_name() => {
+            relaunch_after_exit(&install_dir(), false);
+            true
+        }
+        Ok(None) => {
+            if let installed::Names::Ours { plain, old } = installed::install_names() {
+                if install_dir() == plain {
+                    rules::drop_old_name_leftovers(&old);
+                }
+            }
+            false
+        }
         Err(e) => {
             note(&e);
             let _ = LAUNCH_SWAP_FAILED.set(e);
             false
         }
+    }
+}
+
+/// An agent's `open` hands its environment to the app on a Mac, its thread's
+/// id and key with it. The runner reads the environment of whatever connects
+/// (docs/protocol/connection.md, "Who's really calling"), so it took the
+/// app for that thread and refused the user's own clicks. A release build
+/// starts again in place without them, from wherever its bundle is: a
+/// downloaded one is often in /Applications, which `installed::launch`
+/// doesn't count. Unsetting them here isn't enough: `ps` goes on showing what
+/// a process was started with. Returns when there's nothing to drop, or it
+/// couldn't. An app run straight from a thread's shell is still that
+/// thread's, by its parents, and so is an agent's own debug or scripted build.
+pub(crate) fn restart_without_thread_identity() {
+    #[cfg(all(
+        target_os = "macos",
+        not(debug_assertions),
+        not(feature = "automation")
+    ))]
+    {
+        use std::os::unix::process::CommandExt as _;
+        let marks = rules::list_inherited_identity(|name| std::env::var_os(name).is_some());
+        // Launch Services' apps are launchd's children. One run straight from
+        // a shell is the thread's whatever it drops.
+        if marks.is_empty() || std::os::unix::process::parent_id() != 1 {
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            note("couldn't start again as the user's: no path to the app");
+            return;
+        };
+        if rules::bundle_of(&exe).is_none() {
+            return;
+        }
+        let mut again = Command::new(exe);
+        again.args(std::env::args_os().skip(1));
+        for name in marks {
+            again.env_remove(name);
+        }
+        // Comes back only when it failed.
+        let e = again.exec();
+        note(&format!("couldn't start again as the user's: {e}"));
     }
 }
 
@@ -523,6 +668,36 @@ fn app_active() -> bool {
     crate::thread::is_looking()
 }
 
+/// Voice Type hearing or pasting words (`rules::voice_type_busy`): its key
+/// held isn't input `idle_seconds` sees, and its paste goes to the copy of
+/// the app that was in front when the key went down. Its status file is in
+/// its data folder (`VOICE_TYPE_DATA_DIR`, else Application Support); with
+/// no Voice Type there's no file and nothing held.
+#[cfg(target_os = "macos")]
+fn voice_type_busy() -> bool {
+    let dir = std::env::var_os("VOICE_TYPE_DATA_DIR")
+        .filter(|d| !d.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            crate::installed::home_dir()
+                .join("Library")
+                .join("Application Support")
+                .join("Voice Type")
+        });
+    let Ok(status) = std::fs::read_to_string(dir.join("native-status.json")) else {
+        return false;
+    };
+    rules::voice_type_busy(&status, threadbear_core::chrono::Utc::now(), |pid| {
+        // SAFETY: signal 0 only asks whether the pid exists.
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn voice_type_busy() -> bool {
+    false
+}
+
 /// Seconds since the last key, click, pointer move or scroll anywhere on the
 /// Mac (the hang watch's own question), which with the app in front is input
 /// to it. Covers every window of the app, Settings and the review window too.
@@ -563,6 +738,14 @@ pub(crate) fn idle_seconds() -> f64 {
 #[cfg(not(any(target_os = "macos", windows)))]
 pub(crate) fn idle_seconds() -> f64 {
     0.
+}
+
+/// A drag, or the button held (a selection being made).
+fn mouse_held(cx: &App) -> bool {
+    rules::mouse_held(
+        cx.has_active_drag() || crate::reply_links::left_held(),
+        idle_seconds(),
+    )
 }
 
 impl Threadbear {
@@ -1064,8 +1247,7 @@ impl Threadbear {
     fn under_way(&self, cx: &App) -> bool {
         crate::terminal::holds_a_restart(cx)
             || crate::web_panels::holds_a_restart(cx)
-            || cx.has_active_drag()
-            || crate::reply_links::left_held()
+            || mouse_held(cx)
             || self.swipe_nav.under_way()
             || self.sidebar.gestures.under_way()
             || self.sidebar.section_drag.under_way()
@@ -1075,6 +1257,7 @@ impl Threadbear {
             || self.share_popover.is_some()
             || self.anything.is_some()
             || self.move_sheet.is_some()
+            || voice_type_busy()
     }
 
     /// What holds a restart, as the end of "It switches in once ...", for
@@ -1130,13 +1313,15 @@ impl Threadbear {
         if crate::web_panels::holds_a_restart(cx) {
             return s("a panel's page has been left alone for a minute");
         }
-        if cx.has_active_drag()
-            || crate::reply_links::left_held()
+        if mouse_held(cx)
             || self.swipe_nav.under_way()
             || self.sidebar.gestures.under_way()
             || self.sidebar.section_drag.under_way()
         {
             return s("the drag or swipe ends");
+        }
+        if voice_type_busy() {
+            return s("Voice Type has pasted what you're saying");
         }
         if windows.other_window_input {
             return s("you've finished typing in the other window");
@@ -1223,30 +1408,19 @@ impl Threadbear {
         }
     }
 
-    /// Restart to Update: quit (which swaps the staged bundle in) and open the
-    /// app again. Only the installed app: a scripted one showing a made-up
-    /// update would otherwise quit and open Mike's.
-    pub(crate) fn restart_to_update(&mut self, cx: &mut Context<Self>) {
-        if self.updater.staged.is_some() && self.updater.running.is_some() && !self.updater.preview
-        {
-            self.restart_for_update(false, cx);
-        }
-    }
-
     /// Restart the app as it is, onto the staged build if there is one: a
     /// web runtime whose Chromium failed to start can only be tried again in
     /// a new process (web_runtime.rs, `try_again`). Like Restart to Update,
     /// it hands over when the window's on screen, so the window stays and
     /// drafts go across. Only the installed app: any other would open the
     /// installed one in its place.
-    pub(crate) fn restart_app(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn restart_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.updater.restarting || self.updater.preview || !installed::launch().installed {
             note("a restart was asked for, but this isn't the installed app, so it's left to you");
             return;
         }
         if self.updater.staged.is_some() {
-            note("restarting onto the staged build, for the web runtime");
-            self.restart_for_update(false, cx);
+            self.restart_to_update(window, cx);
             return;
         }
         note("restarting, for the web runtime");
@@ -1260,6 +1434,9 @@ impl Threadbear {
                     .update(cx, |_, window, _| crate::handover::outgoing_spot(window))
                     .ok()
                     .flatten();
+                // Under its old name still: the copy that takes over
+                // starts from the plain one.
+                take_plain_name();
                 match spot {
                     // The same bundle as a second copy, which takes over.
                     Some(spot) => t.hand_over(
@@ -1305,6 +1482,19 @@ impl Threadbear {
     /// (handover.rs), so the window never goes away. Otherwise, or if that
     /// can't start, the old way: quit, and open the app again.
     fn hand_over_or_relaunch(&mut self, in_background: bool, cx: &mut Context<Self>) {
+        // The deferred relaunch can also quit without a handover. Leave
+        // the staged build in place if more work arrived in the meantime.
+        if self.new_terminal_work(cx) {
+            self.updater.restarting = false;
+            self.updater.approved_terminals = None;
+            self.settings.saved.update_restore = None;
+            self.settings.save();
+            let _ = self.main_window.update(cx, |_, window, cx| {
+                window.dispatch_action(Box::new(crate::shell::RestartToUpdate), cx);
+            });
+            cx.notify();
+            return;
+        }
         let main = self.main_window;
         let spot = main
             .update(cx, |_, window, _| crate::handover::outgoing_spot(window))
@@ -1322,6 +1512,9 @@ impl Threadbear {
                     Ok(Some(staged)) => {
                         note(&format!("swapped in {} to hand over to", staged.short));
                         self.updater.staged = None;
+                        // Under its old name still: renamed now, so the
+                        // new build starts from the plain one.
+                        take_plain_name();
                         self.hand_over(
                             install_dir(),
                             spot,
@@ -1359,14 +1552,25 @@ impl Threadbear {
             .collect()
     }
 
-    /// Something a restart by itself would have waited for, started while a
-    /// handover's new copy loaded: it holds the go (handover.rs). Not words
-    /// in a message box, which go across in the drafts file, but what that
-    /// doesn't carry (`boxes_hold`); and nothing for a Restart to Update he
-    /// chose, which never waited for these.
-    pub(crate) fn handover_held(&self, windows: WindowsNow, cx: &App) -> bool {
+    fn new_terminal_work(&self, cx: &App) -> bool {
+        self.updater
+            .approved_terminals
+            .as_ref()
+            .is_some_and(|ids| crate::terminal::unapproved_terminal_busy(ids, cx))
+    }
+
+    /// Even a manual update waits for a newly busy shell while the new
+    /// window loads. Automatic updates also respect the other holds.
+    pub(crate) fn handover_held(&mut self, windows: WindowsNow, cx: &App) -> bool {
+        if self.new_terminal_work(cx) {
+            // The bundle has already been swapped. Retire the manual approval
+            // and wait for a safe automatic restart, including the idle delay.
+            self.updater.approved_terminals = None;
+            self.updater.auto_restart = true;
+        }
         self.updater.auto_restart
             && (windows.held
+                || (app_active() && idle_seconds() < rules::AUTO_RESTART_IDLE_SECONDS)
                 || windows.other_window_input
                 || self.boxes_hold(cx)
                 || self.under_way(cx)
@@ -1436,12 +1640,18 @@ impl Threadbear {
     /// Puts the list and the thread back. Only what differs is changed, so a
     /// handover's "go" that matches what's showing does nothing.
     pub(crate) fn restore_place(&mut self, mode: &str, selection: &str, cx: &mut Context<Self>) {
-        let mode = match mode {
-            "scheduled" => crate::shell::SidebarMode::Scheduled,
-            "projects" => crate::shell::SidebarMode::Projects,
-            "librarian" => crate::shell::SidebarMode::Librarian,
-            "recipes" => crate::shell::SidebarMode::Recipes,
-            _ => crate::shell::SidebarMode::Inbox,
+        let mode = match crate::shell::SidebarMode::from_name(mode) {
+            // Its list comes after the app's connected: the Inbox until then.
+            crate::shell::SidebarMode::Tasks if !self.task_workspace_on() => {
+                crate::shell::SidebarMode::Inbox
+            }
+            crate::shell::SidebarMode::LivePages if !self.live_pages.on => {
+                crate::shell::SidebarMode::Inbox
+            }
+            crate::shell::SidebarMode::Plugins if !self.plugins_page.on => {
+                crate::shell::SidebarMode::Inbox
+            }
+            mode => mode,
         };
         if self.mode != mode {
             self.set_mode(mode, cx);

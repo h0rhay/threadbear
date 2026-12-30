@@ -66,10 +66,16 @@ export const MAX_MACHINE_TRIES = 3;
 // someone to look at it by then regardless.
 export const MACHINE_WAIT_MS = 6 * 60 * 60_000;
 // deploy.mjs's exit when its checks went to a check host and no check step
-// failed there (the host too full, or busy past check-remote.sh's limit):
-// the host's trouble, so tried again like a sleep, with the same limit
-// (deploy-steps.mjs, ChecksUnavailable).
+// failed there (the host too full, busy past check-remote.sh's limit, or out
+// of reach): the host's trouble, so tried again like a sleep, and for as
+// long as a sick machine is (MACHINE_WAIT_MS), not just a few tries: since
+// 21 Dec an update waits for an unreachable host rather than run its checks
+// here, and a host off for a quarter of an hour mustn't fail the commit and
+// start a fix thread (deploy-steps.mjs, ChecksUnavailable).
 const UNAVAILABLE_EXIT = 69;
+// deploy-backend.mjs could not read migrations:done before deploying.
+const BACKFILL_STATUS_EXIT = 74;
+type BackendResult = { ok: boolean; error?: string; retryable?: boolean };
 // A followOrigin machine (follow-origin.ts): how long GitHub can be out of
 // reach before it's worth saying (a laptop asleep, a phone off the wifi), and
 // how long something that runs can have been on GitHub's main and not here. A
@@ -106,7 +112,19 @@ export type UpdateStatus = {
   // can't follow GitHub's, GitHub's been out of reach for a while, or the
   // runner has been hours behind. Goes in the heartbeat too (sync.ts).
   followProblem?: string;
+  // idle, while main's build waits for a check host (docs/protocol/updates.md,
+  // "Runner updates"): since when, when it stops waiting and fails, and the
+  // hosts runner.json names, as deploy.mjs reads them (checkHostsFrom).
+  hostWait?: { since: string; until: string; hosts: string[] };
 };
+
+// The check hosts runner.json names, as deploy-steps.mjs's checkHostsFrom
+// reads them for the update's checks.
+function checkHostNames(home: string): string[] {
+  const json = readJsonSync<{ checkHost?: unknown; checkHosts?: unknown }>(path.join(home, 'runner.json'));
+  const h = Array.isArray(json?.checkHosts) ? json.checkHosts : [json?.checkHost];
+  return h.filter((x): x is string => typeof x === 'string' && /^[A-Za-z0-9][A-Za-z0-9._@-]*$/.test(x));
+}
 
 // tree is what a release of main would hold (RELEASE_PATHS); buildTree is
 // the whole of runner/ (tests, scripts, configs too), everything a build
@@ -155,7 +173,7 @@ export type UpdateDeps = {
   landChecked?: (checkout: string, prefix: string, commit: string) => Promise<string | undefined>;
   // Deploys the Convex backend and website at main before the runner is
   // built (scripts/deploy-backend.mjs): a no-op when they haven't changed.
-  deployBackend?: (repoDir: string, runnerDir: string, home: string, commit: string, logFile: string) => Promise<{ ok: boolean; error?: string }>;
+  deployBackend?: (repoDir: string, runnerDir: string, home: string, commit: string, logFile: string) => Promise<BackendResult>;
   watch?: (checkout: string, onChange: () => void) => () => void;
   // What's wrong with this machine, if anything (machine-trouble.ts).
   machineTrouble?: () => string | undefined;
@@ -443,7 +461,7 @@ export async function buildTreeAt(dir: string, prefix: string): Promise<string> 
 // step 1 runs (check.sh --runner on a check host, the same two with npm
 // here), by the names check.sh prints them under.
 export const LAND_CHECK_STEPS = ['runner typecheck', 'runner unit tests'];
-// The landing checks that run those steps: this repo's own, as its patch
+// The landing checks that run those steps: this repo's own, as its worktree.json
 // names it, and the full one. Any other command's output is only words: on
 // 13 Nov a test's `echo "ok    runner typecheck"` was logged as that step.
 export const LAND_CHECK_COMMANDS = ['./check.sh --quick', './check.sh'];
@@ -600,7 +618,7 @@ function backendLogPath(home: string): string {
 // backend it writes to (docs/setup-and-updates.md section 2.3). The script
 // compares what changed itself, so running it for every new commit of main
 // is cheap when convex/ and web/ are as they were.
-function runBackendDeploy(repoDir: string, runnerDir: string, home: string, commit: string, logFile: string): Promise<{ ok: boolean; error?: string }> {
+function runBackendDeploy(repoDir: string, runnerDir: string, home: string, commit: string, logFile: string): Promise<BackendResult> {
   return new Promise((resolve) => {
     const script = path.join(runnerDir, 'scripts', 'deploy-backend.mjs');
     // A main from before the script existed has nothing to deploy this way.
@@ -633,7 +651,7 @@ function runBackendDeploy(repoDir: string, runnerDir: string, home: string, comm
         // nothing written
       }
       const last = text.trim().split('\n').filter(Boolean).at(-1) ?? (signal ? `stopped by ${signal}` : `exit ${code}`);
-      resolve({ ok: false, error: last.slice(0, 300) });
+      resolve({ ok: false, error: last.slice(0, 300), retryable: code === BACKFILL_STATUS_EXIT });
     });
   });
 }
@@ -685,6 +703,7 @@ export class RunnerUpdater {
   // tried once per commit, and why it failed.
   private backendTried?: string;
   private backendFailed?: string;
+  private backfillReads?: { commit: string; tries: number };
   private deps: UpdateDeps;
   private timer?: TimerHandle;
   private state: UpdateState = 'off';
@@ -708,8 +727,12 @@ export class RunnerUpdater {
   private releaseBuilt?: string;
   // The tree whose builds the Mac slept through (or no check host could
   // check), and how many in a row.
-  private slept?: { tree: string; tries: number };
+  // hostsSince: when a try at this tree first found no check host to run
+  // its checks; from then on, sleeps included, it waits as long as a sick
+  // machine would (MACHINE_WAIT_MS), as a host can be away for a while.
+  private slept?: { tree: string; tries: number; hostsSince?: number };
   private busy = false;
+  private deployingBackend = false;
   private stopped = false;
   private unwatch?: () => void;
   private soonTimer?: TimerHandle;
@@ -775,6 +798,13 @@ export class RunnerUpdater {
     }, SOON_MS);
   }
 
+  // A build or a backend deploy is running now, which the Mac is kept awake
+  // for (main.ts). A build in line on a busy check host counts, for up to
+  // check-remote.sh's MAX_SECS; one waiting for a host to come back doesn't.
+  building(): boolean {
+    return this.busy && !this.stopped && (this.state === 'building' || this.deployingBackend);
+  }
+
   status(): UpdateStatus {
     const out: UpdateStatus = { state: this.state };
     if (this.deps.release?.checkout) out.checkout = this.deps.release.checkout;
@@ -788,6 +818,10 @@ export class RunnerUpdater {
     if (this.launcherKey) out.launcherKey = this.launcherKey;
     if (this.followsOrigin) out.followsOrigin = true;
     if (this.followProblem) out.followProblem = this.followProblem;
+    const since = this.slept?.hostsSince;
+    if (this.state === 'idle' && since !== undefined) {
+      out.hostWait = { since: new Date(since).toISOString(), until: new Date(since + MACHINE_WAIT_MS).toISOString(), hosts: checkHostNames(this.deps.home) };
+    }
     if (this.state !== 'off') out.logFile = updateLogPath(this.deps.home);
     return out;
   }
@@ -930,8 +964,20 @@ export class RunnerUpdater {
       if (origin) this.deps.onChange?.();
       if (main.commit !== this.backendTried) {
         this.backendTried = main.commit;
-        const b = await (this.deps.deployBackend ?? runBackendDeploy)(dir, path.join(dir, release.prefix), home, main.commit, backendLogPath(home));
+        this.deployingBackend = true;
+        const b = await (this.deps.deployBackend ?? runBackendDeploy)(dir, path.join(dir, release.prefix), home, main.commit, backendLogPath(home)).finally(() => {
+          this.deployingBackend = false;
+        });
         if (this.stopped) return undefined;
+        const tries = b.retryable ? (this.backfillReads?.commit === main.commit ? this.backfillReads.tries : 0) + 1 : 0;
+        this.backfillReads = tries ? { commit: main.commit, tries } : undefined;
+        if (tries && tries < 3) {
+          log.warn('could not check backfills, trying again at the next update', { commit: main.short, error: b.error, tries });
+          this.backendTried = undefined;
+          this.state = 'failed';
+          this.reason = `${b.error ?? 'Could not check backfills.'} Retrying at the next check.`;
+          return { action: 'nothing', why: 'retrying the backfill check later' };
+        }
         this.backendFailed = b.ok ? undefined : (b.error ?? 'unknown error');
         if (!b.ok) {
           // A stepping-stone deploy left live (deploy-backend.mjs: its backfill
@@ -1001,16 +1047,24 @@ export class RunnerUpdater {
       // Counted per build tree, as failedAlready keys a failure, so a commit
       // that only fixes a test starts its own count (Codex, 9 Nov).
       const builds = main.buildTree ?? main.tree;
-      const tries = !result.ok && (result.slept || result.unavailable) ? (this.slept?.tree === builds ? this.slept.tries : 0) + 1 : 0;
-      this.slept = tries ? { tree: builds, tries } : undefined;
+      const now = this.deps.clock.now();
+      const before = this.slept?.tree === builds ? this.slept : undefined;
+      const tries = !result.ok && (result.slept || result.unavailable) ? (before?.tries ?? 0) + 1 : 0;
+      const hostsSince = !result.ok && result.unavailable ? (before?.hostsSince ?? now) : before?.hostsSince;
+      // Another transient failure (a deploy already running) says nothing
+      // either way, so the count and the wait carry on past it (Gemini's
+      // review, 21 Dec 2026). Anything else starts afresh.
+      const neither = !result.ok && result.transient && !result.slept && !result.unavailable;
+      if (!neither) this.slept = tries ? { tree: builds, tries, ...(hostsSince !== undefined ? { hostsSince } : {}) } : undefined;
+      const hostsAway = tries > 0 && hostsSince !== undefined && now - hostsSince < MACHINE_WAIT_MS;
       if (!result.ok) {
         const activation = this.recoverActivation(release.id);
         if (activation) {
           if (activation === 'staged') this.state = this.deps.pendingRestart() ? 'waiting' : 'idle';
           return decision;
         }
-        if (result.transient && tries < MAX_SLEPT_TRIES) {
-          log.info('could not build main now; trying again later', { error: result.error, ...(tries ? { sleptTries: tries } : {}) });
+        if (result.transient && (tries < MAX_SLEPT_TRIES || hostsAway)) {
+          log.info('could not build main now; trying again later', { error: result.error, ...(tries ? { sleptTries: tries } : {}), ...(hostsSince !== undefined ? { noCheckHostSince: new Date(hostsSince).toISOString() } : {}) });
           this.state = 'idle';
           return decision;
         }
@@ -1036,8 +1090,8 @@ export class RunnerUpdater {
           ? `${result.error} (this machine ${trouble} in all ${machineTries} tries at this commit, so this may be a real failure)`
           : !tries
           ? result.error
-          : !result.ok && result.unavailable
-            ? `${result.error} (no check host could run the checks in all ${tries} tries at this commit)`
+          : hostsSince !== undefined
+            ? `${result.error} (no check host could run the checks in ${tries} tries over ${hours(now - (hostsSince ?? now))} at this commit)`
             : `${result.error} (the Mac slept through all ${tries} tries at this commit, so this may be a real failure)`;
         result = { ...result, error };
         this.state = 'failed';

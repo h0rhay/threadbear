@@ -61,6 +61,21 @@ When('a reply that read that file and names lines {string} of it in code streams
   await streamReply(this, `The port is set in \`${path.basename(file(this))}:${lines}\`.`, file(this));
 });
 
+When('a reply naming {string} in code streams in', async function (this: LinkWorld, named: string) {
+  await streamReply(this, `It's all in \`${named}\` now.`);
+});
+
+Then('the thread says it {string}', async function (this: ThreadbearWorld, words: string) {
+  await this.until(`the error line saying "${words}"`, (d) => Boolean(d.transcript.error?.startsWith(words)));
+});
+
+Then('the folder panel is titled {string}', async function (this: ThreadbearWorld, title: string) {
+  await this.until(`a folder panel titled "${title}"`, (d) => {
+    const panels = (d as { filePanels?: { kind: string; title?: string }[] }).filePanels ?? [];
+    return panels.some((p) => p.kind === 'folder' && p.title === title);
+  });
+});
+
 Then('the pane tints lines {string} of the file', async function (this: ThreadbearWorld, lines: string) {
   await this.until(`lines ${lines} tinted`, (d) => pane(d)?.previewLines === lines);
 });
@@ -104,6 +119,15 @@ When('I choose {string} from the menu of the link {string}', async function (thi
 
 When('I pick {string} under Default in the menu of the link {string}', async function (this: ThreadbearWorld, item: string, words: string) {
   await peek(this, words, { default: item });
+});
+
+Then('{string} in the menu of the link {string} lists {string}', async function (this: ThreadbearWorld, under: string, words: string, list: string) {
+  const items = JSON.parse(okValue(await peek(this, words, { menu: true, under }))) as string[];
+  assert.deepEqual(items, list.split(' | '));
+});
+
+When('I pick {string} under {string} in the menu of the link {string}', async function (this: ThreadbearWorld, item: string, under: string, words: string) {
+  await peek(this, words, { under, click: item });
 });
 
 When('I click the link {string}', async function (this: ThreadbearWorld, words: string) {

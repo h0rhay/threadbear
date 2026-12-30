@@ -36,7 +36,7 @@ const MAX_CARD_HTML_BYTES: u64 = 10 * 1024 * 1024;
 
 const CANVAS_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' tb-canvas:; style-src 'unsafe-inline' tb-canvas:; img-src tb-canvas: data: blob:; font-src tb-canvas: data:; media-src tb-canvas: blob:; frame-src tb-card:; connect-src tb-canvas: data: blob:; form-action 'none'; base-uri 'none'; object-src 'none'";
 
-const CARD_PERMISSIONS_HEADER: &str = "Permissions-Policy: accelerometer=(), autoplay=(self), camera=(), clipboard-read=(), clipboard-write=(), display-capture=(), encrypted-media=(), fullscreen=(), geolocation=(), gyroscope=(), hid=(), magnetometer=(), microphone=(), midi=(), payment=(), picture-in-picture=(), publickey-credentials-get=(), screen-wake-lock=(), serial=(), usb=(), web-share=()\nAccess-Control-Allow-Origin: *";
+const CARD_PERMISSIONS_HEADER: &str = "Permissions-Policy: accelerometer=(), autoplay=(self), camera=(), clipboard-read=(), clipboard-write=(), display-capture=(), encrypted-media=(), fullscreen=(), geolocation=(), gyroscope=(), hid=(), magnetometer=(), microphone=(), midi=(), payment=(), picture-in-picture=(), publickey-credentials-create=(), publickey-credentials-get=(), screen-wake-lock=(), serial=(), usb=(), web-share=()\nAccess-Control-Allow-Origin: *";
 
 #[repr(C)]
 struct NativeResponse {
@@ -1354,6 +1354,15 @@ fn pane_payload(
                             pic_entry["height"] = json!(h);
                         }
                     }
+                    // The size a page says it is (review-media.ts, pageSize),
+                    // held to its limits: another runner's word comes here too.
+                    if let Some((w, h)) = shot.page().and(shot.media.as_ref()).and_then(|m| {
+                        let ok = |n: &_| (160..=4096).contains(n);
+                        Some((m.width.filter(ok)?, m.height.filter(ok)?))
+                    }) {
+                        pic_entry["pageWidth"] = json!(w);
+                        pic_entry["pageHeight"] = json!(h);
+                    }
                     if let Some(card) = card_urls.get(&(oi, si)) {
                         match held(&card.digest) {
                             Some(why) => pic_entry["stopped"] = json!(why.as_str()),
@@ -1448,6 +1457,9 @@ fn pane_payload(
         "options": options,
         "draft": { "notes": {} },
     });
+    if review.options.iter().any(|o| o.question.is_some()) {
+        review_obj["tabbed"] = json!(true);
+    }
     if let Some(note) = &review.note {
         review_obj["note"] = json!(note);
     }
@@ -1617,6 +1629,30 @@ mod tests {
         assert_eq!(super::CARD_PICTURES, "__threadbear_picture/");
     }
 
+    // A page that says its size is laid out at it, so a mockup of a window
+    // isn't cut to a square; one that doesn't sends none.
+    #[test]
+    fn a_page_is_sent_with_the_size_it_says() {
+        use super::pane_payload;
+        use threadbear_core::reducer::DesignReview;
+        let still = |name: &str| json!({ "path": format!("/tmp/{name}.png"), "mediaType": "image/png", "width": 1600, "height": 1000 });
+        let review = DesignReview::decode(&json!({
+            "id": "r1", "title": "Pages", "status": "pending", "revision": 1,
+            "createdAt": "2026-12-22T00:00:00Z", "updatedAt": "2026-12-22T00:00:00Z",
+            "draft": { "notes": {} },
+            "options": [{ "id": "A", "title": "A", "image": still("sized"), "shots": [
+                { "image": still("sized"), "media": { "path": "/tmp/sized.html", "mediaType": "text/html", "width": 1280, "height": 800 } },
+                { "image": still("bare"), "media": { "path": "/tmp/bare.html", "mediaType": "text/html" } },
+            ] }]
+        }))
+        .expect("a review");
+        let payload = pane_payload("s", &std::collections::HashMap::new(), &review);
+        let pictures = payload["pictures"].as_array().unwrap();
+        assert_eq!(pictures[0]["pageWidth"], 1280);
+        assert_eq!(pictures[0]["pageHeight"], 800);
+        assert!(pictures[1].get("pageWidth").is_none());
+    }
+
     // Remediation test 1, the pane's half (card_watch.rs has the
     // watchdog's): a card stopped for freezing the pane is sent as its still
     // with why, never its address again, in this review or another with the
@@ -1687,5 +1723,32 @@ mod tests {
             })
         ));
         assert!(parse_event(&json!({"type": "unknown"})).is_none());
+    }
+
+    // Mike, 16 Dec 2026: the old comparison board injected
+    // `overscroll-behavior: contain !important` into card iframes, which
+    // trapped mouse-wheel and trackpad scrolling inside any overflowing HTML
+    // option in the review pane. Keep card iframes chaining scroll to the pane.
+    #[test]
+    fn card_iframe_guard_chains_overscroll_to_review_pane() {
+        let webkit = include_str!("../../native/canvas_webkit.m");
+        let start = webkit
+            .find("static NSString *const TBSubframeClientGuard =")
+            .expect("TBSubframeClientGuard");
+        let end = webkit[start..]
+            .find("static NSString *const TBSubframePageGuard =")
+            .expect("TBSubframePageGuard");
+        let guard = &webkit[start..start + end];
+        assert!(
+            !guard.contains("overscroll-behavior:contain"),
+            "card guard must not trap overscroll inside review-pane iframes"
+        );
+        assert!(
+            guard.contains("ensureCardStyles();")
+                && guard.contains("if (isDirectCard) {")
+                && guard.contains("html,body{overscroll-behavior:auto!important;}")
+                && guard.contains("host.appendChild(s);"),
+            "card guard should install overscroll chaining at the direct card boundary"
+        );
     }
 }

@@ -4,6 +4,7 @@
 // transcript (ConnectionBanner, ErrorBanner, LimitBanner, SignInBanner,
 // RefusalOffer) and the notes that float over the panel (ArchivedToast,
 // InboxEndToast).
+use crate::a11y::A11yRole as _;
 use crate::app::Threadbear;
 use crate::shell;
 use crate::sidebar::{MenuAction, MenuRow};
@@ -19,6 +20,7 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _, 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
 use threadbear_core::inbox::ThreadSummary;
 use threadbear_core::navigation::history_tip;
 use threadbear_core::reducer::{RowContent, TurnCompletion, TurnErrorKind, TurnOutcome};
@@ -302,6 +304,7 @@ impl Threadbear {
             .text_size(header_size)
             .child(projects)
             .child(title_el)
+            .children(self.render_thread_tasks(&thread.id, cx))
             .when(thread.is_archived(), |s| s.child(div().flex_none().text_color(faint).child("·  Archived")))
             .when(thread.on_old_runner == Some(true), |s| {
                 s.child(tipped!(div().id("old-runner").flex_none().text_color(faint), "This turn started before the runner updated, so it runs on the previous version. The thread moves to the new one when the turn ends.", gpui_kit::Role::GenericContainer).child("·  Finishing on the previous version"))
@@ -645,6 +648,40 @@ impl Threadbear {
         self.update_thread(id, move |t| t.title = local, json!({ "title": title }), cx);
     }
 
+    /// Regenerate title: a small model names the thread from what's in it
+    /// now, which takes a few seconds, so its row shows a spinner meanwhile.
+    /// When it can't, the title stays and the app says why.
+    pub(crate) fn regenerate_title(&mut self, id: String, cx: &mut Context<Self>) {
+        if !self.title_busy.insert(id.clone()) {
+            return;
+        }
+        // Not `call_for_thread`: a rename typed meanwhile would wait for it.
+        let going = crate::call(
+            self.client.clone(),
+            "threads.regenerateTitle",
+            json!({ "threadId": id }),
+        );
+        cx.spawn(async move |this, cx| {
+            let res = going.await;
+            this.update(cx, |this, cx| {
+                this.title_busy.remove(&id);
+                // The new title comes with the runner's next summary.
+                match res {
+                    Ok(_) => {}
+                    Err(e) if e.code == -32601 => this.show_error(
+                        "The runner can't regenerate titles yet. It will once it updates.".into(),
+                        cx,
+                    ),
+                    Err(e) => this.show_error(e.message, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
     // The bar's buttons: back, forward, share, the ... menu.
 
     pub(crate) fn render_header_buttons(
@@ -656,12 +693,6 @@ impl Threadbear {
             .open_thread()
             .cloned()
             .filter(|_| self.home_page().is_none() && self.projects.open.is_none());
-        let coordinator = self
-            .projects
-            .open
-            .is_some()
-            .then(|| self.render_coordinator_bar(cx))
-            .flatten();
         let back = self.render_history_button(true, cx);
         let forward = self.render_history_button(false, cx);
         let share = thread
@@ -675,7 +706,6 @@ impl Threadbear {
         h_flex()
             .flex_none()
             .items_center()
-            .children(coordinator)
             .child(back)
             .child(forward)
             .children(share)
@@ -835,6 +865,65 @@ impl Threadbear {
         cx.notify();
     }
 
+    /// Include pictures, in the share popover: whether the thread's pictures
+    /// are shared with it.
+    fn render_share_pictures(
+        id: &str,
+        with: bool,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tip = if with {
+            "Leave this thread's pictures off the page and the link's preview"
+        } else {
+            "Put this thread's pictures on the page and the link's preview"
+        };
+        let id = id.to_string();
+        let secondary = style::secondary_text(cx);
+        v_flex()
+            .gap(px(4.))
+            .child(
+                h_flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(style::size::LABEL))
+                            .child("Include pictures"),
+                    )
+                    .child(
+                        div()
+                            .id("share-pictures-tip")
+                            .test_support()
+                            .a11y_role(Role::GenericContainer)
+                            .aria_label(tip)
+                            .tip(tip)
+                            .child(
+                                crate::mac_switch::MacSwitch::new("share-pictures", with)
+                                    .disabled(busy)
+                                    .on_change({
+                                        let me = cx.entity().downgrade();
+                                        move |with, _, cx| {
+                                            me.update(cx, |this, cx| {
+                                                this.set_share_pictures(id.clone(), with, cx)
+                                            })
+                                            .ok();
+                                        }
+                                    }),
+                            ),
+                    ),
+            )
+            .when(!with, |s| {
+                s.child(
+                    div()
+                        .text_size(px(style::size::DETAIL))
+                        .text_color(secondary)
+                        .child("The page says \u{201c}Private picture\u{201d} where one was. File names and what's written about a picture still show."),
+                )
+            })
+            .into_any_element()
+    }
+
     /// Who can read the thread, the link, and Copy (`SharePopover`).
     fn render_share_popover(
         &mut self,
@@ -904,6 +993,11 @@ impl Threadbear {
             )
             .into_any_element(),
         ];
+        // Only for a thread whose runner can leave them out: an older one
+        // says nothing of `pictures`, and would go on sharing them.
+        let pictures = share_pictures(thread)
+            .filter(|_| on)
+            .map(|with| Self::render_share_pictures(&id, with, busy, cx));
         let id_for_new = id;
         let link_row = link.map(|link| {
             let (copy, open) = (link.clone(), link.clone());
@@ -1015,6 +1109,7 @@ impl Threadbear {
                                         ),
                                     )
                                 })
+                                .when_some(pictures, |s, p| s.child(p))
                                 .when_some(link_row, |s, l| s.child(l)),
                         ),
                 ),
@@ -1072,12 +1167,22 @@ impl Threadbear {
         new_link: bool,
         cx: &mut Context<Self>,
     ) {
+        let params = json!({ "threadId": id, "access": access, "newLink": new_link });
+        self.call_share(id, params, cx);
+    }
+
+    /// Whether a thread shared by link shares its pictures too.
+    pub(crate) fn set_share_pictures(&mut self, id: String, with: bool, cx: &mut Context<Self>) {
+        let params = json!({ "threadId": id, "pictures": with });
+        self.call_share(id, params, cx);
+    }
+
+    fn call_share(&mut self, id: String, params: Value, cx: &mut Context<Self>) {
         // One at a time per thread: a second New link while the first is on its
         // way made two, and the link shown first stopped working.
         if !self.share_busy.insert(id.clone()) {
             return;
         }
-        let params = json!({ "threadId": id, "access": access, "newLink": new_link });
         let going = crate::call_action(self.client.clone(), "threads.share", params);
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -1746,8 +1851,8 @@ impl Threadbear {
     /// where it could go instead.
     pub(crate) fn limit_advice(&self, thread: &ThreadSummary, cx: &App) -> Option<LimitAdvice> {
         use threadbear_core::new_thread::{
-            continue_title, has_room, pool_logins, reset_target, reset_tip, switch_targets,
-            usage_of,
+            continue_title, has_room, kept_pool, pool_logins, reset_target, reset_tip,
+            switch_targets, usage_of,
         };
         // Another runner's thread is judged by that runner's own logins and
         // offered them, never this Mac's: a login id like "claude-main" is
@@ -1760,8 +1865,16 @@ impl Threadbear {
             None => &self.logins,
         };
         let accounts = &logins.accounts;
+        // One its folder keeps on a pool is only offered that pool's logins.
+        let kept = kept_pool(
+            &logins.pools,
+            thread.kept_pool_id.as_deref(),
+            &thread.cwd,
+            &crate::files::home_dir(),
+        );
         let targets: Vec<(String, String)> = switch_targets(accounts, &thread.account_id)
             .into_iter()
+            .filter(|a| kept.is_none_or(|p| p.account_ids.contains(&a.id)))
             .map(|a| (a.id.clone(), continue_title(a, accounts)))
             .collect();
         let local = thread.runner_id.is_none();
@@ -1792,8 +1905,12 @@ impl Threadbear {
         if logins.uses_pools() {
             if let Some(pool) = thread.pool_id.as_deref().and_then(|id| logins.pool(id)) {
                 if let Some(until) = thread.waiting_for_room_until_ms() {
+                    let mut text = format!("Every login in {} is out of room.", pool.title);
+                    if kept.is_some_and(|k| k.id == pool.id) {
+                        text.push_str(&format!(" This thread stays on {}.", pool.title));
+                    }
                     return Some(LimitAdvice {
-                        text: format!("Every login in {} is out of room.", pool.title),
+                        text,
                         targets,
                         stopped: local,
                         carry_on: true,
@@ -2267,44 +2384,21 @@ impl Threadbear {
     /// The CLI's path is the runner's (Codex is often Threadbear's own copy,
     /// not on the PATH), asked for now so it's the one in use.
     pub(crate) fn sign_in(&mut self, account: SignInAccount, cx: &mut Context<Self>) {
-        self.sign_in_as(account, false, cx);
+        self.sign_in_as(account, SignInKind::Plain, cx);
     }
 
     /// Sign in…, then a year-long token for the same Claude login in the
     /// same Terminal window: the setup cards' Sign in… and Add.
     pub(crate) fn sign_in_for_a_year(&mut self, account: SignInAccount, cx: &mut Context<Self>) {
-        self.sign_in_as(account, true, cx);
+        self.sign_in_as(account, SignInKind::ForAYear, cx);
     }
 
-    fn sign_in_as(&mut self, account: SignInAccount, year: bool, cx: &mut Context<Self>) {
-        let client = self.client.clone();
-        let command = self.logins.login_command(&account.provider).to_owned();
-        let name = self.logins.provider_title(&account.provider);
+    fn sign_in_as(&mut self, account: SignInAccount, kind: SignInKind, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let clis = call(client, "clis.list", json!({})).await.ok();
-            let path = clis
-                .as_ref()
-                .and_then(|v| v["clis"].as_array())
-                .and_then(|list| {
-                    list.iter()
-                        .find(|c| c["provider"].as_str() == Some(account.provider.as_str()))
-                })
-                .and_then(|c| c["path"].as_str())
-                .unwrap_or("")
-                .to_owned();
-            let file = std::env::temp_dir().join(format!(
-                "threadbear-sign-in-{}.command",
-                sign_in::file_safe(&account.id)
-            ));
-            let script = if year {
-                sign_in::sign_in_for_a_year_script(&account, &path, &command, &name)
-            } else {
-                sign_in::script_named(&account, &path, &command, &name)
-            };
-            let written = write_script(&file, &script);
+            let written = write_sign_in(&this, &account, kind, cx).await;
             this.update(cx, |this, cx| match written {
                 // The script this app just wrote, every word of it quoted.
-                Ok(()) => crate::open_gate::open_own(&file, cx),
+                Ok(file) => crate::open_gate::open_own(&file, cx),
                 Err(e) => this.show_error(format!("Couldn't open Terminal to sign in: {e}"), cx),
             })
             .ok();
@@ -2314,7 +2408,7 @@ impl Threadbear {
 
     /// Year-long token… on a Claude login's Usage row: Terminal on
     /// `claude setup-token` for that login, through the app's own helper,
-    /// which keeps the token in the login's folder (sign_in::token_script).
+    /// which keeps the token in the runner's secrets folder (sign_in::token_script).
     /// The runner sees the new file on its next look at the logins.
     pub(crate) fn make_year_token(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(account) = self
@@ -2348,7 +2442,14 @@ impl Threadbear {
                 "threadbear-token-{}.command",
                 sign_in::file_safe(&account.id)
             ));
-            let written = write_script(&file, &sign_in::token_script(&account, &path));
+            let written = write_script(
+                &file,
+                &sign_in::token_script(
+                    &account,
+                    &path,
+                    &threadbear_client::config::RunnerConfig::from_env().home,
+                ),
+            );
             this.update(cx, |this, cx| match written {
                 Ok(()) => crate::open_gate::open_own(&file, cx),
                 Err(e) => {
@@ -2599,9 +2700,11 @@ impl Threadbear {
             NOT_CONNECTED => "Couldn't reach the runner.".to_owned(),
             CLOSED => "Lost the connection to the runner.".to_owned(),
             TIMED_OUT => "The runner didn't answer in time.".to_owned(),
+            _ if error.is_unconfirmed_by_convex() => "Convex didn't answer in time.".to_owned(),
             _ => return self.show_error(error.message.clone(), cx),
         };
-        self.show_error(send_failed_text(&what, title, error.code == TIMED_OUT), cx);
+        let unanswered = error.code == TIMED_OUT || error.is_unconfirmed_by_convex();
+        self.show_error(send_failed_text(&what, title, unanswered), cx);
     }
 
     fn dismiss_error(&mut self, cx: &mut Context<Self>) {
@@ -2613,7 +2716,7 @@ impl Threadbear {
     /// (`ownCheckout`): the one the runner follows main in, or a fork's
     /// release checkout, or for a debug build the one it was compiled from,
     /// when the file is there. None when there's nowhere to work.
-    fn own_checkout(&self) -> Option<String> {
+    pub(crate) fn own_checkout(&self) -> Option<String> {
         if let Some(checkout) = self
             .runner_checkout
             .clone()
@@ -2698,6 +2801,15 @@ impl Threadbear {
 
     // The notes floating over the panel.
 
+    /// Whether anything is over the main panel (a toast, the shortcuts).
+    pub(crate) fn has_main_overlay(&self) -> bool {
+        self.archived_note.is_some()
+            || self.inbox_end_note.is_some()
+            || self.import_note.is_some()
+            || self.milestone.note.is_some()
+            || crate::key_hints::showing()
+    }
+
     pub(crate) fn render_toasts(
         &mut self,
         window: &mut Window,
@@ -2730,6 +2842,11 @@ impl Threadbear {
         if let Some(tier) = self.milestone.note {
             return overlay
                 .child(self.render_milestone_toast(tier, cx))
+                .into_any_element();
+        }
+        if let Some((square, view)) = self.quilt.note.clone() {
+            return overlay
+                .child(self.render_quilt_note(square, view, cx))
                 .into_any_element();
         }
         div().into_any_element()
@@ -2983,7 +3100,8 @@ impl Threadbear {
         )
     }
 
-    /// Next Inbox Thread with nowhere to go (`InboxEndToast`): a click takes
+    /// Next Inbox Thread, or Next Thread That Needs You, with nowhere to go
+    /// (`InboxEndToast`): a click takes
     /// it down.
     fn render_inbox_end_toast(
         &mut self,
@@ -2991,11 +3109,7 @@ impl Threadbear {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (secondary, green) = (style::secondary_text(cx), style::tick_green(cx));
-        let (title, detail) = if note.empty {
-            ("Inbox clear", "Nothing's waiting on you")
-        } else {
-            ("That's the end of the inbox", "You're all caught up")
-        };
+        let (title, detail) = note.why.words();
         self.toast_capsule("inbox-end-toast", cx)
             .gap(px(7.))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dismiss_inbox_end(cx)))
@@ -3062,7 +3176,12 @@ impl Threadbear {
         let link = self.share_link(t).unwrap_or_else(|| "none".into());
         let web = self.thread_web_link(&t.id).unwrap_or_else(|| "none".into());
         format!(
-            "ok access {access} link {link} popover {} web {web}",
+            "ok access {access} link {link} pictures {} popover {} web {web}",
+            match share_pictures(t) {
+                Some(true) => "on",
+                Some(false) => "off",
+                None => "none",
+            },
             if self.share_popover.as_deref() == Some(t.id.as_str()) {
                 "shown"
             } else {
@@ -3153,6 +3272,12 @@ fn best_refusal_target(accounts: &[threadbear_core::logins::Account]) -> Option<
 /// `RefusalRecovery.continuation`.
 const REFUSAL_CONTINUATION: &str = "Please continue with the task from where it stopped.";
 
+/// Whether its pictures are shared with it. None from a runner that can't
+/// leave them out.
+fn share_pictures(thread: &ThreadSummary) -> Option<bool> {
+    thread.share.as_ref()?["pictures"].as_bool()
+}
+
 fn share_is_on(thread: &ThreadSummary) -> bool {
     thread.share.as_ref().is_some_and(|s| s["access"] == "link")
 }
@@ -3179,6 +3304,67 @@ fn abbreviate(path: &str) -> String {
     threadbear_core::new_thread::abbreviate_home(path, &crate::files::home_dir())
 }
 
+/// What a sign-in's script does besides the CLI's own sign-in.
+pub(crate) enum SignInKind {
+    Plain,
+    ForAYear,
+    /// For a year too, holding this marker of the new login's (add_login.rs).
+    NewLogin(std::path::PathBuf),
+}
+
+/// Writes a sign-in's script and says where. Each run has a file of its own,
+/// which it takes away as it starts, so a Terminal slow to open never runs a
+/// later one's.
+pub(crate) async fn write_sign_in(
+    this: &WeakEntity<Threadbear>,
+    account: &SignInAccount,
+    kind: SignInKind,
+    cx: &mut AsyncApp,
+) -> Result<std::path::PathBuf, String> {
+    static RUNS: AtomicU64 = AtomicU64::new(1);
+    let (client, command, name) = this
+        .read_with(cx, |this, _| {
+            (
+                this.client.clone(),
+                this.logins.login_command(&account.provider).to_owned(),
+                this.logins.provider_title(&account.provider),
+            )
+        })
+        .map_err(|e| e.to_string())?;
+    let clis = call(client, "clis.list", json!({})).await.ok();
+    let path = clis
+        .as_ref()
+        .and_then(|v| v["clis"].as_array())
+        .and_then(|list| {
+            list.iter()
+                .find(|c| c["provider"].as_str() == Some(account.provider.as_str()))
+        })
+        .and_then(|c| c["path"].as_str())
+        .unwrap_or("");
+    let file = std::env::temp_dir().join(format!(
+        "threadbear-sign-in-{}-{}-{}.command",
+        sign_in::file_safe(&account.id),
+        std::process::id(),
+        RUNS.fetch_add(1, Ordering::Relaxed)
+    ));
+    let home = threadbear_client::config::RunnerConfig::from_env().home;
+    let script = match kind {
+        SignInKind::Plain => sign_in::once(
+            &sign_in::script_named(account, path, &command, &name),
+            &file,
+        ),
+        SignInKind::ForAYear => sign_in::once(
+            &sign_in::sign_in_for_a_year_script(account, path, &command, &name, &home),
+            &file,
+        ),
+        SignInKind::NewLogin(marker) => {
+            sign_in::sign_in_new_login_script(account, path, &command, &name, &home, &marker, &file)
+        }
+    };
+    write_script(&file, &script).map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
 /// The sign-in script, readable and runnable by Mike only, written whole:
 /// into a new file of its own (never through whatever's at that name, a
 /// symlink in a shared /tmp included), then renamed over the old one, as
@@ -3188,7 +3374,7 @@ fn write_script(path: &std::path::Path, text: &str) -> std::io::Result<()> {
 }
 
 /// The error bar's words for a send that didn't go (`show_send_failed`).
-/// `unanswered`: the runner never answered, and the message wasn't in the
+/// `unanswered`: the runner (or Convex, for another's) never answered, and the message wasn't in the
 /// thread when the app looked, but a stalled runner may still take it, so
 /// it doesn't say it wasn't sent.
 fn send_failed_text(what: &str, title: &str, unanswered: bool) -> String {

@@ -1,10 +1,11 @@
 //! Slide-over Linear-style inspector drawer for a selected `ProjectTask`.
-//! Opened beside the project page or coordinator Tasks tab when clicking any
+//! Opened beside the project page or its Tasks workspace when clicking any
 //! task row or board card.
 use crate::app::Threadbear;
+use crate::due_calendar;
 use crate::icons;
 use crate::project_tasks::{
-    list_color, priority_color, status_color, status_icon, TaskDetailsEdit, TaskMenuAction,
+    list_color, needs_you_badge, priority_color, status_turning, TaskDetailsEdit, TaskMenuAction,
     TaskTitleEdit,
 };
 use crate::sidebar::{MenuAction, MenuRow};
@@ -14,11 +15,44 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _, Styled
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use serde_json::{json, Map, Value};
-use threadbear_core::project_tasks::{
-    lists_in, subtasks_of, Owner, Priority, ProjectTask, State, TaskLink, ThreadLive, WorkKind,
-};
+use threadbear_core::inbox_priority;
+use threadbear_core::project_tasks::{subtasks_of, ProjectTask, Standing, Status, TaskLink};
+use threadbear_core::task_capture::{due_label, today, NaiveDate};
 
-const LIST_PRESETS: [&str; 4] = ["Backlog", "Milestone 1", "Milestone 2", "Ideas"];
+/// Finished subtasks fold into one line past this many, or a long task's
+/// open ones and its history start below the fold.
+const FINISHED_SHOWN: usize = 3;
+
+/// Where the panel has room for a task's fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Room {
+    /// In a column beside the rest.
+    #[default]
+    Wide,
+    /// Under the title, two to a line.
+    Narrow,
+    /// Under the title, one to a line.
+    Tight,
+}
+
+impl Room {
+    fn of(width: Pixels) -> Self {
+        if width >= px(620.) {
+            Self::Wide
+        } else if width >= px(400.) {
+            Self::Narrow
+        } else {
+            Self::Tight
+        }
+    }
+}
+
+/// A field the panel's + starts by typing, rather than from a menu.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum EmptyField {
+    Tags,
+    Link,
+}
 
 impl Threadbear {
     /// Starts editing the selected task's title inline.
@@ -216,45 +250,59 @@ impl Threadbear {
         self.set_task_list(&task, next, cx);
     }
 
-    fn start_editing_task_due(
+    /// Opens the Due date's calendar card, or closes it when it's open.
+    fn toggle_task_due_picker(
         &mut self,
         task: &ProjectTask,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let current = task.due.clone().unwrap_or_default();
-        let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("YYYY-MM-DD")
-                .default_value(current)
-        });
-        let pid = task.project_id.clone();
-        let tid = task.id.clone();
-        let sub = cx.subscribe_in(&input, window, move |this, _, ev: &InputEvent, _, cx| {
-            if let InputEvent::PressEnter { .. } = ev {
-                this.commit_task_due(&pid, &tid, cx);
-            }
-        });
-        input.update(cx, |s, cx| s.focus(window, cx));
-        crate::web_panels::keyboard_to_app(window);
-        self.tasks.due_input = Some((task.id.clone(), input, sub));
-        cx.notify();
-    }
-
-    fn commit_task_due(&mut self, project_id: &str, task_id: &str, cx: &mut Context<Self>) {
-        let Some((id, input, _)) = self.tasks.due_input.take() else {
+        if self.tasks.due_closed_outside.just_closed(&task.id) {
             return;
-        };
-        if id != task_id {
+        }
+        if self.tasks.due_picker.take().is_some() {
             cx.notify();
             return;
         }
-        let raw = input.read(cx).value().trim().to_owned();
-        let next = (!raw.is_empty()).then_some(raw);
+        let current = inbox_priority::due_day(task.due.as_deref());
+        let state = due_calendar::new_state(current, window, cx);
+        let pid = task.project_id.clone();
+        let tid = task.id.clone();
+        let picked = cx.subscribe_in(&state, window, move |this, _, ev, _, cx| {
+            if let Some(day) = due_calendar::picked_day(ev) {
+                this.set_task_due(&pid, &tid, Some(day), cx);
+            }
+        });
+        state
+            .update(cx, |s, _| s.focus_handle.clone())
+            .focus(window, cx);
+        crate::web_panels::keyboard_to_app(window);
+        self.tasks.due_picker = Some(due_calendar::DuePicker {
+            task_id: task.id.clone(),
+            state,
+            _picked: picked,
+        });
+        cx.notify();
+    }
+
+    /// Sets or clears a task's due date (a plain day), closing the picker.
+    fn set_task_due(
+        &mut self,
+        project_id: &str,
+        task_id: &str,
+        day: Option<NaiveDate>,
+        cx: &mut Context<Self>,
+    ) {
+        self.tasks.due_picker = None;
         let Some(task) = self.task_for(project_id, task_id) else {
             cx.notify();
             return;
         };
+        let next = day.map(|d| d.format("%Y-%m-%d").to_string());
+        if next == task.due {
+            cx.notify();
+            return;
+        }
         let mut fields = Map::new();
         fields.insert(
             "due".into(),
@@ -396,162 +444,54 @@ impl Threadbear {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let task = self.selected_project_task(project_id)?;
-        let status = self.task_status(&task);
-        let closed = task.state.closed();
-        let discussing = self.is_discussing_task(&task.id);
-        let faint = style::faint_text(cx);
-        let secondary = style::secondary_text(cx);
-        let hover = style::hover_fill(cx);
-        let removed_color = style::removed_text(cx);
+        let standing = self.task_standing(&task);
+        let room = self.tasks.drawer_room.get();
+        let narrow = room != Room::Wide;
 
-        let complete_task = task.clone();
-        let discuss_task = task.clone();
-        let discuss_pid = task.project_id.clone();
-        let drop_task = task.clone();
-        let close_pid = project_id.to_owned();
+        let band = self.render_turn_band(&task, standing, room, cx);
+        let librarian = self.render_librarian_box(&task, window, cx);
+        let title = self.render_drawer_title(&task, cx);
+        let resolution = self.render_drawer_resolution(&task, window, cx);
+        let fields = self.render_drawer_properties(&task, standing, room, window, cx);
+        let description = self.render_drawer_description(&task, cx);
+        let links = self.render_prop_links(&task, cx);
+        let subtasks = self.render_drawer_subtasks(&task, window, cx);
+        let activity = self.render_task_activity(&task, window, cx);
 
-        let fg = cx.theme().foreground;
-        let top_bar = h_flex()
-            .flex_none()
-            .w_full()
-            .h(px(42.))
-            .px(px(14.))
-            .gap(px(6.))
-            .items_center()
-            .border_b_1()
-            .border_color(style::hairline(cx))
-            .child(
-                crate::highlights::tipped(
-                    h_flex()
-                        .id("task-drawer-complete")
-                        .role(Role::Button)
-                        .gap(px(5.))
-                        .items_center()
-                        .px(px(9.))
-                        .py(px(4.))
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(style::card_border(cx))
-                        .bg(style::button_fill(cx))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover))
-                        .text_size(px(style::size::SMALL))
-                        .font_medium()
-                        .child(icons::symbol("checkmark").with_size(px(11.)))
-                        .child(if closed {
-                            "Reopen"
-                        } else if task.is_question() {
-                            "Mark settled"
-                        } else {
-                            "Mark complete"
-                        }),
-                    if closed {
-                        "Reopen this task"
-                    } else {
-                        "Mark this task complete"
-                    },
+        // Side by side with room for it; under the title without.
+        let content = if narrow {
+            v_flex()
+                .w_full()
+                .px(px(16.))
+                .py(px(18.))
+                .gap(px(16.))
+                .child(title)
+                .child(fields)
+                .children(resolution)
+                .child(description)
+                .children(links)
+                .child(subtasks)
+                .children(activity)
+        } else {
+            h_flex()
+                .w_full()
+                .items_start()
+                .p(px(24.))
+                .gap(px(36.))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(10.))
+                        .child(title)
+                        .children(resolution)
+                        .child(description)
+                        .children(links)
+                        .child(div().w_full().pt(px(8.)).child(subtasks))
+                        .children(activity.map(|a| div().w_full().pt(px(12.)).child(a))),
                 )
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    if complete_task.state.closed() {
-                        this.set_task_state(&complete_task, State::Todo, cx);
-                    } else {
-                        this.resolve_task(&complete_task, None, cx);
-                    }
-                })),
-            )
-            .child(
-                crate::highlights::tipped(
-                    div()
-                        .id("task-drawer-start-thread")
-                        .role(Role::Button)
-                        .size(px(26.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(style::card_border(cx))
-                        .bg(style::button_fill(cx))
-                        .when(!discussing, |s| {
-                            s.cursor_pointer().hover(move |s| s.bg(hover))
-                        })
-                        .when(discussing, |s| s.opacity(0.5))
-                        .child(
-                            icons::symbol("bubble.left.and.bubble.right")
-                                .with_size(px(12.))
-                                .text_color(secondary),
-                        ),
-                    format!("Start a thread for #{}", task.number),
-                )
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.discuss_project_task(&discuss_pid, &discuss_task, window, cx);
-                })),
-            )
-            .child(div().flex_1())
-            .when(!closed, |bar| {
-                bar.child(
-                    crate::highlights::tipped(
-                        div()
-                            .id("task-drawer-drop")
-                            .role(Role::Button)
-                            .size(px(26.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(6.))
-                            .cursor_pointer()
-                            .text_color(faint)
-                            .hover(move |s| s.bg(hover).text_color(removed_color))
-                            .child(icons::symbol("trash").with_size(px(12.))),
-                        if task.is_question() {
-                            "Drop this question"
-                        } else {
-                            "Drop this task"
-                        },
-                    )
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| {
-                            this.drop_task(&drop_task, cx);
-                        },
-                    )),
-                )
-            })
-            .child(
-                crate::highlights::tipped(
-                    div()
-                        .id("task-drawer-close")
-                        .role(Role::Button)
-                        .size(px(26.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .text_color(faint)
-                        .hover(move |s| s.bg(hover).text_color(fg))
-                        .child(icons::symbol("xmark").with_size(px(12.))),
-                    "Close task details (Esc)",
-                )
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.select_project_task(&close_pid, None, cx);
-                })),
-            );
-
-        // Header: #number + inline editable title
-        let title_block = self.render_drawer_title(&task, cx);
-
-        // Linear-style properties table
-        let props = self.render_drawer_properties(&task, status, window, cx);
-
-        // Question resolution block (if question)
-        let resolution_block = self.render_drawer_resolution(&task, window, cx);
-
-        // Description (Markdown / editable textarea)
-        let desc_block = self.render_drawer_description(&task, cx);
-
-        // Subtasks
-        let subtasks_block = self.render_drawer_subtasks(&task, window, cx);
-
+                .child(div().flex_none().w(px(224.)).mr(px(-10.)).child(fields))
+        };
         let body = div()
             .id(SharedString::from(format!("task-drawer-body-{}", task.id)))
             .flex_1()
@@ -559,24 +499,33 @@ impl Threadbear {
             .w_full()
             .overflow_y_scroll()
             .track_scroll(&self.tasks.drawer_scroll)
-            .child(
-                v_flex()
-                    .w_full()
-                    .p(px(16.))
-                    .gap(px(16.))
-                    .child(title_block)
-                    .child(props)
-                    .children(resolution_block)
-                    .child(desc_block)
-                    .child(subtasks_block),
-            );
+            .child(content);
 
+        let measured = self.tasks.drawer_room.clone();
         Some(
             v_flex()
                 .id("project-task-drawer")
+                .relative()
                 .size_full()
                 .bg(cx.theme().background)
-                .child(top_bar)
+                .child(
+                    canvas(
+                        move |bounds, window, _| {
+                            let room = Room::of(bounds.size.width);
+                            // On the next frame: GPUI drops a refresh asked
+                            // for while it's drawing.
+                            if measured.replace(room) != room {
+                                window.request_animation_frame();
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+                )
+                .child(band)
+                .children(librarian)
                 .child(body)
                 .into_any_element(),
         )
@@ -663,10 +612,11 @@ impl Threadbear {
                     .mx(px(-4.))
                     .py(px(2.))
                     .hover(|s| s.bg(style::hover_fill(cx)))
-                    .text_size(px(16.))
-                    .line_height(px(21.))
+                    .text_size(px(20.))
+                    .line_height(px(26.))
                     .font_semibold()
                     .when(task.state.closed(), |s| s.text_color(faint).line_through())
+                    .when(task.filling("title"), |s| s.text_color(faint).italic())
                     .child(task.title.clone()),
                 "Click to rename this task",
             )
@@ -676,68 +626,261 @@ impl Threadbear {
             .into_any_element()
         };
 
-        v_flex()
-            .w_full()
-            .gap(px(4.))
-            .child(
-                div()
-                    .text_size(px(style::size::SMALL))
-                    .text_color(faint)
-                    .child(format!("#{}", task.number)),
-            )
-            .child(title_el)
-            .into_any_element()
+        title_el
     }
 
+    /// The task's fields, each with its name: the ones with something in
+    /// them, the status, due date and projects (where Start runs) always, and
+    /// a + for the rest. A value in blue was filled in by the runner's small
+    /// model from what was typed (task-autofill.ts), until it's changed.
     fn render_drawer_properties(
         &mut self,
         task: &ProjectTask,
-        status: threadbear_core::project_tasks::Status,
+        standing: Standing,
+        room: Room,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let _ = window;
-        let secondary = style::secondary_text(cx);
-        let prop_row = |label: &'static str, value: AnyElement| {
-            h_flex()
-                .w_full()
-                .items_start()
-                .gap(px(8.))
+        let filling_look = crate::project_tasks::filling_look(cx);
+        // Still on its way from the model: a pulsing grey bar where it will go.
+        let filling = |field: &str, width: f32| {
+            task.filling(field).then(|| {
+                crate::highlights::tipped(
+                    div()
+                        .id(SharedString::from(format!("task-filling-{field}")))
+                        .px(px(6.))
+                        .py(px(4.))
+                        .child(crate::project_tasks::filling_bar(
+                            SharedString::from(format!("task-filling-bar-{field}")),
+                            width,
+                            filling_look,
+                        )),
+                    "Filling in from what you wrote",
+                )
+                .into_any_element()
+            })
+        };
+        let workspace = self.task_workspace_on();
+        let naming_list = self
+            .tasks
+            .custom_list_input
+            .as_ref()
+            .is_some_and(|(id, _, _)| id == &task.id);
+        let editing_tags =
+            workspace && self.tasks.tags_editing.as_deref() == Some(task.id.as_str());
+
+        let mut fields: Vec<(&'static str, AnyElement)> = vec![
+            ("Status", self.render_prop_status(task, standing.status, cx)),
+            (
+                "Due",
+                filling("due", 90.).unwrap_or_else(|| self.render_prop_due(task, cx)),
+            ),
+        ];
+        let priority = filling("priority", 70.).or_else(|| {
+            task.priority
+                .is_some()
+                .then(|| self.render_prop_priority(task, cx))
+        });
+        fields.extend(priority.map(|el| ("Priority", el)));
+        if task.owner.is_some() {
+            fields.push(("Owner", self.render_prop_owner(task, cx)));
+        }
+        let kind = filling("kind", 70.).or_else(|| {
+            (task.is_question() || task.work_kind.is_some())
+                .then(|| self.render_prop_type(task, cx))
+        });
+        fields.extend(kind.map(|el| ("Type", el)));
+        let list = filling("list", 70.).or_else(|| {
+            (task.own_list().is_some() && !naming_list).then(|| self.render_prop_list(task, cx))
+        });
+        fields.extend(list.map(|el| ("List", el)));
+        if workspace {
+            let tags = filling("tags", 110.).or_else(|| {
+                (!task.tags.is_empty() && !editing_tags).then(|| self.render_prop_tags(task, cx))
+            });
+            fields.extend(tags.map(|el| ("Tags", el)));
+            let projects =
+                filling("projects", 110.).unwrap_or_else(|| self.render_task_memberships(task, cx));
+            fields.push(("Project", projects));
+        }
+
+        let more_task = task.clone();
+        let add = crate::highlights::tipped(
+            field_button("task-prop-more", cx)
+                .text_color(style::secondary_text(cx))
+                .child(icons::symbol("plus").with_size(px(12.)))
+                .child("Add field"),
+            "Add another field",
+        )
+        .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+            let Some(task) = this.task_for(&more_task.project_id, &more_task.id) else {
+                return;
+            };
+            let rows = this.empty_field_rows(&task);
+            let at = ev.position();
+            this.open_menu(None, rows, point(at.x, at.y + px(12.)), false, window, cx);
+        }));
+
+        let label_color = style::secondary_text(cx);
+        let cell = move || {
+            h_flex().min_w_0().items_start().map(|s| {
+                if room == Room::Narrow {
+                    s.w(relative(0.5)).pr(px(6.))
+                } else {
+                    s.w_full()
+                }
+            })
+        };
+        let rows = fields.into_iter().map(|(name, value)| {
+            cell()
                 .child(
                     div()
                         .flex_none()
-                        .w(px(74.))
-                        .pt(px(3.))
-                        .text_size(px(style::size::SMALL))
-                        .text_color(secondary)
-                        .child(label),
+                        .w(px(64.))
+                        .py(px(4.))
+                        .text_size(px(style::size::LABEL))
+                        .line_height(px(18.))
+                        .text_color(label_color)
+                        .child(name),
                 )
-                .child(h_flex().flex_1().min_w_0().items_center().child(value))
-        };
+                .child(h_flex().flex_1().min_w_0().child(value))
+        });
+        let grid = h_flex()
+            .w_full()
+            .flex_wrap()
+            .items_start()
+            .gap_y(px(3.))
+            .children(rows)
+            .child(cell().ml(px(-6.)).child(add));
 
+        // What's typed gets the whole width, under the fields.
         v_flex()
             .w_full()
             .gap(px(8.))
-            .pb(px(14.))
-            .border_b_1()
-            .border_color(style::hairline(cx))
-            .child(prop_row("List", self.render_prop_list(task, cx)))
-            .child(prop_row("Type", self.render_prop_type(task, cx)))
-            .child(prop_row(
-                "Status",
-                self.render_prop_status(task, status, cx),
-            ))
-            .child(prop_row("Priority", self.render_prop_priority(task, cx)))
-            .child(prop_row("Owner", self.render_prop_owner(task, cx)))
-            .child(prop_row("Threads", self.render_prop_threads(task, cx)))
-            .child(prop_row("Due date", self.render_prop_due(task, cx)))
-            .child(prop_row("Links", self.render_prop_links(task, cx)))
+            .child(grid)
+            .when(naming_list, |el| el.child(self.render_prop_list(task, cx)))
+            .when(editing_tags, |el| {
+                el.child(self.render_tags_box(task, window, cx))
+            })
             .into_any_element()
     }
 
+    /// The text of a field's value: blue while it's the model's guess.
+    pub(crate) fn chip_ink(task: &ProjectTask, field: &str, cx: &App) -> Hsla {
+        if task.auto_filled.iter().any(|f| f == field) {
+            style::link_text(cx)
+        } else {
+            cx.theme().foreground
+        }
+    }
+
+    /// A value's tooltip, saying so when the model filled it in.
+    pub(crate) fn chip_tip(task: &ProjectTask, field: &str, tip: &str) -> String {
+        if task.auto_filled.iter().any(|f| f == field) {
+            format!("{tip}. Filled in from what you wrote")
+        } else {
+            tip.to_owned()
+        }
+    }
+
+    fn render_prop_tags(&self, task: &ProjectTask, cx: &mut Context<Self>) -> AnyElement {
+        let tid = task.id.clone();
+        crate::highlights::tipped(
+            field_button("task-prop-tags", cx)
+                .text_color(Self::chip_ink(task, "tags", cx))
+                .child(div().min_w_0().child(task.tags.join(", "))),
+            Self::chip_tip(task, "tags", "Change the tags"),
+        )
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            this.edit_task_tags(tid.clone(), window, cx);
+        }))
+        .into_any_element()
+    }
+
+    fn edit_task_tags(&mut self, task_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.tasks.tags_editing = Some(task_id);
+        // The box is made as it's drawn; typing goes to it from the start.
+        cx.defer_in(window, |this, window, cx| {
+            this.focus_task_tags(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn render_tags_box(
+        &mut self,
+        task: &ProjectTask,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        h_flex()
+            .w_full()
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    this.tasks.tags_editing = None;
+                    this.forget_task_tags_box();
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }))
+            .child(self.render_task_tags(task, window, cx))
+            .into_any_element()
+    }
+
+    /// What the + offers: every field that's empty.
+    fn empty_field_rows(&self, task: &ProjectTask) -> Vec<MenuRow> {
+        let fill = |field| {
+            MenuAction::ProjectTask(TaskMenuAction::Fill(
+                field,
+                task.project_id.clone(),
+                task.id.clone(),
+            ))
+        };
+        let mut rows = Vec::new();
+        if task.priority.is_none() {
+            rows.push(MenuRow::submenu(
+                "Priority",
+                "flag",
+                crate::task_row_menu::priority_rows(task),
+            ));
+        }
+        if task.tags.is_empty() && self.task_workspace_on() {
+            rows.push(MenuRow::item("Tags", "number", fill(EmptyField::Tags)));
+        }
+        if task.own_list().is_none() {
+            rows.push(MenuRow::submenu("List", "tag", self.task_list_rows(task)));
+        }
+        if task.owner.is_none() {
+            rows.push(MenuRow::submenu(
+                "Owner",
+                "person.2",
+                crate::task_row_menu::owner_rows(task),
+            ));
+        }
+        if task.work_kind.is_none() && !task.is_question() {
+            rows.push(MenuRow::submenu(
+                "Type",
+                "checklist",
+                crate::task_row_menu::type_rows(task),
+            ));
+        }
+        rows.push(MenuRow::item("Link", "link", fill(EmptyField::Link)));
+        rows
+    }
+
+    pub(crate) fn fill_task_field(
+        &mut self,
+        field: EmptyField,
+        task: &ProjectTask,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match field {
+            EmptyField::Tags => self.edit_task_tags(task.id.clone(), window, cx),
+            EmptyField::Link => self.start_adding_task_link(task, window, cx),
+        }
+    }
+
     fn render_prop_list(&self, task: &ProjectTask, cx: &mut Context<Self>) -> AnyElement {
-        let faint = style::faint_text(cx);
-        let hover = style::hover_fill(cx);
         if let Some((id, input, _)) = self
             .tasks
             .custom_list_input
@@ -784,83 +927,26 @@ impl Threadbear {
         } else {
             let pid = task.project_id.clone();
             let tid = task.id.clone();
-            let existing_lists = lists_in(self.tasks_for(&task.project_id));
-            let mut choices: Vec<String> = existing_lists;
-            for preset in LIST_PRESETS {
-                if !choices.iter().any(|c| c.eq_ignore_ascii_case(preset)) {
-                    choices.push(preset.to_owned());
-                }
-            }
-            let current_list = task.list.clone();
-            let chip_label = current_list.clone().unwrap_or_else(|| "None".to_owned());
-            let chip_dot = current_list.as_deref().map(|l| list_color(l, cx));
+            let list = task.own_list().unwrap_or_default().to_owned();
+            let dot = list_color(&list, cx);
             crate::highlights::tipped(
-                h_flex()
-                    .id("task-prop-list")
-                    .role(Role::Button)
-                    .gap(px(6.))
-                    .items_center()
-                    .px(px(7.))
-                    .py(px(3.))
-                    .rounded(px(5.))
-                    .bg(style::chip_fill(cx))
-                    .border_1()
-                    .border_color(style::card_border(cx))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover))
-                    .text_size(px(style::size::SMALL))
-                    .text_color(if current_list.is_some() {
-                        cx.theme().foreground
-                    } else {
-                        faint
-                    })
-                    .when_some(chip_dot, |el, color| {
-                        el.child(
-                            div()
-                                .size(px(7.))
-                                .rounded_full()
-                                .border(px(1.5))
-                                .border_color(color),
-                        )
-                    })
-                    .child(chip_label),
-                "Change this task's list",
+                field_button("task-prop-list", cx)
+                    .text_color(Self::chip_ink(task, "list", cx))
+                    .child(
+                        div()
+                            .size(px(7.))
+                            .rounded_full()
+                            .border(px(1.5))
+                            .border_color(dot),
+                    )
+                    .child(list),
+                Self::chip_tip(task, "list", "Change this task's list"),
             )
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                let mut rows: Vec<MenuRow> = choices
-                    .iter()
-                    .map(|name| {
-                        MenuRow::item(
-                            name.clone(),
-                            "tag",
-                            MenuAction::ProjectTask(TaskMenuAction::SetList {
-                                project_id: pid.clone(),
-                                task_id: tid.clone(),
-                                list: Some(name.clone()),
-                            }),
-                        )
-                    })
-                    .collect();
-                rows.push(MenuRow::separator());
-                rows.push(MenuRow::item(
-                    "New list…",
-                    "plus",
-                    MenuAction::ProjectTask(TaskMenuAction::PromptCustomList {
-                        project_id: pid.clone(),
-                        task_id: tid.clone(),
-                    }),
-                ));
-                if current_list.is_some() {
-                    rows.push(MenuRow::item(
-                        "Clear list",
-                        "xmark",
-                        MenuAction::ProjectTask(TaskMenuAction::SetList {
-                            project_id: pid.clone(),
-                            task_id: tid.clone(),
-                            list: None,
-                        }),
-                    ));
-                }
+                let Some(task) = this.task_for(&pid, &tid) else {
+                    return;
+                };
+                let rows = this.task_list_rows(&task);
                 let at = ev.position();
                 this.open_menu(None, rows, point(at.x, at.y + px(12.)), false, window, cx);
             }))
@@ -870,7 +956,6 @@ impl Threadbear {
 
     fn render_prop_type(&self, task: &ProjectTask, cx: &mut Context<Self>) -> AnyElement {
         let secondary = style::secondary_text(cx);
-        let hover = style::hover_fill(cx);
         let (type_symbol, type_label) = if task.is_question() {
             ("questionmark.circle", "Question")
         } else if let Some(wk) = task.work_kind {
@@ -878,68 +963,20 @@ impl Threadbear {
         } else {
             ("checklist", "Task")
         };
-        let pid_type = task.project_id.clone();
-        let tid_type = task.id.clone();
+        let type_task = task.clone();
         crate::highlights::tipped(
-            h_flex()
-                .id("task-prop-type")
-                .role(Role::Button)
-                .gap(px(5.))
-                .items_center()
-                .px(px(7.))
-                .py(px(3.))
-                .rounded(px(5.))
-                .bg(style::chip_fill(cx))
-                .border_1()
-                .border_color(style::card_border(cx))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover))
-                .text_size(px(style::size::SMALL))
+            field_button("task-prop-type", cx)
+                .text_color(Self::chip_ink(task, "kind", cx))
                 .child(
                     icons::symbol(type_symbol)
                         .with_size(px(11.))
                         .text_color(secondary),
                 )
                 .child(type_label),
-            "Change task type",
+            Self::chip_tip(task, "kind", "Change task type"),
         )
         .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-            let mut rows: Vec<MenuRow> = WorkKind::ALL
-                .iter()
-                .map(|&wk| {
-                    MenuRow::item(
-                        wk.label(),
-                        wk.symbol(),
-                        MenuAction::ProjectTask(TaskMenuAction::SetWorkKind {
-                            project_id: pid_type.clone(),
-                            task_id: tid_type.clone(),
-                            kind: Some(wk),
-                            is_question: false,
-                        }),
-                    )
-                })
-                .collect();
-            rows.push(MenuRow::item(
-                "Task",
-                "checklist",
-                MenuAction::ProjectTask(TaskMenuAction::SetWorkKind {
-                    project_id: pid_type.clone(),
-                    task_id: tid_type.clone(),
-                    kind: None,
-                    is_question: false,
-                }),
-            ));
-            rows.push(MenuRow::separator());
-            rows.push(MenuRow::item(
-                "Question",
-                "questionmark.circle",
-                MenuAction::ProjectTask(TaskMenuAction::SetWorkKind {
-                    project_id: pid_type.clone(),
-                    task_id: tid_type.clone(),
-                    kind: None,
-                    is_question: true,
-                }),
-            ));
+            let rows = crate::task_row_menu::type_rows(&type_task);
             let at = ev.position();
             this.open_menu(None, rows, point(at.x, at.y + px(12.)), false, window, cx);
         }))
@@ -949,53 +986,18 @@ impl Threadbear {
     fn render_prop_status(
         &self,
         task: &ProjectTask,
-        status: threadbear_core::project_tasks::Status,
+        status: Status,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let hover = style::hover_fill(cx);
-        let pid_st = task.project_id.clone();
-        let tid_st = task.id.clone();
+        let status_task = task.clone();
         crate::highlights::tipped(
-            h_flex()
-                .id("task-prop-status")
-                .role(Role::Button)
-                .gap(px(6.))
-                .items_center()
-                .px(px(7.))
-                .py(px(3.))
-                .rounded(px(5.))
-                .bg(style::chip_fill(cx))
-                .border_1()
-                .border_color(style::card_border(cx))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover))
-                .text_size(px(style::size::SMALL))
-                .child(status_icon(status, cx))
+            field_button("task-prop-status", cx)
+                .child(status_turning(status, cx))
                 .child(status.heading()),
             "Change task status",
         )
         .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-            let choices = [
-                (State::Todo, "To do", "circle"),
-                (State::Doing, "In progress", "task.progress"),
-                (State::Waiting, "Waiting", "circle.dashed"),
-                (State::Done, "Done", "checkmark.circle.fill"),
-                (State::Dropped, "Dropped", "minus.circle"),
-            ];
-            let rows = choices
-                .into_iter()
-                .map(|(state, label, sym)| {
-                    MenuRow::item(
-                        label,
-                        sym,
-                        MenuAction::ProjectTask(TaskMenuAction::SetState {
-                            project_id: pid_st.clone(),
-                            task_id: tid_st.clone(),
-                            state,
-                        }),
-                    )
-                })
-                .collect();
+            let rows = crate::task_row_menu::status_rows(&status_task);
             let at = ev.position();
             this.open_menu(None, rows, point(at.x, at.y + px(12.)), false, window, cx);
         }))
@@ -1003,31 +1005,10 @@ impl Threadbear {
     }
 
     fn render_prop_priority(&self, task: &ProjectTask, cx: &mut Context<Self>) -> AnyElement {
-        let faint = style::faint_text(cx);
-        let hover = style::hover_fill(cx);
-        let pid_pri = task.project_id.clone();
-        let tid_pri = task.id.clone();
-        let has_pri = task.priority.is_some();
+        let priority_task = task.clone();
         crate::highlights::tipped(
-            h_flex()
-                .id("task-prop-priority")
-                .role(Role::Button)
-                .gap(px(5.))
-                .items_center()
-                .px(px(7.))
-                .py(px(3.))
-                .rounded(px(5.))
-                .bg(style::chip_fill(cx))
-                .border_1()
-                .border_color(style::card_border(cx))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover))
-                .text_size(px(style::size::SMALL))
-                .text_color(if has_pri {
-                    cx.theme().foreground
-                } else {
-                    faint
-                })
+            field_button("task-prop-priority", cx)
+                .text_color(Self::chip_ink(task, "priority", cx))
                 .when_some(task.priority, |el, p| {
                     el.child(
                         icons::symbol(p.symbol())
@@ -1035,37 +1016,11 @@ impl Threadbear {
                             .text_color(priority_color(p, cx)),
                     )
                     .child(p.label())
-                })
-                .when(!has_pri, |el| el.child("None")),
-            "Change priority",
+                }),
+            Self::chip_tip(task, "priority", "Change priority"),
         )
         .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-            let mut rows: Vec<MenuRow> = Priority::ALL
-                .iter()
-                .map(|&p| {
-                    MenuRow::item(
-                        p.label(),
-                        p.symbol(),
-                        MenuAction::ProjectTask(TaskMenuAction::SetPriority {
-                            project_id: pid_pri.clone(),
-                            task_id: tid_pri.clone(),
-                            priority: Some(p),
-                        }),
-                    )
-                })
-                .collect();
-            if has_pri {
-                rows.push(MenuRow::separator());
-                rows.push(MenuRow::item(
-                    "None",
-                    "minus",
-                    MenuAction::ProjectTask(TaskMenuAction::SetPriority {
-                        project_id: pid_pri.clone(),
-                        task_id: tid_pri.clone(),
-                        priority: None,
-                    }),
-                ));
-            }
+            let rows = crate::task_row_menu::priority_rows(&priority_task);
             let at = ev.position();
             this.open_menu(None, rows, point(at.x, at.y + px(12.)), false, window, cx);
         }))
@@ -1073,274 +1028,157 @@ impl Threadbear {
     }
 
     fn render_prop_owner(&self, task: &ProjectTask, cx: &mut Context<Self>) -> AnyElement {
-        let faint = style::faint_text(cx);
-        let hover = style::hover_fill(cx);
-        let pid_own = task.project_id.clone();
-        let tid_own = task.id.clone();
+        let owner_task = task.clone();
         let owner_label = task
             .owner
             .as_ref()
             .map(|o| o.label().to_owned())
-            .unwrap_or_else(|| "Unassigned".to_owned());
-        let has_owner = task.owner.is_some();
+            .unwrap_or_default();
         crate::highlights::tipped(
-            h_flex()
-                .id("task-prop-owner")
-                .role(Role::Button)
-                .gap(px(5.))
-                .items_center()
-                .px(px(7.))
-                .py(px(3.))
-                .rounded(px(5.))
-                .bg(style::chip_fill(cx))
-                .border_1()
-                .border_color(style::card_border(cx))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover))
-                .text_size(px(style::size::SMALL))
-                .text_color(if has_owner {
-                    cx.theme().foreground
-                } else {
-                    faint
-                })
-                .child(owner_label),
+            field_button("task-prop-owner", cx).child(owner_label),
             "Change owner",
         )
         .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-            let rows = vec![
-                MenuRow::item(
-                    "You",
-                    "person.2",
-                    MenuAction::ProjectTask(TaskMenuAction::SetOwner {
-                        project_id: pid_own.clone(),
-                        task_id: tid_own.clone(),
-                        owner: Some(Owner::You),
-                    }),
-                ),
-                MenuRow::item(
-                    "Agent",
-                    "sparkles",
-                    MenuAction::ProjectTask(TaskMenuAction::SetOwner {
-                        project_id: pid_own.clone(),
-                        task_id: tid_own.clone(),
-                        owner: Some(Owner::Agent),
-                    }),
-                ),
-                MenuRow::separator(),
-                MenuRow::item(
-                    "Unassigned",
-                    "minus",
-                    MenuAction::ProjectTask(TaskMenuAction::SetOwner {
-                        project_id: pid_own.clone(),
-                        task_id: tid_own.clone(),
-                        owner: None,
-                    }),
-                ),
-            ];
+            let rows = crate::task_row_menu::owner_rows(&owner_task);
             let at = ev.position();
             this.open_menu(None, rows, point(at.x, at.y + px(12.)), false, window, cx);
         }))
         .into_any_element()
     }
 
-    fn render_prop_threads(&self, task: &ProjectTask, cx: &mut Context<Self>) -> AnyElement {
-        let faint = style::faint_text(cx);
-        let secondary = style::secondary_text(cx);
-        let hover = style::hover_fill(cx);
-        let link_color = style::link_text(cx);
-        let mut threads_wrap = h_flex().flex_wrap().gap(px(5.)).items_center();
-        for (i, tid) in task.thread_ids.iter().enumerate() {
-            let Some(summary) = self.threads.get(tid) else {
-                continue;
-            };
-            let title = if summary.title.is_empty() {
-                "Untitled".to_owned()
-            } else {
-                summary.title.clone()
-            };
-            let live = self.task_thread_live(tid).unwrap_or(ThreadLive::Idle);
-            let dot_color = match live {
-                ThreadLive::NeedsYou => style::needs_you(cx),
-                ThreadLive::Running => style::status_progress(cx),
-                ThreadLive::Idle => faint,
-            };
-            let open_id = tid.clone();
-            threads_wrap = threads_wrap.child(
-                crate::highlights::tipped(
-                    h_flex()
-                        .id(("task-drawer-thread", i))
-                        .role(Role::Button)
-                        .gap(px(5.))
-                        .items_center()
-                        .max_w(px(180.))
-                        .px(px(7.))
-                        .py(px(3.))
-                        .rounded(px(5.))
-                        .bg(style::chip_fill(cx))
-                        .border_1()
-                        .border_color(style::card_border(cx))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover))
-                        .child(div().flex_none().size(px(6.)).rounded_full().bg(dot_color))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(style::size::SMALL))
-                                .text_color(link_color)
-                                .child(title.clone()),
-                        ),
-                    format!("Open {title}"),
-                )
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.open_thread_from_page(open_id.clone(), window, cx);
-                })),
-            );
-        }
-        let spawn_task = task.clone();
-        let spawn_pid = task.project_id.clone();
-        threads_wrap = threads_wrap.child(
-            crate::highlights::tipped(
-                div()
-                    .id("task-prop-add-thread")
-                    .role(Role::Button)
-                    .size(px(22.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(5.))
-                    .bg(style::chip_fill(cx))
-                    .border_1()
-                    .border_color(style::card_border(cx))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover))
-                    .child(
-                        icons::symbol("plus")
-                            .with_size(px(10.))
-                            .text_color(secondary),
-                    ),
-                format!("Start a linked thread for #{}", task.number),
-            )
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.discuss_project_task(&spawn_pid, &spawn_task, window, cx);
-            })),
-        );
-        threads_wrap.into_any_element()
-    }
-
     fn render_prop_due(&self, task: &ProjectTask, cx: &mut Context<Self>) -> AnyElement {
         let faint = style::faint_text(cx);
         let hover = style::hover_fill(cx);
-        if let Some((_, input, _)) = self
+        let day = inbox_priority::due_day(task.due.as_deref());
+        let label = match (day, task.due.as_deref()) {
+            (Some(d), _) => due_label(d, today()),
+            (None, Some(raw)) => raw.to_owned(),
+            (None, None) => "Add a date".to_owned(),
+        };
+        let has_due = task.due.is_some();
+        let open_task = task.clone();
+        let chip = crate::highlights::tipped(
+            field_button("task-prop-due", cx)
+                .group("task-due")
+                .text_color(if crate::task_work_card::late_days(task).is_some() {
+                    style::needs_you(cx)
+                } else if has_due {
+                    Self::chip_ink(task, "due", cx)
+                } else {
+                    faint
+                })
+                .child(label)
+                .when(has_due, |el| {
+                    let pid = task.project_id.clone();
+                    let tid = task.id.clone();
+                    el.child(
+                        crate::highlights::tipped(
+                            div()
+                                .id("task-prop-due-clear")
+                                .role(Role::Button)
+                                .opacity(0.45)
+                                .group_hover("task-due", |s| s.opacity(1.))
+                                .ml(px(2.))
+                                .px(px(2.))
+                                .rounded(px(3.))
+                                .hover(move |s| s.bg(hover))
+                                .child(icons::symbol("xmark").with_size(px(9.)).text_color(faint)),
+                            "Clear the due date",
+                        )
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.set_task_due(&pid, &tid, None, cx);
+                            },
+                        )),
+                    )
+                }),
+            if has_due {
+                Self::chip_tip(task, "due", "Change the due date")
+            } else {
+                "Set a due date".to_owned()
+            },
+        )
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            this.toggle_task_due_picker(&open_task, window, cx);
+        }));
+        let Some(picker) = self
             .tasks
-            .due_input
+            .due_picker
             .as_ref()
-            .filter(|(id, _, _)| id == &task.id)
-        {
-            let input = input.clone();
-            let pid = task.project_id.clone();
-            let tid = task.id.clone();
-            h_flex()
-                .w_full()
-                .gap(px(5.))
-                .items_center()
-                .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                    if ev.keystroke.key == "escape" {
-                        this.tasks.due_input = None;
-                        cx.notify();
-                        cx.stop_propagation();
-                    }
-                }))
-                .child(div().flex_1().min_w_0().child(Input::new(&input).small()))
-                .child(
-                    crate::highlights::tipped(
-                        div()
-                            .id("task-due-save")
-                            .role(Role::Button)
-                            .px(px(6.))
-                            .py(px(3.))
-                            .rounded(px(5.))
-                            .bg(style::button_fill(cx))
-                            .cursor_pointer()
-                            .text_size(px(style::size::SMALL))
-                            .child("Set"),
-                        "Save due date",
-                    )
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| {
-                            this.commit_task_due(&pid, &tid, cx);
-                        },
-                    )),
-                )
-                .into_any_element()
-        } else {
-            let due_task = task.clone();
-            let due_text = task
-                .due
-                .as_deref()
-                .map(|d| d.split('T').next().unwrap_or(d).to_owned())
-                .unwrap_or_else(|| "Set date".to_owned());
-            let has_due = task.due.is_some();
-            crate::highlights::tipped(
-                h_flex()
-                    .id("task-prop-due")
-                    .role(Role::Button)
-                    .gap(px(5.))
-                    .items_center()
-                    .px(px(7.))
-                    .py(px(3.))
-                    .rounded(px(5.))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover))
-                    .text_size(px(style::size::SMALL))
-                    .text_color(if has_due {
-                        cx.theme().foreground
-                    } else {
-                        faint
-                    })
-                    .child(
-                        icons::symbol("calendar")
-                            .with_size(px(11.))
-                            .text_color(faint),
-                    )
-                    .child(due_text),
-                "Set or clear due date",
-            )
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.start_editing_task_due(&due_task, window, cx);
+            .filter(|p| p.task_id == task.id)
+        else {
+            return chip.into_any_element();
+        };
+        let me = cx.entity().downgrade();
+        let pid = task.project_id.clone();
+        let tid = task.id.clone();
+        let pick = move |day: Option<NaiveDate>, _: &mut Window, cx: &mut App| {
+            me.update(cx, |this, cx| this.set_task_due(&pid, &tid, day, cx))
+                .ok();
+        };
+        let close_tid = task.id.clone();
+        let card = div()
+            .id("task-due-picker")
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    this.tasks.due_picker = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                }
             }))
+            .on_mouse_down_out(cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                if this.tasks.due_picker.take().is_some() {
+                    this.tasks.due_closed_outside.note(&close_tid);
+                    cx.notify();
+                }
+            }))
+            .child(due_calendar::card(&picker.state, day, pick, cx));
+        div()
+            .relative()
+            .child(chip)
+            .child(crate::chips::under(26., card.into_any_element()))
             .into_any_element()
-        }
     }
 
-    fn render_prop_links(&self, task: &ProjectTask, cx: &mut Context<Self>) -> AnyElement {
+    /// Its links on a line of their own, and the box to type another in.
+    fn render_prop_links(&self, task: &ProjectTask, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let typing = self
+            .tasks
+            .link_input
+            .as_ref()
+            .is_some_and(|(id, _, _)| id == &task.id);
+        if task.links.is_empty() && !typing {
+            return None;
+        }
         let faint = style::faint_text(cx);
         let hover = style::hover_fill(cx);
         let link_color = style::link_text(cx);
-        let mut links_col = v_flex().w_full().gap(px(4.));
+        let mut links = h_flex().w_full().flex_wrap().gap_x(px(12.)).gap_y(px(4.));
         for (i, link) in task.links.iter().enumerate() {
             let url = link.url.clone();
             let label = link.label().to_owned();
             let rm_task = task.clone();
-            links_col = links_col.child(
+            links = links.child(
                 h_flex()
-                    .w_full()
-                    .gap(px(5.))
+                    .group("task-link")
+                    .min_w_0()
+                    .max_w_full()
+                    .gap(px(3.))
                     .items_center()
                     .child(
                         crate::highlights::tipped(
                             h_flex()
                                 .id(("task-link-open", i))
                                 .role(Role::Button)
-                                .flex_1()
                                 .min_w_0()
-                                .gap(px(5.))
+                                .gap(px(6.))
                                 .items_center()
                                 .cursor_pointer()
-                                .text_size(px(style::size::SMALL))
+                                .text_size(px(style::size::LABEL))
                                 .text_color(link_color)
                                 .hover(|s| s.underline())
-                                .child(icons::symbol("link").with_size(px(10.)))
+                                .child(icons::symbol("link").with_size(px(13.)))
                                 .child(div().min_w_0().truncate().child(label)),
                             url.clone(),
                         )
@@ -1353,6 +1191,7 @@ impl Threadbear {
                             div()
                                 .id(("task-link-remove", i))
                                 .role(Role::Button)
+                                .flex_none()
                                 .size(px(18.))
                                 .flex()
                                 .items_center()
@@ -1360,6 +1199,8 @@ impl Threadbear {
                                 .rounded(px(4.))
                                 .cursor_pointer()
                                 .text_color(faint)
+                                .opacity(0.45)
+                                .group_hover("task-link", |s| s.opacity(1.))
                                 .hover(move |s| s.bg(hover))
                                 .child(icons::symbol("xmark").with_size(px(9.))),
                             "Remove link",
@@ -1372,6 +1213,10 @@ impl Threadbear {
                     ),
             );
         }
+        let mut links_col = v_flex()
+            .w_full()
+            .gap(px(6.))
+            .when(!task.links.is_empty(), |s| s.child(links));
         if let Some((_, input, _)) = self
             .tasks
             .link_input
@@ -1415,32 +1260,8 @@ impl Threadbear {
                         )),
                     ),
             );
-        } else {
-            let link_task = task.clone();
-            links_col = links_col.child(
-                crate::highlights::tipped(
-                    h_flex()
-                        .id("task-prop-add-link")
-                        .role(Role::Button)
-                        .gap(px(4.))
-                        .items_center()
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded(px(5.))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover))
-                        .text_size(px(style::size::SMALL))
-                        .text_color(faint)
-                        .child(icons::symbol("plus").with_size(px(10.)))
-                        .child("Add link"),
-                    "Attach an http(s) link to this task",
-                )
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.start_adding_task_link(&link_task, window, cx);
-                })),
-            );
         }
-        links_col.into_any_element()
+        Some(links_col.into_any_element())
     }
 
     fn render_drawer_resolution(
@@ -1536,49 +1357,12 @@ impl Threadbear {
             .filter(|e| e.task_id == task.id)
             .map(|e| e.input.clone());
         let faint = style::faint_text(cx);
-        let secondary = style::secondary_text(cx);
         let hover = style::hover_fill(cx);
         let edit_task = task.clone();
         let pid = task.project_id.clone();
         let tid = task.id.clone();
 
-        let header = h_flex()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .text_size(px(style::size::SMALL))
-                    .font_semibold()
-                    .text_color(secondary)
-                    .child("Description"),
-            )
-            .when(editing.is_none(), |bar| {
-                let edit_btn_task = edit_task.clone();
-                bar.child(
-                    crate::highlights::tipped(
-                        div()
-                            .id("task-desc-edit-btn")
-                            .role(Role::Button)
-                            .px(px(6.))
-                            .py(px(2.))
-                            .rounded(px(4.))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(hover))
-                            .text_size(px(style::size::SMALL))
-                            .text_color(faint)
-                            .child("Edit"),
-                        "Edit description",
-                    )
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, window, cx| {
-                            this.start_editing_task_details(&edit_btn_task, window, cx);
-                        },
-                    )),
-                )
-            });
-
-        let content: AnyElement = if let Some(input) = editing {
+        if let Some(input) = editing {
             v_flex()
                 .w_full()
                 .gap(px(8.))
@@ -1600,8 +1384,8 @@ impl Threadbear {
                         }))
                         .child(
                             crate::composer::bare_textarea(Textarea::new(&input))
-                                .text_size(px(style::size::DETAIL))
-                                .line_height(px(18.)),
+                                .text_size(px(style::size::WORK))
+                                .line_height(px(21.)),
                         ),
                 )
                 .child(
@@ -1662,15 +1446,15 @@ impl Threadbear {
                     .id(SharedString::from(format!("task-desc-body-{}", task.id)))
                     .role(Role::Button)
                     .w_full()
-                    .p(px(10.))
+                    // Lines up with the title; the hover shows it's editable.
+                    .mx(px(-6.))
+                    .px(px(6.))
+                    .py(px(4.))
                     .rounded(px(6.))
-                    .bg(style::primary_opacity(cx, 0.03))
-                    .border_1()
-                    .border_color(style::hairline(cx))
                     .cursor_pointer()
-                    .text_size(px(style::size::DETAIL))
-                    .line_height(px(18.))
-                    .text_color(secondary)
+                    .hover(move |s| s.bg(hover))
+                    .text_size(px(style::size::WORK))
+                    .line_height(px(21.))
                     .child(details.to_owned()),
                 "Click to edit description",
             )
@@ -1684,14 +1468,14 @@ impl Threadbear {
                     .id(SharedString::from(format!("task-desc-empty-{}", task.id)))
                     .role(Role::Button)
                     .w_full()
-                    .p(px(10.))
+                    .mx(px(-6.))
+                    .px(px(6.))
+                    .py(px(4.))
                     .rounded(px(6.))
-                    .bg(style::primary_opacity(cx, 0.02))
-                    .border_1()
-                    .border_color(style::hairline(cx))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
-                    .text_size(px(style::size::DETAIL))
+                    .text_size(px(style::size::WORK))
+                    .line_height(px(21.))
                     .text_color(faint)
                     .child("Add description…"),
                 "Click to add a description",
@@ -1700,17 +1484,7 @@ impl Threadbear {
                 this.start_editing_task_details(&edit_task, window, cx);
             }))
             .into_any_element()
-        };
-
-        v_flex()
-            .w_full()
-            .gap(px(8.))
-            .pb(px(14.))
-            .border_b_1()
-            .border_color(style::hairline(cx))
-            .child(header)
-            .child(content)
-            .into_any_element()
+        }
     }
 
     fn render_drawer_subtasks(
@@ -1719,53 +1493,51 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let kids: Vec<ProjectTask> = subtasks_of(self.tasks_for(&task.project_id), &task.id)
-            .into_iter()
-            .cloned()
-            .collect();
-        let secondary = style::secondary_text(cx);
+        let mut kids: Vec<ProjectTask> =
+            subtasks_of(self.storage_tasks_for(&task.project_id), &task.id)
+                .into_iter()
+                .cloned()
+                .collect();
         let faint = style::faint_text(cx);
         let hover = style::hover_fill(cx);
         let input = self.ensure_subtask_input(task, window, cx);
 
-        let mut col = v_flex().w_full().gap(px(6.)).child(
-            h_flex()
-                .gap(px(6.))
-                .items_center()
-                .child(
-                    div()
-                        .text_size(px(style::size::SMALL))
-                        .font_semibold()
-                        .text_color(secondary)
-                        .child("Subtasks"),
-                )
-                .when(!kids.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .text_size(px(style::size::SMALL))
-                            .text_color(faint)
-                            .child(kids.len().to_string()),
-                    )
-                }),
-        );
+        let mut col = v_flex().w_full().gap(px(1.));
+        let finished = kids.iter().filter(|k| k.state.closed()).count();
+        let folds = finished > FINISHED_SHOWN;
+        let unfolded = self.tasks.finished_open.contains(&task.id);
+        if folds {
+            // The open ones first, then the line, then what it opens.
+            kids.sort_by_key(|k| k.state.closed());
+            if !unfolded {
+                kids.truncate(kids.len() - finished);
+            }
+        }
+        let mut fold = folds.then(|| self.render_finished_fold(&task.id, finished, unfolded, cx));
 
         for kid in kids {
-            let kid_status = self.task_status(&kid);
+            if kid.state.closed() {
+                col = col.children(fold.take());
+            }
+            let kid_standing = self.task_standing(&kid);
             let tick_kid = kid.clone();
             let open_pid = kid.project_id.clone();
             let open_id = kid.id.clone();
             let closed = kid.state.closed();
+            let due = inbox_priority::due_day(kid.due.as_deref()).filter(|_| !closed);
             col = col.child(
                 crate::highlights::tipped(
                     h_flex()
                         .id(SharedString::from(format!("drawer-subtask-{}", kid.id)))
                         .role(Role::Button)
                         .w_full()
-                        .gap(px(7.))
+                        .gap(px(10.))
                         .items_center()
-                        .px(px(6.))
+                        .mx(px(-8.))
+                        .px(px(8.))
+                        .min_h(px(32.))
                         .py(px(5.))
-                        .rounded(px(5.))
+                        .rounded(px(7.))
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover))
                         .child(
@@ -1774,7 +1546,7 @@ impl Threadbear {
                                     .id(SharedString::from(format!("drawer-subtick-{}", kid.id)))
                                     .flex_none()
                                     .cursor_pointer()
-                                    .child(status_icon(kid_status, cx)),
+                                    .child(status_turning(kid_standing.status, cx)),
                                 if closed {
                                     "Open subtask again"
                                 } else {
@@ -1786,7 +1558,7 @@ impl Threadbear {
                                 move |this, _: &ClickEvent, _, cx| {
                                     cx.stop_propagation();
                                     if tick_kid.state.closed() {
-                                        this.set_task_state(&tick_kid, State::Todo, cx);
+                                        this.reopen_task(&tick_kid, cx);
                                     } else {
                                         this.resolve_task(&tick_kid, None, cx);
                                     }
@@ -1798,17 +1570,25 @@ impl Threadbear {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(style::size::DETAIL))
+                                .text_size(px(style::size::WORK))
+                                .line_height(px(19.))
                                 .when(closed, |s| s.text_color(faint).line_through())
                                 .child(kid.title.clone()),
                         )
-                        .child(
+                        .when(kid_standing.needs_you, |el| {
+                            el.child(needs_you_badge(&kid.id, cx))
+                        })
+                        .children(due.map(|day| {
                             div()
                                 .flex_none()
-                                .text_size(px(style::size::SMALL))
-                                .text_color(status_color(kid_status, cx))
-                                .child(format!("#{}", kid.number)),
-                        ),
+                                .text_size(px(style::size::DETAIL))
+                                .text_color(if day <= today() {
+                                    style::needs_you(cx)
+                                } else {
+                                    style::secondary_text(cx)
+                                })
+                                .child(due_label(day, today()))
+                        })),
                     format!("Open subtask #{}", kid.number),
                 )
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1817,17 +1597,96 @@ impl Threadbear {
             );
         }
 
-        col.child(
-            crate::highlights::tipped_as(
-                div().id(SharedString::from(format!(
-                    "drawer-subtask-new-{}",
-                    task.id
-                ))),
-                "Add a subtask: type it and press Return",
-                Role::GenericContainer,
+        col.children(fold)
+            .child(
+                crate::highlights::tipped_as(
+                    h_flex()
+                        .id(SharedString::from(format!(
+                            "drawer-subtask-new-{}",
+                            task.id
+                        )))
+                        .w_full()
+                        .min_h(px(32.))
+                        .gap(px(8.)),
+                    "Add a subtask: type it and press Return",
+                    Role::GenericContainer,
+                )
+                .child(
+                    icons::symbol("plus")
+                        .with_size(px(14.))
+                        .text_color(style::secondary_text(cx)),
+                )
+                .child(
+                    Input::new(&input)
+                        .appearance(false)
+                        .pl(px(0.))
+                        .text_size(px(style::size::WORK)),
+                ),
             )
-            .child(Input::new(&input).small()),
+            .into_any_element()
+    }
+
+    fn render_finished_fold(
+        &self,
+        task_id: &str,
+        count: usize,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = task_id.to_owned();
+        let fg = style::label_text(cx);
+        crate::highlights::tipped(
+            h_flex()
+                .id("drawer-finished-subtasks")
+                .role(Role::Button)
+                .min_h(px(32.))
+                .gap(px(8.))
+                .items_center()
+                .cursor_pointer()
+                .text_size(px(style::size::WORK))
+                .text_color(style::secondary_text(cx))
+                .hover(move |s| s.text_color(fg))
+                .child(
+                    icons::symbol(if open {
+                        "chevron.down"
+                    } else {
+                        "chevron.right"
+                    })
+                    .with_size(px(14.)),
+                )
+                .child(format!("{count} finished")),
+            if open {
+                format!("Hide {count} finished subtasks")
+            } else {
+                format!("Show {count} finished subtasks")
+            },
         )
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            if !this.tasks.finished_open.remove(&id) {
+                this.tasks.finished_open.insert(id.clone());
+            }
+            cx.notify();
+        }))
         .into_any_element()
     }
+}
+
+/// A field's value, a button that changes it: only words until the pointer is
+/// on it.
+pub(crate) fn field_button(id: &'static str, cx: &App) -> Stateful<Div> {
+    let hover = style::hover_fill(cx);
+    h_flex()
+        .id(id)
+        .role(Role::Button)
+        .min_w_0()
+        .max_w_full()
+        .gap(px(6.))
+        .items_center()
+        .px(px(6.))
+        .py(px(4.))
+        .rounded(px(6.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .text_size(px(style::size::LABEL))
+        .line_height(px(18.))
 }

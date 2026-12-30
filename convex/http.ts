@@ -1,22 +1,19 @@
-// The website's HTTP routes (docs/website.md). Everything is the static
-// site from the static-hosting component, except a shared thread's page,
-// /s/<slug>, which is the same index.html with that thread's title, the
-// start of its last reply and its first picture in the meta tags, so a
-// link pasted into Slack, X or iMessage unfurls as the thread rather than
-// as plain "Threadbear". Link-preview bots don't run the page's script, so
-// the tags have to be in the HTML itself.
+// Link previews for shared threads and public Live pages have to be in
+// the outer HTML. Chat clients don't run the app or open the page's iframe.
 import { httpRouter } from 'convex/server';
 import { registerStaticRoutes } from '@convex-dev/static-hosting';
 import { components, internal } from './_generated/api';
-import { httpAction } from './_generated/server';
+import { httpAction, type ActionCtx } from './_generated/server';
 import type { Id } from './_generated/dataModel';
 import { MAX_RUNNER_UPLOAD_BYTES } from './sync';
 import { PHONE_UPLOADS } from './phone';
 import { takeUpload } from './uploads';
 import { safeDecode, withCard } from './shareCard';
-import { promoteRoute } from './boxImage';
+import { capture, TASK_CAPTURE_PATH } from './taskCapture';
 import { cappedJson } from './httpJson';
+import { readPreviewText } from './livePagePreview';
 import { READ_SAMPLE } from './artifacts';
+import { steppingFor } from './stepping';
 import { validateRowData } from '../runner/src/artifact-tables';
 import {
   ARTIFACT_AUTH_PATH,
@@ -70,12 +67,57 @@ http.route({
   }),
 });
 
+// On the hosted site a .png suffix changes no-store to a four-hour
+// browser cache lifetime. Keep the URL extensionless so revocation works.
+const PREVIEW_SUFFIX = '/card';
+const OLD_PREVIEW_SUFFIX = '/card.png';
+
+async function servePreview(ctx: ActionCtx, url: URL, slug: string, legacy: boolean): Promise<Response> {
+  const missing = () => new Response(null, { status: 404, headers: { 'Cache-Control': 'no-store' } });
+  const revision = url.searchParams.get('v');
+  if (!revision || !/^\d{1,15}$/.test(revision)) return missing();
+  const key = { slug, version: Number(revision) };
+  const source = await ctx.runQuery(internal.artifacts.readPreview, key);
+  if (!source) return missing();
+  // Chat apps may have saved the first version of the image URL.
+  if (legacy) return new Response(null, { status: 302, headers: {
+    Location: `${ARTIFACT_PATH}${slug}${PREVIEW_SUFFIX}?v=${revision}`, 'Cache-Control': 'no-store',
+  } });
+  let png: ArrayBuffer;
+  if (source.png) png = source.png;
+  else {
+    const body = source.storageId ? await ctx.storage.get(source.storageId) : source.html;
+    if (!body) return missing();
+    const text = await readPreviewText(body, source.title);
+    png = await ctx.runAction(internal.renderPreview.renderPreviewImage, text);
+    if (!await ctx.runMutation(internal.artifacts.savePreview, { ...key, png })) return missing();
+  }
+  return new Response(png, { headers: {
+    'Content-Type': 'image/png', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
+  } });
+}
+
 http.route({
   pathPrefix: ARTIFACT_PATH,
   method: 'GET',
   handler: httpAction(async (ctx, request) => {
     const url = new URL(request.url);
+    // Until the one-time backfill finishes, the old metadata lookup can
+    // still read HTML. Ask viewers to retry instead.
+    if (steppingFor('artifactBodies') && !await ctx.runQuery(internal.migrations.done, { name: 'artifactBodies' })) {
+      return new Response(null, { status: 503, headers: { 'Retry-After': '30', 'Cache-Control': 'no-store' } });
+    }
+    const suffix = [PREVIEW_SUFFIX, OLD_PREVIEW_SUFFIX].find((s) => url.pathname.endsWith(s));
     const statusSlug = artifactAccessStatusSlug(url.pathname);
+    const slug = statusSlug ?? artifactSlug(suffix ? url.pathname.slice(0, -suffix.length) : url.pathname);
+    if (!slug) return artifactPage(null);
+    const retryAfterMs = await ctx.runMutation(internal.artifacts.admitPageGet, { slug, source: requestSource(request), poll: Boolean(statusSlug) });
+    if (retryAfterMs > 0) {
+      return new Response(null, { status: 429, headers: {
+        'Cache-Control': 'no-store', 'Retry-After': String(Math.ceil(retryAfterMs / 1000)),
+      } });
+    }
+    if (suffix) return servePreview(ctx, url, slug, suffix === OLD_PREVIEW_SUFFIX);
     if (statusSlug) {
       const status = await ctx.runQuery(internal.sync.artifactAccessStatus, { slug: statusSlug });
       if (!status.exists) {
@@ -89,43 +131,38 @@ http.route({
         headers: { 'Cache-Control': 'no-store', 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff' },
       });
     }
-    const slug = artifactSlug(url.pathname);
-    if (!slug) return artifactPage(null);
-    const artifact = await ctx.runQuery(internal.sync.hostedArtifact, { slug });
-    if (!artifact) return artifactPage(null);
-
     const ticket = readArtifactTicket(request.headers.get('cookie'));
     const clearHeader = ticket
       ? { 'Set-Cookie': clearArtifactTicketCookie(slug, isSecureRequest(request, url)) }
       : undefined;
-
-    // A private page always needs the owner's ticket. A public page with
-    // tables offers owner access at ?owner=1, which goes through the same gate.
-    const wantsOwner = artifact.visibility === 'private' || (artifact.hasTables === true && url.searchParams.get('owner') === '1');
-    let dataToken: string | undefined;
-    if (wantsOwner) {
-      const checked = ticket
-        ? await ctx.runMutation(internal.sync.consumeArtifactViewWithData, { ticket, slug, mintDataToken: artifact.hasTables === true })
-        : { allowed: false };
-      if (!checked.allowed) {
-        return privateArtifactGate(slug, clearHeader, artifact.visibility === 'public' ? { publicFallbackUrl: ARTIFACT_PATH + slug } : undefined);
-      }
-      dataToken = checked.dataToken;
+    const ownerRequested = url.searchParams.get('owner') === '1';
+    const artifact = await ctx.runMutation(internal.sync.hostedArtifact, { slug, ticket: ticket ?? undefined, owner: ownerRequested });
+    if (!artifact) return artifactPage(null);
+    if ('gate' in artifact) {
+      return privateArtifactGate(slug, clearHeader, artifact.gate === 'public' ? { publicFallbackUrl: ARTIFACT_PATH + slug } : undefined);
     }
-
+    const { dataToken } = artifact;
     const body = artifact.storageId
       ? await ctx.storage.get(artifact.storageId)
       : artifact.html ?? null;
-    if (!artifact.hasTables) return artifactPage(body, clearHeader, artifact.title);
-    const tables = await ctx.runQuery(internal.sync.artifactTablesForViewer, { slug });
     const origin = `${isSecureRequest(request, url) ? 'https' : 'http'}://${url.host}`;
+    const canonical = new URL(ARTIFACT_PATH + slug, origin);
+    const preview = body && artifact.visibility === 'public' && !(artifact.hasTables && ownerRequested)
+      ? {
+          ...await readPreviewText(body, artifact.title),
+          url: canonical,
+          image: `${canonical.href}${PREVIEW_SUFFIX}?v=${artifact.previewVersion ?? 0}`,
+        }
+      : undefined;
+    if (!artifact.hasTables) return artifactPage(body, clearHeader, artifact.title, undefined, preview);
+    const tables = await ctx.runQuery(internal.sync.artifactTablesForViewer, { slug });
     const owner = dataToken !== undefined;
     return artifactPage(body, clearHeader, artifact.title, {
       endpoint: `${origin}${ARTIFACT_PATH}${slug}/data`,
       mode: owner ? 'owner' : 'public',
       tables: owner ? tables : tables.filter((t) => t.access !== 'owner'),
       ...(owner ? { ownerToken: dataToken } : { ownerSignInUrl: `${ARTIFACT_PATH}${slug}?owner=1` }),
-    });
+    }, preview);
   }),
 });
 
@@ -202,14 +239,11 @@ http.route({
   }),
 });
 
-// Where a request came from, for limiting visitors' writes (artifacts.ts
-// VISITOR_WRITE_LIMITS): the X-Forwarded-For address. Convex's cloud edge sets
-// that header to the caller's address itself, replacing whatever the client
-// sent, so a visitor can't make up new sources there (a self-hosted backend
-// may pass a client's header through; the page's own limits hold either way).
-// An IPv6 caller counts by its /56, as one connection can pick any address in
-// its allocation; an IPv4 one by its address.
-export function requestSource(request: Request): string {
+// Count visitors together unless the deployment has a replacing proxy.
+// Read deployment configuration only. The request URL may use a custom domain.
+export function requestSource(request: Request, env: Record<string, string | undefined> = process.env): string {
+  const cloud = /^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)?\.convex\.cloud\/?$/i.test(env.CONVEX_CLOUD_URL ?? '');
+  if (!cloud && env.ARTIFACT_TRUST_PROXY !== '1') return '';
   const first = (request.headers.get('x-forwarded-for') ?? '').split(',').map((part) => part.trim()).find((part) => part !== '') ?? '';
   return sourcePrefix(first).slice(0, 64);
 }
@@ -413,11 +447,7 @@ http.route({
   }),
 });
 
-// The box-image workflow promoting the image a new box boots, with a GitHub
-// Actions OIDC token (boxImage.ts says what it checks).
-http.route({ path: '/box-image/promote', method: 'POST', handler: promoteRoute });
-
-// The three upload routes below take their one-use ticket the same way
+// The upload routes below take their one-use ticket the same way
 // (uploads.ts takeUpload): claimed before the body is read, the body read
 // no further than the cap, and a file the finish doesn't keep deleted.
 
@@ -432,6 +462,19 @@ http.route({
   method: 'POST',
   handler: httpAction(async (ctx, request) =>
     takeUpload(ctx, request, { maxBytes: MAX_RUNNER_UPLOAD_BYTES, claim: internal.sync.claimUpload, finish: internal.sync.finishUpload, refused: 'upload refused: a bad or used ticket, or a revoked key' }),
+  ),
+});
+
+// The archive's text files (archive:textUploadUrl hands out this URL with a
+// one-use ticket): stored here, recorded and counted
+// at their real size against the archive's own allowance and cap, never the
+// pictures' (archiveFiles.ts), and deleted after a day if no row names them.
+// 429: at the cap or over the allowance, try again later.
+http.route({
+  path: '/archive/upload',
+  method: 'POST',
+  handler: httpAction(async (ctx, request) =>
+    takeUpload(ctx, request, { maxBytes: MAX_RUNNER_UPLOAD_BYTES, claim: internal.archive.claimTextUpload, finish: internal.archive.finishTextUpload, refused: 'upload refused: a bad or used ticket, or a revoked key' }),
   ),
 });
 
@@ -459,6 +502,10 @@ http.route({
     takeUpload(ctx, request, { maxBytes: PHONE_UPLOADS.maxBytes, claim: internal.phone.claimPhoneUpload, finish: internal.phone.finishPhoneUpload, refused: 'upload refused: a bad or used ticket, or a revoked phone' }),
   ),
 });
+
+// A task from one of Mike's shortcuts, with a key that only adds tasks
+// (taskCapture.ts). Off unless the deployment has its env set.
+http.route({ path: TASK_CAPTURE_PATH, method: 'POST', handler: capture });
 
 // The site's own pages go out with NO_FRAMES too. registerStaticRoutes has
 // no option for headers, so it registers onto this stand-in router, which

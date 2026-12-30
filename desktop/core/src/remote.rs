@@ -40,91 +40,6 @@ pub struct RemoteRunner {
     pub name: String,
     pub icon: Option<String>,
     pub online: bool,
-    /// One thread's box on a virtual runner (`RemoteRunner.box`): such a
-    /// runner is never a machine to pick (Runs on, Move to, Settings).
-    pub runner_box: Option<RunnerBox>,
-}
-
-/// Why a box's thread waits on a cloud token (`RemoteRunner.box.token`):
-/// its login has none yet, or Claude refused the one it has.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TokenNeed {
-    None,
-    Dead,
-}
-
-/// A thread's box on a virtual runner, as its machine has it
-/// (docs/protocol/runners.md, "Other runners' threads" and "Virtual runners").
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct RunnerBox {
-    /// creating, starting, awake, saving, asleep, waking, needsToken and the
-    /// rest; anything this app doesn't know is shown as nothing special.
-    pub state: String,
-    pub waiting: bool,
-    pub unreachable: bool,
-    pub unsure: bool,
-    /// Its virtual runner's id (`RemoteThreads.services`).
-    pub service: Option<String>,
-    pub token: Option<TokenNeed>,
-    /// The Claude login it runs on, an email: whose token the card makes.
-    pub login: Option<String>,
-}
-
-impl RunnerBox {
-    fn decode(v: &Value) -> Option<RunnerBox> {
-        // Any box at all is a box: one this app can't read is still never a
-        // machine to pick, just one it says nothing special about.
-        if v.is_null() {
-            return None;
-        }
-        let state = v["state"].as_str().unwrap_or("").to_owned();
-        let text = |key: &str| v[key].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
-        let token = match v["token"].as_str() {
-            Some("none") => Some(TokenNeed::None),
-            Some("dead") => Some(TokenNeed::Dead),
-            _ => None,
-        };
-        Some(RunnerBox {
-            state,
-            waiting: v["waiting"] == true,
-            unreachable: v["unreachable"] == true,
-            unsure: v["unsure"] == true,
-            service: text("service"),
-            token,
-            login: text("login"),
-        })
-    }
-
-    /// Its thread can't run until a cloud token is set for its login: the
-    /// thread shows the token card.
-    pub fn needs_token(&self) -> bool {
-        self.token.is_some() || self.state == "needsToken"
-    }
-}
-
-/// A virtual runner (`RemoteThreads.services`): one Runs on entry, however
-/// many threads (boxes) are on it.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct VirtualRunner {
-    pub id: String,
-    pub name: String,
-    pub provider: String,
-}
-
-impl VirtualRunner {
-    fn decode(v: &Value) -> Option<VirtualRunner> {
-        let id = v["id"].as_str().filter(|s| !s.is_empty())?.to_owned();
-        let name = v["name"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&id)
-            .to_owned();
-        Some(VirtualRunner {
-            name,
-            provider: v["provider"].as_str().unwrap_or("").to_owned(),
-            id,
-        })
-    }
 }
 
 /// `RemoteThreads`: what the sidebar shows of the other runners.
@@ -133,11 +48,8 @@ pub struct RemoteThreads {
     pub runners: Vec<RemoteRunner>,
     pub threads: Vec<ThreadSummary>,
     /// Mike's runner order (backend API 58), every runner's id: what the
-    /// phone and the Runners panel list them in. None from a backend without one.
+    /// phone and Settings > Runners list them in. None from a backend without one.
     pub order: Option<Vec<String>>,
-    /// The virtual runners (API 94, the virtualRunners experiment): Runs
-    /// on's entries after the machines. Empty from an older runner.
-    pub services: Vec<VirtualRunner>,
     /// A partial or unready index cannot prove a previously seen row is gone.
     /// Missing `ready` is an older runner, whose array is already ready.
     complete: bool,
@@ -151,7 +63,6 @@ impl RemoteRunner {
             .filter(|s| !s.is_empty())
             .unwrap_or(&id)
             .to_owned();
-        let runner_box = v.get("box").and_then(RunnerBox::decode);
         Some(RemoteRunner {
             name,
             icon: v["icon"]
@@ -159,7 +70,6 @@ impl RemoteRunner {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
             online: v["online"].as_bool().unwrap_or(false),
-            runner_box,
             id,
         })
     }
@@ -227,25 +137,35 @@ fn summary(row: &Value) -> Option<ThreadSummary> {
             .map(str::to_owned),
         effort: row["effort"]
             .as_str()
-            .filter(|s| matches!(*s, "low" | "medium" | "high" | "xhigh" | "max" | "ultra"))
+            .filter(|s| {
+                matches!(
+                    *s,
+                    "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent"
+                )
+            })
             .map(str::to_owned),
         effort_in_use: row["effortInUse"]
             .as_str()
-            .filter(|s| matches!(*s, "low" | "medium" | "high" | "xhigh" | "max" | "ultra"))
+            .filter(|s| {
+                matches!(
+                    *s,
+                    "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent"
+                )
+            })
             .map(str::to_owned),
         status,
         needs_you: row["needsYou"].as_bool().unwrap_or(false),
         preview: text("preview"),
         last_activity_at,
+        turn_started_at: row["turnStartedAt"]
+            .as_str()
+            .filter(|s| parse_ms(s).is_some())
+            .map(str::to_owned),
         snoozed_until,
         snoozed_until_restart: until_restart.then_some(true),
         archived_at: row["archivedAt"]
             .as_str()
             .filter(|s| parse_ms(s).is_some())
-            .map(str::to_owned),
-        coordinator_project_id: row["coordinatorProjectId"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
             .map(str::to_owned),
         starred_at: row["starredAt"]
             .as_str()
@@ -281,6 +201,16 @@ fn summary(row: &Value) -> Option<ThreadSummary> {
         pending_reviews: row["pendingReviews"]
             .as_u64()
             .filter(|&n| n > 0 && n <= 100),
+        // A running council's stage bar, overlaid while watched (relay.ts).
+        council: row
+            .get("council")
+            .filter(|v| v.is_object())
+            .and_then(|v| serde_json::from_value(v.clone()).ok()),
+        // The work of its own it waits on, overlaid while watched (relay.ts).
+        waiting_for_work: row
+            .get("waitingForWork")
+            .filter(|v| v.is_object())
+            .and_then(|v| serde_json::from_value(v.clone()).ok()),
         // What it's waiting on, as its runner worked it out (API 99).
         wait_state: row["waitState"]
             .as_str()
@@ -325,12 +255,6 @@ pub fn decode_remote_threads(value: &Value) -> RemoteThreads {
                 .filter_map(|id| id.as_str().map(str::to_owned))
                 .collect()
         }),
-        services: value["services"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(VirtualRunner::decode)
-            .collect(),
         complete,
     }
 }
@@ -409,11 +333,6 @@ impl RemoteThreads {
     pub fn runner(&self, id: &str) -> Option<&RemoteRunner> {
         self.runners.iter().find(|r| r.id == id)
     }
-
-    /// The other runners that are machines: every one but a box's.
-    pub fn machines(&self) -> impl Iterator<Item = &RemoteRunner> {
-        self.runners.iter().filter(|r| r.runner_box.is_none())
-    }
 }
 
 /// A runner from `runners.list` (`RunnerInfo`): every machine, this one too.
@@ -425,84 +344,13 @@ pub struct RunnerInfo {
     pub online: bool,
     pub is_self: bool,
     pub last_seen_ms: Option<i64>,
-    /// What its last heartbeat said, for the Runners panel (runners.rs).
+    /// What its last heartbeat said, for Settings > Runners (runners.rs).
     /// None from a runner before they were passed on (5 Nov).
     pub version: Option<String>,
     pub release: Option<String>,
     pub started_ms: Option<i64>,
     /// An old release finishing its threads in a handover.
     pub draining: bool,
-    /// Its screen's web address, from the answering runner's runner.json
-    /// (experiment runnerScreens): the Runners panel's screen icon opens it.
-    pub screen_url: Option<String>,
-    /// Its shared screen as its runner last said (experiment runnerScreens):
-    /// only from a runner with the experiment on, about a Mac that can have
-    /// one. None for an unknown state, as if it said nothing.
-    pub screen: Option<RunnerScreen>,
-}
-
-/// Where a runner's shared screen has got to (`RunnerInfo.screen`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScreenState {
-    Off,
-    Starting,
-    NeedsPermission,
-    On,
-    Failed,
-}
-
-/// `RunnerInfo.screen` (docs/protocol/types.md).
-#[derive(Clone, Debug, PartialEq)]
-pub struct RunnerScreen {
-    pub state: ScreenState,
-    /// What macOS hasn't allowed yet: "screen", "input" (others dropped).
-    pub needs: Vec<String>,
-    /// Why it failed, one short sentence.
-    pub message: Option<String>,
-    /// Its tailnet name, once known.
-    pub host: Option<String>,
-}
-
-impl RunnerScreen {
-    pub fn decode(value: &Value) -> Option<RunnerScreen> {
-        let state = match value["state"].as_str()? {
-            "off" => ScreenState::Off,
-            "starting" => ScreenState::Starting,
-            "needs-permission" => ScreenState::NeedsPermission,
-            "on" => ScreenState::On,
-            "failed" => ScreenState::Failed,
-            _ => return None,
-        };
-        let text = |key: &str| {
-            value[key]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        };
-        Some(RunnerScreen {
-            state,
-            needs: value["needs"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .filter(|n| matches!(*n, "screen" | "input"))
-                .map(str::to_owned)
-                .collect(),
-            message: text("message"),
-            host: text("host"),
-        })
-    }
-
-    /// It's up: the screen icon can open it.
-    pub fn is_on(&self) -> bool {
-        self.state == ScreenState::On
-    }
-
-    /// macOS hasn't let it take clicks and keys yet.
-    pub fn view_only(&self) -> bool {
-        self.is_on() && self.needs.iter().any(|n| n == "input")
-    }
 }
 
 /// `runners.list`'s answer, this runner first and then the rest by name.
@@ -526,8 +374,6 @@ pub fn decode_runners(value: &Value) -> Vec<RunnerInfo> {
                 release: text("release"),
                 started_ms: r["startedAt"].as_str().and_then(parse_ms),
                 draining: r["draining"].as_bool().unwrap_or(false),
-                screen_url: text("screenUrl"),
-                screen: RunnerScreen::decode(&r["screen"]),
                 id,
             })
         })
@@ -628,56 +474,6 @@ impl MovePreview {
             && self.clone.is_none()
             && self.preview_id.is_some()
     }
-}
-
-/// What the in-thread token card shows for a box waiting on a cloud token
-/// (docs/protocol/keys.md, "Cloud tokens on the Mac"): whose token, whether its
-/// last one was refused, and this Mac's login of that email when it runs on
-/// a year-long token the card can offer to use as well.
-#[derive(Clone, Debug, PartialEq)]
-pub struct TokenCard {
-    pub login: String,
-    pub text: String,
-    pub tip: String,
-    pub dead: bool,
-    pub mac_account: Option<String>,
-}
-
-pub fn token_card(b: &RunnerBox, logins: &crate::logins::RunnerLogins) -> Option<TokenCard> {
-    if !b.needs_token() {
-        return None;
-    }
-    let login = b.login.clone().filter(|l| !l.is_empty())?;
-    let dead = b.token == Some(TokenNeed::Dead);
-    let mac_account = logins
-        .accounts
-        .iter()
-        .find(|a| {
-            a.provider_id() == "claude"
-                && a.year_token.is_some()
-                && a.email
-                    .as_deref()
-                    .is_some_and(|e| e.eq_ignore_ascii_case(&login))
-        })
-        .map(|a| a.id.clone());
-    let (text, tip) = if dead {
-        (
-            format!("Claude refused {login}'s cloud token"),
-            "Claude turned down the token this login's cloud machines run on: it was revoked or has run out. Make a new one, and the thread carries on once it's set.".to_owned(),
-        )
-    } else {
-        (
-            format!("{login} needs a cloud token"),
-            "A thread on a virtual runner runs Claude Code on a token from claude setup-token, kept sealed in your backend, one per login. Your message waits and goes once it's set.".to_owned(),
-        )
-    };
-    Some(TokenCard {
-        login,
-        text,
-        tip,
-        dead,
-        mac_account,
-    })
 }
 
 /// How long a newly-created remote thread waits for its runner's index row
@@ -816,25 +612,6 @@ mod tests {
         assert_eq!(crate::logins::permission_title("unknown"), "Access unknown");
     }
 
-    // The relay puts a watched thread's done-card loose ends on its row
-    // (relay.ts `overlay`): they reach the done card, for the seq it's on.
-    #[test]
-    fn remote_coordinator_metadata_needs_no_local_registry() {
-        let rows = decode_remote_threads(&json!({"threads":[
-            {"runnerId":"r", "threadId":"t1", "coordinatorProjectId":"p_remote"},
-            {"runnerId":"r", "threadId":"t2", "coordinatorProjectId":5},
-            {"runnerId":"r", "threadId":"t3", "coordinatorProjectId":"  "}
-        ]}));
-        assert_eq!(rows.threads.len(), 3);
-        assert_eq!(
-            rows.threads[0].coordinator_project_id.as_deref(),
-            Some("p_remote")
-        );
-        assert!(rows.threads[0].is_coordinator());
-        assert!(!rows.threads[1].is_coordinator());
-        assert!(!rows.threads[2].is_coordinator());
-    }
-
     #[test]
     fn a_rows_effort_and_model_in_use_reach_the_summary() {
         let oversized = "x".repeat(201);
@@ -858,6 +635,25 @@ mod tests {
         assert_eq!(list.threads[2].model_in_use, None);
         assert_eq!(list.threads[2].effort, None);
         assert_eq!(list.threads[2].effort_in_use, None);
+    }
+
+    #[test]
+    fn the_work_a_row_waits_on_reaches_the_summary() {
+        let list = decode_remote_threads(&json!({
+            "runners": [{ "id": "r", "name": "mac-mini" }],
+            "threads": [
+                { "runnerId": "r", "threadId": "t1", "status": "idle", "createdAt": "2026-11-09T01:00:00.000Z",
+                  "waitState": "job", "waitingForWork": { "what": "the upload" } },
+                { "runnerId": "r", "threadId": "t2", "status": "idle", "createdAt": "2026-11-09T01:00:00.000Z",
+                  "waitState": "job", "waitingForWork": "junk" },
+            ],
+        }));
+        assert_eq!(
+            list.threads[0].own_work().map(|w| w.what.as_str()),
+            Some("the upload")
+        );
+        assert!(list.threads[0].hides_done_archive());
+        assert!(list.threads[1].own_work().is_none());
     }
 
     #[test]
@@ -1049,12 +845,10 @@ mod tests {
     fn runners_list_decodes_itself_and_the_others() {
         let list = decode_runners(&json!({ "runners": [
             { "id": "m", "name": "laptop", "icon": "laptopcomputer", "self": true, "version": "0.1.0+20261105T064853Z-c4d90ca", "release": "20261105T064853Z-c4d90ca", "startedAt": "2026-11-11T01:00:00.000Z" },
-            { "id": "b", "name": "mac-mini", "online": false, "lastSeenAt": "2026-11-09T01:00:00.000Z", "draining": true, "screenUrl": "https://mac-mini.example.ts.net:6901/" },
-            { "id": "c", "name": "", "screen": { "state": "on", "needs": ["input", "keys"], "host": "c.example.ts.net", "extra": 1 } },
-            { "id": "d", "screen": { "state": "sleeping" } },
-            { "id": "e", "screen": { "state": "failed", "message": "Tailscale isn't running on this Mac" } },
+            { "id": "b", "name": "mac-mini", "online": false, "lastSeenAt": "2026-11-09T01:00:00.000Z", "draining": true },
+            { "id": "c", "name": "" },
         ] }));
-        assert_eq!(list.len(), 5);
+        assert_eq!(list.len(), 3);
         assert!(list[0].is_self);
         assert!(
             list[0].online,
@@ -1064,28 +858,9 @@ mod tests {
         assert_eq!(list[0].started_ms, parse_ms("2026-11-11T01:00:00.000Z"));
         assert!(!list[1].online);
         assert!(list[1].draining);
-        assert_eq!(
-            list[1].screen_url.as_deref(),
-            Some("https://mac-mini.example.ts.net:6901/")
-        );
-        assert_eq!(list[0].screen_url, None);
         assert_eq!(list[1].last_seen_ms, parse_ms("2026-11-09T01:00:00.000Z"));
         assert_eq!(list[2].name, "c", "no name is its id");
         assert!(!list[2].online);
-        assert_eq!(list[0].screen, None, "no screen said, none");
-        let screen = list[2].screen.as_ref().expect("c's screen");
-        assert_eq!(screen.state, ScreenState::On);
-        assert_eq!(screen.needs, ["input"], "unknown needs are dropped");
-        assert_eq!(screen.host.as_deref(), Some("c.example.ts.net"));
-        assert!(screen.view_only());
-        assert_eq!(list[3].screen, None, "an unknown state is no screen");
-        let failed = list[4].screen.as_ref().expect("e's screen");
-        assert_eq!(failed.state, ScreenState::Failed);
-        assert_eq!(
-            failed.message.as_deref(),
-            Some("Tailscale isn't running on this Mac")
-        );
-        assert!(!failed.is_on());
     }
 
     #[test]
@@ -1107,174 +882,5 @@ mod tests {
             { "runnerId": "r", "threadId": "t", "createdAt": "2026-11-09T01:00:00.000Z", "snoozedUntil": "9999-12-31T00:00:00.000Z" }
         ]}));
         assert_eq!(list.threads[0].snoozed_until_restart, Some(true));
-    }
-    // Virtual runners (docs/protocol/keys.md, "Virtual runners"): a box's runner
-    // says its box, and the list says the virtual runners themselves.
-    #[test]
-    fn a_box_runner_and_the_virtual_runners_decode() {
-        let list = decode_remote_threads(&json!({
-            "runners": [
-                { "id": "m", "name": "bruce", "online": true },
-                { "id": "b1", "name": "Cloud (Fly)", "online": true, "box": { "state": "needsToken", "service": "s1", "token": "none", "login": "mike@example.com" } },
-                { "id": "b2", "name": "Cloud (Fly)", "online": true, "box": { "state": "awake", "token": "dead", "login": "mike@example.com", "waiting": true, "unreachable": true, "unsure": true } },
-                { "id": "b3", "name": "Cloud (Fly)", "online": true, "box": { "state": "asleep", "token": "what" } },
-                { "id": "b4", "box": "nonsense" },
-            ],
-            "threads": [],
-            "services": [{ "id": "s1", "name": "Cloud (Fly)", "provider": "fly" }, { "name": "no id" }, { "id": "s2", "provider": "fly" }],
-        }));
-        assert!(list.runner("m").unwrap().runner_box.is_none());
-        let b1 = list.runner("b1").unwrap().runner_box.clone().unwrap();
-        assert_eq!(b1.state, "needsToken");
-        assert_eq!(b1.service.as_deref(), Some("s1"));
-        assert_eq!(b1.token, Some(TokenNeed::None));
-        assert_eq!(b1.login.as_deref(), Some("mike@example.com"));
-        let b2 = list.runner("b2").unwrap().runner_box.clone().unwrap();
-        assert_eq!(b2.token, Some(TokenNeed::Dead));
-        assert!(b2.waiting && b2.unreachable && b2.unsure);
-        assert_eq!(
-            list.runner("b3")
-                .unwrap()
-                .runner_box
-                .as_ref()
-                .unwrap()
-                .token,
-            None,
-            "an unknown token word is no need"
-        );
-        assert_eq!(
-            list.runner("b4")
-                .unwrap()
-                .runner_box
-                .as_ref()
-                .unwrap()
-                .state,
-            "",
-            "a box it can't read is still a box, with nothing to say"
-        );
-        assert_eq!(
-            list.services,
-            vec![
-                VirtualRunner {
-                    id: "s1".into(),
-                    name: "Cloud (Fly)".into(),
-                    provider: "fly".into()
-                },
-                VirtualRunner {
-                    id: "s2".into(),
-                    name: "s2".into(),
-                    provider: "fly".into()
-                }
-            ]
-        );
-        let machines: Vec<&str> = list.machines().map(|r| r.id.as_str()).collect();
-        assert_eq!(
-            machines,
-            vec!["m"],
-            "a box's runner is never a machine to pick"
-        );
-        assert!(
-            decode_remote_threads(&json!({ "runners": [], "threads": [] }))
-                .services
-                .is_empty(),
-            "an older runner sends none"
-        );
-    }
-
-    #[test]
-    fn a_box_needs_a_token_while_its_login_has_none_or_a_refused_one() {
-        let b = |state: &str, token: Option<TokenNeed>| RunnerBox {
-            state: state.into(),
-            token,
-            ..Default::default()
-        };
-        assert!(b("needsToken", None).needs_token());
-        assert!(b("awake", Some(TokenNeed::Dead)).needs_token());
-        assert!(b("asleep", Some(TokenNeed::None)).needs_token());
-        assert!(!b("awake", None).needs_token());
-    }
-    // The in-thread token card (Mike's "option C", 17 Nov): what it says,
-    // and the third way only when this Mac's login of that email has a
-    // year-long token.
-    #[test]
-    fn the_token_card_says_whose_token_and_offers_this_macs_only_when_there_is_one() {
-        use crate::logins::{Account, RunnerLogins, YearToken};
-        let logins = RunnerLogins {
-            accounts: vec![
-                Account {
-                    id: "claude-main".into(),
-                    provider: "claude".into(),
-                    email: Some("Mike@Example.com".into()),
-                    year_token: Some(YearToken { made_at: None }),
-                    ..Default::default()
-                },
-                Account {
-                    id: "claude-2".into(),
-                    provider: "claude".into(),
-                    email: Some("work@example.com".into()),
-                    ..Default::default()
-                },
-                Account {
-                    id: "codex-main".into(),
-                    provider: "codex".into(),
-                    email: Some("codex@example.com".into()),
-                    year_token: Some(YearToken { made_at: None }),
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        };
-        let need = |state: &str, token: Option<TokenNeed>, login: &str| RunnerBox {
-            state: state.into(),
-            token,
-            login: Some(login.into()),
-            ..Default::default()
-        };
-        let none = token_card(
-            &need("needsToken", Some(TokenNeed::None), "mike@example.com"),
-            &logins,
-        )
-        .unwrap();
-        assert_eq!(none.text, "mike@example.com needs a cloud token");
-        assert_eq!(none.login, "mike@example.com");
-        assert!(!none.dead);
-        assert_eq!(
-            none.mac_account.as_deref(),
-            Some("claude-main"),
-            "an email is matched whatever its case"
-        );
-        let dead = token_card(
-            &need("awake", Some(TokenNeed::Dead), "work@example.com"),
-            &logins,
-        )
-        .unwrap();
-        assert_eq!(dead.text, "Claude refused work@example.com's cloud token");
-        assert!(dead.dead);
-        assert_eq!(
-            dead.mac_account, None,
-            "no year-long token on this Mac for that login"
-        );
-        assert_eq!(
-            token_card(
-                &need("needsToken", Some(TokenNeed::None), "codex@example.com"),
-                &logins
-            )
-            .unwrap()
-            .mac_account,
-            None,
-            "only a Claude login's token"
-        );
-        assert!(
-            token_card(&need("awake", None, "mike@example.com"), &logins).is_none(),
-            "no card once it has one"
-        );
-        let nameless = RunnerBox {
-            state: "needsToken".into(),
-            ..Default::default()
-        };
-        assert!(
-            token_card(&nameless, &logins).is_none(),
-            "nothing to make a token for without its login"
-        );
     }
 }

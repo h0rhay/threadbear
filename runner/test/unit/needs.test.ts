@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { PersistedEvent } from '../../src/protocol.ts';
 import { AGENT_MESSAGE_PREFIX } from '../../src/protocol.ts';
-import { EMPTY_STOP_NOTE, endTurnMessageStands, oneReplyAlreadyWritten, handsOverAStep, offersToTakeItBack, PLAIN_CARD_NUDGE, plainCardNudge, plainCardNudged, wantsPlainCard, defersPicture, picksFromSeveral, TRY_IT_FIRST, tryFirstNudge, archiveFromTool, snoozeFromTool, bylineFromTool, endedThisTurn, CODEX_END_TURN_DESCRIPTION, CODEX_ONE_REPLY_DESCRIPTION, END_TURN_DESCRIPTION, END_TURN_FULL_NAME, endTurnDescription, needsFromText, needsFromTool, ONE_REPLY_DESCRIPTION, replyAsks, replyAsksNudge, replyWithoutRepeat, splitReplySection, projectStepNudge, summaryFromTool, summaryMarkdown, turnReply, unansweredItems } from '../../src/needs.ts';
+import { isMissingApprovalChoices, toldProjectStep, stepsToTry, EMPTY_STOP_NOTE, endTurnMessageStands, oneReplyAlreadyWritten, handsOverAStep, offersToTakeItBack, PLAIN_CARD_NUDGE, plainCardNudge, plainCardNudged, wantsPlainCard, defersPicture, picksFromSeveral, TRY_IT_FIRST, tryFirstNudge, archiveFromTool, snoozeFromTool, bylineFromTool, endedThisTurn, CODEX_END_TURN_DESCRIPTION, CODEX_ONE_REPLY_DESCRIPTION, END_TURN_DESCRIPTION, END_TURN_FULL_NAME, endTurnDescription, needsFromText, needsFromTool, ONE_REPLY_DESCRIPTION, replyAsks, replyAsksNudge, replyWithoutRepeat, splitReplySection, projectStepNudge, summaryFromTool, summaryMarkdown, turnReply, unansweredItems } from '../../src/needs.ts';
 import { END_TURN_TOOL } from '../../src/needs.ts';
 import { SERVER_NAME } from '../../src/threadbear-mcp.ts';
 import { ClaudeNormalizer, fileContext } from '../../src/adapters/claude/normalize.ts';
@@ -43,10 +43,24 @@ test('end_turn input: next steps go with needs nothing only', () => {
   });
   assert.deepEqual(needsFromTool({ summary: ['Done.'], next: ['Do the next bit'] }), { needs: 'nothing', next: ['Do the next bit'] });
   assert.equal(needsFromTool({ needs: 'nothing', next: ['a', 'b', 'c', 'd'] })!.next!.length, 3);
-  assert.equal(needsFromTool({ needs: 'nothing', next: ['x'.repeat(500)] })!.next![0].length, 120);
+  // A row is the whole message ticking it sends, so real ones (up to 310 characters
+  // in Dec 2026) are never cut; only a runaway one is.
+  const whole = `Change Threadbear so that ${'an email wakes the thread and '.repeat(20)}ask another lab to check it.`;
+  assert.deepEqual(needsFromTool({ needs: 'nothing', next: [whole] }), { needs: 'nothing', next: [whole] });
+  assert.equal(needsFromTool({ needs: 'nothing', next: ['x'.repeat(3000)] })!.next![0].length, 1000);
   assert.deepEqual(needsFromTool({ needs: 'nothing', next: 'not a list' }), { needs: 'nothing' });
   // A card of asks has its own buttons.
   assert.deepEqual(needsFromTool({ needs: 'you', asks: [{ action: 'Pick one' }], next: ['Later'], nextPick: 'one', nextSuggested: 0 }), { needs: 'you', asks: [{ action: 'Pick one' }] });
+  // A session that loaded end_turn between 21 and 23 Dec 2026 sends rows as
+  // { text, why }: its rows are its texts, and nothing keeps the why.
+  assert.deepEqual(needsFromTool({ needs: 'nothing', next: [{ text: 'Ship it to the phone', why: 'Only the Mac has the fix' }, 'Look at the website', { text: 'Tidy up' }] }), {
+    needs: 'nothing',
+    next: ['Ship it to the phone', 'Look at the website', 'Tidy up'],
+  });
+  assert.deepEqual(needsFromTool({ needs: 'nothing', next: ['A', { text: 'A', why: 'Late why' }] }), { needs: 'nothing', next: ['A'] });
+  assert.deepEqual(needsFromTool({ needs: 'nothing', next: [{ why: 'no text' }, { text: '' , why: 'x' }] }), { needs: 'nothing' });
+  // A card of asks drops them with next.
+  assert.deepEqual(needsFromTool({ needs: 'you', asks: [{ action: 'Pick one' }], next: [{ text: 'Later', why: 'x' }] }), { needs: 'you', asks: [{ action: 'Pick one' }] });
   // Pick-one mode and recommendation: only with 2+ items, remapped through dedup.
   assert.deepEqual(needsFromTool({ needs: 'nothing', next: ['Option A', 'Option B'], nextPick: 'one', nextSuggested: 1 }), {
     needs: 'nothing',
@@ -235,7 +249,9 @@ test('the section: follow-ups listed after "nothing needed" are the done card\'s
   const many = ['Nothing needed from you right now.', '', 'Worth doing next:', '', '1. One', '2. Two', '3. Three', '4. Four'].join('\n');
   assert.deepEqual(needsFromText(many), { needs: 'nothing', next: ['One', 'Two', 'Three'] });
   const long = needsFromText(`Nothing needed from you right now.\n- ${'word '.repeat(40)}`)!;
-  assert.ok(long.next![0].length <= 120 && long.next![0].endsWith('word'));
+  assert.equal(long.next![0], 'word '.repeat(40).trim());
+  const runaway = needsFromText(`Nothing needed from you right now.\n- ${'word '.repeat(400)}`)!;
+  assert.ok(runaway.next![0].length <= 1000 && runaway.next![0].endsWith('word'));
   // Prose after it, or a list before it, is no follow-up.
   assert.deepEqual(needsFromText('Nothing needed from you right now. If you want, I can compare them.'), { needs: 'nothing' });
   assert.deepEqual(needsFromText('Done:\n- a\n- b\n\nNothing needed from you right now.'), { needs: 'nothing' });
@@ -529,7 +545,7 @@ test('one reply: a "Nothing needed from you" line comes off only as a closing se
   // An indented list reads as one item (as it always has), so its other items aren't rows.
   whole('Fixed.\n\nNothing needed from you right now.\n  - Check one.\n  - Check two.\n  - Check three.\n  - Check four.', { needs: 'nothing', next: ['Check one'] });
   // One the card cut for length.
-  const long = 'Before restarting the service, inspect the release notes and compare all environment settings against the current production deployment and never reset the production database';
+  const long = `Before restarting the service, ${'inspect the release notes and '.repeat(40)}never reset the production database`;
   const cut = splitReplySection(`Updated.\n\nNothing needed from you.\n- ${long}`);
   assert.ok(cut.reply.endsWith(long) && cut.needs?.next?.[0] && cut.needs.next[0].length < long.length);
   // A list after an opening line is the answer, not a closing section.
@@ -575,6 +591,7 @@ test('every form of end_turn says how to write a follow-up row', () => {
       const d = endTurnDescription(provider, bullets, oneReply);
       assert.match(d, /with this thread forgotten/);
       assert.match(d, /No names from the code or your working/);
+      // The reason goes in the row: its own grey line went on 23 Dec 2026.
       assert.match(d, /with the reason in the same line/);
       assert.doesNotMatch(d, /about 8 words/);
     }
@@ -606,6 +623,7 @@ test('a card with answers to pick from gets the plain-card note, unless it opens
   assert.ok(nextNote.startsWith(PLAIN_CARD_NUDGE));
   assert.match(nextNote, /follow-up rows/);
   assert.match(nextNote, /reply doesn't explain/);
+  assert.match(nextNote, /drop filler rows/);
   assert.match(nextNote, /call end_turn again as it was/);
   assert.match(nextNote, /once a turn/);
   for (const provider of ['claude', 'codex'] as const)
@@ -783,8 +801,72 @@ test('replyAsksNudge quotes the sentence, clipped, and says the reply stands', (
   assert.match(n, /Your message above is the reply: don't write it again/);
   // It names the field the ask goes in: told "as its ask, with ... options",
   // a thread sent ask and options as end_turn's own keys (19 Nov).
-  assert.match(n, /asks: \[\{ question, options: \[\{ label \}\] \}\]/);
+  assert.match(n, /asks: \[\{ question, options: \[\{ label, does \}\] \}\]/);
   assert.ok(replyAsksNudge(`Should I ${'really '.repeat(60)}do it?`).length < 800);
+});
+
+test('toldProjectStep: once the thread itself was told about these projects, whatever it did then', () => {
+  let seq = 0;
+  const ev = (e: Record<string, unknown>) => ({ seq: ++seq, ts: '', threadId: 't', ...e }) as unknown as PersistedEvent;
+  const note = projectStepNudge([{ title: 'Website', state: 'Coordinate with "Shop"' }, { title: 'Blog', state: '' }], []);
+  const call = (id: string, name = 'end_turn', input: Record<string, unknown> = { needs: 'nothing' }) => ev({ type: 'tool.call', itemId: id, name: `mcp__threadbear__${name}`, input });
+  const result = (id: string, ok: boolean, text: string) => ev({ type: 'tool.result', itemId: id, ok, text });
+  const turn = (between: PersistedEvent[], last: Record<string, unknown> = { needs: 'nothing' }, told = note, ok = false) => [ev({ type: 'turn.started' }), call('a'), result('a', ok, told), ...between, call('b', 'end_turn', last), result('b', true, 'Noted: done.'), ev({ type: 'turn.completed', needs: last.needs })];
+  assert.equal(toldProjectStep(turn([]), ['Website']), true);
+  assert.equal(toldProjectStep(turn([]), ['Website', 'Blog']), true);
+  assert.equal(toldProjectStep(turn([], undefined, `Encountered error in step execution: ${note}`, true), ['Website']), true, 'as an ACP agent reports it');
+  assert.equal(toldProjectStep(turn([]), ['Shop']), false, "named in another's state only");
+  assert.equal(toldProjectStep(turn([]), ['Website', 'Shop']), false);
+  assert.equal(toldProjectStep(turn([], undefined, projectStepNudge([{ title: 'Blog', state: '' }, { title: 'Website', state: '' }], [])), ['Blog', 'Website']), true, 'neither has a state');
+  const three = projectStepNudge([{ title: 'Alpha', state: 'x (v2) and "Delta"' }, { title: 'Beta', state: '' }, { title: 'Gamma', state: '' }], ['See "y") and "Delta"']);
+  assert.equal(toldProjectStep(turn([], undefined, three), ['Alpha', 'Beta', 'Gamma']), true);
+  assert.equal(toldProjectStep(turn([], undefined, three), ['Alpha', 'Delta']), false);
+  assert.equal(toldProjectStep(turn([call('w', 'watch_for_event', {}), result('w', true, 'Watching.')]), ['Website']), true, 'set a watch');
+  assert.equal(toldProjectStep(turn([], { needs: 'nothing', snooze: '2h' }), ['Website']), true, 'snoozed');
+  // A Codex sub-agent told and done, then the thread itself, never told.
+  const child = [ev({ type: 'turn.started' }), call('sub/a'), result('sub/a', false, note), call('sub/b'), result('sub/b', true, 'Noted: done.'), call('b'), result('b', true, 'Noted: done.'), ev({ type: 'turn.completed', needs: 'nothing' })];
+  assert.equal(toldProjectStep(child, ['Website']), false);
+  // A command that prints the words isn't the note.
+  const printed = [ev({ type: 'turn.started' }), ev({ type: 'tool.call', itemId: 'c', name: 'Bash', input: {} }), result('c', false, note), call('b'), result('b', true, 'Noted: done.'), ev({ type: 'turn.completed', needs: 'nothing' })];
+  assert.equal(toldProjectStep(printed, ['Website']), false);
+});
+
+// Cards from Dec 2026 the "try it first" note went out to for nothing, and
+// ones where it got the agent to do the step.
+test("stepsToTry leaves out what takes a person, and a step still open from an earlier card", () => {
+  const left = (action: string, earlier: PersistedEvent[] = []) => stepsToTry([{ action }], earlier).length === 1;
+  for (const action of [
+    'Unlock your iPhone and leave Earshot open, then tap below so I can install the new build.',
+    "Can you unplug Tinker Desk's external 2 TB SSD and plug it back in?",
+    'Press the power button on Tinker Desk, then tell me.',
+    'Tick "I\'m not a robot" on the AusPost complaint form in Chrome, press Continue, then tell me here.',
+    'Enter your npm 2FA code in the Chrome tab I left open.',
+    'Can you ring Qantas on 13 13 13 about the flight?',
+    "Install macOS 27.3.1 on this M5 when you're ready for a restart.",
+  ]) assert.equal(left(action), false, action);
+  for (const action of [
+    'Sign in to Cloudflare in the window that\'s come forward (use its Google button).',
+    "Unlock Tinker Desk's screen (Screen Sharing or at the desk) so the test can click in the app",
+    'On Tinker Desk, allow Desk Runner to use Removable Volumes.',
+    'Press Land in the crash fix\'s own thread.',
+    'Set the External URL in the Home Assistant app.',
+    'Open the passkey settings page and copy the list of registered devices.',
+    'Open the phone app on Tinker Desk and enable sync.',
+    'Plug the webhook URL into Settings.',
+    'Plug your API key in Settings.',
+    'Open the CAPTCHA settings page and copy the site key.',
+    'Call the endpoint on 127.0.0.1.',
+  ]) assert.equal(left(action), true, action);
+
+  const step = 'Set the External URL in the Home Assistant app.';
+  const ev = (seq: number, e: Record<string, unknown>) => ({ seq, ts: '', threadId: 't', turnId: 'x', ...e }) as unknown as PersistedEvent;
+  const card = ev(1, { type: 'turn.completed', outcome: 'completed', durationMs: 1, needs: 'you', asks: [{ action: step }] });
+  const review = ev(1, { type: 'turn.completed', outcome: 'completed', durationMs: 1, needs: 'you', asks: [{ action: step, links: [{ title: 'Review', url: 'review:abc12345' }] }] });
+  assert.equal(left(step, [review]), true, 'a review before, which had no note');
+  assert.equal(left(step, [card, ev(2, { type: 'user.message', text: 'What about the other one?', images: [] })]), false, 'still open');
+  const followUp = ev(1, { type: 'turn.completed', outcome: 'completed', durationMs: 1, needs: 'nothing', next: [step] });
+  assert.equal(left(step, [followUp]), true, 'only a follow-up before, which had no note');
+  assert.equal(left(step, [card, ev(2, { type: 'user.message', text: 'x', images: [], answers: [{ action: step, answer: 'Can you do it?' }] })]), true, 'sent back to the agent');
 });
 
 // The Done-in-a-project note's list of earlier items (needs.ts, unansweredItems).
@@ -792,7 +874,7 @@ test('unansweredItems: cards Mike saw, less what he answered by card, words or a
   let seq = 0;
   const ev = (body: Record<string, unknown>) => ({ seq: ++seq, ts: '', threadId: 't', turnId: 'x', ...body }) as unknown as PersistedEvent;
   const done = (next: string[]) => ev({ type: 'turn.completed', turnId: 'x', outcome: 'completed', durationMs: 1, needs: 'nothing', next });
-  const asks = (list: { action: string; links?: { title: string; url: string }[] }[]) => ev({ type: 'turn.completed', turnId: 'x', outcome: 'completed', durationMs: 1, needs: 'you', asks: list });
+  const asks = (list: { action: string; links?: { title: string; url: string }[]; rule?: { title: string; add: string[] } }[]) => ev({ type: 'turn.completed', turnId: 'x', outcome: 'completed', durationMs: 1, needs: 'you', asks: list });
   const said = (text: string, extra: Record<string, unknown> = {}) => ev({ type: 'user.message', text, images: [], ...extra });
   const events = [
     done(['Email Peter the link', 'Load the rest of the photos']),
@@ -807,6 +889,8 @@ test('unansweredItems: cards Mike saw, less what he answered by card, words or a
   assert.deepEqual(unansweredItems(events), ['Email Peter the link', 'Send it to the list now?']);
   // A card answer names the ask; what the new card already carries isn't listed again.
   assert.deepEqual(unansweredItems([...events, said('x', { answers: [{ action: 'Send it to the list now?', answer: 'Wait' }] })], ['Email Peter the link']), []);
+  // A rule card can be settled in Librarian, with no message here to say so.
+  assert.deepEqual(unansweredItems([asks([{ action: 'Add this rule?', rule: { title: 'Add this rule?', add: ['- Be kind.'] } }])]), []);
 });
 
 test('unansweredItems: items an earlier project-step note listed before a Done turn are dropped unless raised again', () => {
@@ -946,4 +1030,25 @@ test('oneReplyAlreadyWritten tells the agent to answer "Done." if nudged for no 
     assert.ok(text.includes(EMPTY_STOP_NOTE), text);
     assert.equal(endTurnMessageStands({ ok: true, text }), true);
   }
+});
+
+test('a yes/no question needs answers to press, and one to type an answer to does not', () => {
+  const missing = (action: string, options?: string[]) => isMissingApprovalChoices({ action, ...(options ? { options } : {}) });
+  for (const q of [
+    'Open this test review on your iPhone, swipe and circle something, then answer both questions. Does it feel right?',
+    'Is the new icon better?',
+    'Do these colours match?',
+    'Listen to the clip: can you hear the hiss?',
+  ]) {
+    assert.equal(missing(q), true, q);
+    assert.equal(missing(q, ['Yes', 'No']), false, q);
+  }
+  for (const q of [
+    'What size is the gate?',
+    'Which one feels right?',
+    'Is there anything else to add?',
+    'Are any of these wrong?',
+    'Do you have the gate\'s size?',
+    'Dictate a sentence on your phone and tell me what it typed.',
+  ]) assert.equal(missing(q), false, q);
 });

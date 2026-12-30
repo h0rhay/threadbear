@@ -146,6 +146,12 @@ public enum PendingCommand: Equatable, Sendable {
         }
     }
 
+    /// Not known to have reached the backend yet.
+    public var isSending: Bool {
+        if case .sending = self { return true }
+        return false
+    }
+
     public var isTimedOut: Bool {
         if case .timedOut = self { return true }
         return false
@@ -189,10 +195,12 @@ public enum PendingCommand: Equatable, Sendable {
         return reason
     }
 
+    static let outOfReach = "The phone couldn't reach Threadbear's server. Try again."
+
     /// The line shown by a control that's timed out: where it's got to.
     public var timedOutNote: String? {
         guard case let .timedOut(id, taken) = self else { return nil }
-        if id == nil { return "The phone couldn't reach Threadbear's server. Try again." }
+        if id == nil { return Self.outOfReach }
         return taken ? "The Mac has this but hasn't said how it went yet." : "The Mac hasn't picked this up. It may be asleep or offline; it runs when the Mac is back."
     }
 }
@@ -218,4 +226,10 @@ public enum CommandKey: Hashable, Sendable {
     case share(String)
     /// Model, effort, pool or login change from the composer picker (API 107).
     case settings(String)
+    /// A tick on a thread's done card Tasks strip (API 145), one at a time.
+    case doneTask(String)
+    /// Start it in a new thread on a done card follow-up (API 166), by
+    /// thread, card (the reply's seq, Turns.doneCardSeq), row and words, so
+    /// a new card's row never takes on an old one's spinner.
+    case carryOn(threadId: String, card: Int?, index: Int, text: String)
 }

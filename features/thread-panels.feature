@@ -33,6 +33,24 @@ Feature: The panels round the thread
     When I click "Threads" in the activity bar
     Then the Threads panel is showing
 
+  # David Clark's idea, from his fork. Mike picked "top first, then fold" on
+  # 29 Dec 2026: sidebar-sections.feature has the scrolled list.
+  @menu.view
+  Scenario: Clicking the lit icon in the activity bar folds its list away, and again brings it back
+    When I click "Threads" in the activity bar
+    Then the Threads panel is folded away
+    And the "View" menu has "Expand Threads" on "⌘/"
+    When I click "Threads" in the activity bar
+    Then the Threads panel is showing
+    When I click "Projects" in the activity bar
+    Then the sidebar shows the "projects" view
+    And the Threads panel is showing
+    When I click "Projects" in the activity bar
+    Then the Threads panel is folded away
+    When I click "Threads" in the activity bar
+    Then the Threads panel is showing
+    And the sidebar shows the "inbox" view
+
   @menu.view
   Scenario: The folded list stays folded when the app is opened again
     When I press "/" with "cmd"
@@ -40,20 +58,54 @@ Feature: The panels round the thread
     When the app is quit and opened again
     Then the Threads panel is folded away
 
+  # Andres's idea, from his fork; Mike picked it 28 Dec 2026.
+  @rail.hides
+  Scenario: The left bar hides until the pointer is at the left edge
+    Then the left bar is showing
+    When I turn on Hide the left bar until hover
+    And I move the pointer to 500, 150 in the window
+    Then the left bar is hidden
+    And the Threads panel is showing
+    When I move the pointer to 2, 10 in the window
+    Then the left bar is hidden
+    When I move the pointer to 2, 150 in the window
+    Then the left bar is showing
+    When I move the pointer to 40, 300 in the window
+    Then the left bar stays out
+    When I move the pointer to 140, 300 in the window
+    Then the left bar is hidden
+    When the app is quit and opened again
+    Then the left bar is hidden
+
+  @rail.hides
+  Scenario: A menu or popover from the hidden left bar keeps it out
+    When I turn on Hide the left bar until hover
+    And I move the pointer to 2, 150 in the window
+    And I right-click "Scheduled" in the activity bar
+    And I move the pointer to 500, 300 in the window
+    Then the left bar stays out
+    When I choose "Always Show" in the menu
+    And I move the pointer to 500, 310 in the window
+    Then the left bar is hidden
+    When I move the pointer to 2, 150 in the window
+    And I right-click "Threads" in the activity bar
+    And I move the pointer to 500, 300 in the window
+    Then the left bar stays out
+    When I press "escape" with ""
+    And I move the pointer to 500, 310 in the window
+    Then the left bar is hidden
+
   # ⇧⌘B is the GPUI app's own (Wayne, 22 Nov).
   @menu.view
   Scenario: ⇧⌘B closes the panels under the list and brings the same ones back
-    When I open the Runners panel
-    And I open the Connectors panel
+    When I open the Updates panel
     Then the "View" menu has "Hide Sidebar Panels" on "⇧⌘B"
     When I press "b" with "cmd,shift"
-    Then the Runners panel is closed
-    And the Connectors panel is closed
+    Then the Updates panel is closed
     And the Threads panel is showing
     And the "View" menu has "Show Sidebar Panels" on "⇧⌘B"
     When I press "b" with "cmd,shift"
-    Then the Connectors panel is open
-    And the Runners panel is a tab behind another
+    Then the Updates panel is open
 
   @dock.threadpanel
   Scenario: Open in New Panel puts a thread beside the main one, and the main panel moves on
@@ -68,10 +120,49 @@ Feature: The panels round the thread
   @dock.threadpanel
   Scenario: The row's menu offers Open in New Panel, then Move to Main Panel
     When I right-click the row "Morning brief"
-    Then the row's menu offers "Open in New Panel"
+    Then the row's menu offers "Open in New Panel | Open in New Tab"
     When I open "Morning brief" in a new panel
     And I right-click the row "Morning brief"
     Then the row's menu offers "Move to Main Panel"
+    And the row's menu doesn't offer "Open in New Tab"
+
+  # The GPUI app's own: the same panel, as a tab in the main panel's group
+  # rather than a split beside it.
+  @dock.threadtab
+  Scenario: Open in New Tab puts a thread in a tab beside the main panel's, in front
+    When I open the thread "Rename the Settings tabs"
+    And I open "Morning brief" in a new tab
+    Then "Morning brief" is a tab with the main panel, in front
+    And "Morning brief" is in a panel of its own, showing its transcript
+    And the open thread is "Rename the Settings tabs"
+
+  @dock.threadtab
+  Scenario: Open in New Tab on the open thread moves it to a tab, and the main panel moves on
+    When I open the thread "Morning brief"
+    And I open "Morning brief" in a new tab
+    Then "Morning brief" is a tab with the main panel, in front
+    And "Morning brief" is in a panel of its own, showing its transcript
+    When I open the thread "Rename the Settings tabs"
+    Then the open thread is "Rename the Settings tabs"
+    And "Morning brief" is a tab with the main panel, behind it
+
+  @dock.threadtab @menu.file
+  Scenario: ⌘T moves the open thread to a tab and starts a new thread in front
+    When I open the thread "Morning brief"
+    And I press "t" with "cmd"
+    Then the new-thread page shows in the main panel
+    And "Morning brief" is a tab with the main panel, behind it
+    When I open the thread "Rename the Settings tabs"
+    And I press "t" with "cmd"
+    Then the new-thread page shows in the main panel
+    And "Morning brief" is a tab with the main panel, behind it
+    And "Rename the Settings tabs" is a tab with the main panel, behind it
+
+  @dock.threadtab @menu.file
+  Scenario: ⌘T with no thread open is New Thread
+    When I press "t" with "cmd"
+    Then the new-thread page shows in the main panel
+    And the panels are laid out as "row[threads (no title) 29% | thread 47% | highlights 24%]"
 
   @dock.threadpanel
   Scenario: Picking a thread that's in its own panel leaves the main panel as it is
@@ -152,6 +243,29 @@ Feature: The panels round the thread
     When I press "Show it here" on the main panel's note
     Then "Morning brief" isn't in a panel of its own
     And the open thread is "Morning brief"
+
+  # David Clark's idea, from his fork (24 Dec 2026). In the main thread ⌘W is
+  # the window's, which quits the app; one press too many here only beeps.
+  @dock.closepanel @menu.file @windows-pending @linux-pending
+  Scenario: ⌘W closes just the panel last clicked in, and again straight after leaves the window
+    When I open the thread "Morning brief"
+    And I click in the bar of the pane beside the thread
+    And I press "w" with "cmd"
+    Then the panels are laid out as "row[threads (no title) 38% | thread 62%]"
+    When I press "w" with "cmd"
+    Then the app beeps
+    When I type "hello" on the keyboard
+    Then the composer says "hello"
+    And the open thread is "Morning brief"
+
+  @dock.closepanel @menu.file @windows-pending @linux-pending
+  Scenario: ⌘W closes a thread's own panel while its box has the keyboard
+    When I open the thread "Rename the Settings tabs"
+    And I open "Morning brief" in a new panel
+    And I put the cursor in the box in the panel of "Morning brief"
+    And I press "w" with "cmd"
+    Then "Morning brief" isn't in a panel of its own
+    And the open thread is "Rename the Settings tabs"
 
   @dock.contexttabs
   Scenario: A panel opened as a tab beside the thread closes when another thread is picked

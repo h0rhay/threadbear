@@ -59,7 +59,7 @@ export function rulesHash(rules: LiveRules): string {
 // folder names memory is filed under, and the eval itself. Not everything
 // they import: that pulls in plumbing (protocol.ts, safe-git.ts) that
 // changes most days without touching a brief, and the weekly run covers it.
-const CODE = ['src/memory-vault.ts', 'src/vault-rules.ts', 'src/dream-prompt.ts', 'src/memory-sync.ts', 'scripts/eval-memory.ts'];
+const CODE = ['src/memory-vault.ts', 'src/vault-rules.ts', 'src/dream-prompt.ts', 'src/dream-merge.ts', 'src/memory-sync.ts', 'scripts/eval-memory.ts'];
 
 export function codeFiles(): string[] {
   const evalFiles = fs.readdirSync(HERE).filter((f) => /\.(ts|json)$/.test(f)).map((f) => path.join(HERE, f));
@@ -146,6 +146,11 @@ export type Outcome = {
   // The eval couldn't run properly and hadn't said so since it last could.
   harnessNew: boolean;
 };
+
+/** Forgets open drops of cases since renamed or removed: they never run again, so would be "still failing" for good. */
+export function forgetGone(state: State, exists: (key: string) => boolean): void {
+  for (const key of Object.keys(state.open)) if (!exists(key)) delete state.open[key];
+}
 
 /** Folds a finished run into the state: history, drops told, drops recovered. */
 export function settle(state: State, rows: Row[], reruns: Map<string, Row[]>, harness: Harness[], now: number): Outcome {

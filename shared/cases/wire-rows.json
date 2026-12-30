@@ -735,6 +735,59 @@
       }
     },
     {
+      "name": "thread row: the done card's Tasks strip (API 145), an older runner's offers read past",
+      "input": {
+        "kind": "thread",
+        "row": {
+          "threadId": "th-tasks",
+          "runnerId": "mac",
+          "title": "Tidy the imports",
+          "cwd": "/Users/alex/dev/app",
+          "accountId": "claude-main",
+          "provider": "claude",
+          "status": "idle",
+          "needsYou": false,
+          "unread": false,
+          "preview": "Done.",
+          "lastActivityAt": "2026-11-20T01:00:00.000Z",
+          "createdAt": "2026-11-17T04:00:00.000Z",
+          "lastActivityMs": 1795136400000,
+          "view": "inbox",
+          "next": [
+            "Track: Turn on import sorting in CI",
+            "Rename the helper file"
+          ],
+          "doneTasks": {
+            "closes": [
+              {
+                "taskId": "t_5",
+                "number": 5,
+                "title": "Relay keys",
+                "on": true
+              }
+            ],
+            "offers": [
+              {
+                "text": "Track: Turn on import sorting in CI",
+                "number": 12
+              }
+            ]
+          }
+        }
+      },
+      "expect": {
+        "doneTasks.closes.count": 1,
+        "doneTasks.closes.0.taskId": "t_5",
+        "doneTasks.closes.0.number": 5,
+        "doneTasks.closes.0.title": "Relay keys",
+        "doneTasks.closes.0.on": true,
+        "next.count": 2
+      },
+      "differs": {
+        "android": "Android has no Tasks strip on its Done card yet: a task an agent finished there is closed from Tasks."
+      }
+    },
+    {
       "name": "thread row: the done card's loose ends (API 73)",
       "input": {
         "kind": "thread",
@@ -1658,6 +1711,30 @@
         "modelInUse": "claude-sonnet-5-5",
         "effort": "xhigh",
         "effortInUse": "high"
+      }
+    },
+    {
+      "name": "thread row: turnStartedAt, a working row's timer (API 170)",
+      "input": {
+        "kind": "thread",
+        "row": {
+          "threadId": "th-169",
+          "runnerId": "mac",
+          "title": "Long turn",
+          "cwd": "/Users/alex/dev/app",
+          "accountId": "claude-main",
+          "provider": "claude",
+          "status": "running",
+          "needsYou": false,
+          "unread": false,
+          "preview": "Still going.",
+          "turnStartedAt": 1795136400000,
+          "lastActivityAt": 1795139760000
+        }
+      },
+      "expect": {
+        "turnStartedAt": 1795136400000,
+        "lastActivityAt": 1795139760000
       }
     },
     {

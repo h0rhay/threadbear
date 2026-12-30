@@ -8,7 +8,7 @@ Feature: The Usage panel and its honey pot
 
   # The numbers come at once, from what the runner has kept: the refresh the
   # panel asks for as it opens can take 20 seconds (the mock's does).
-  # The chart's menu has Today, 7, 30 and 90 days, and the third tile follows
+  # The chart's menu has Today, 7, 30, 90 and 365 days and All time, and the third tile follows
   # it (option C of Mike's 9 Dec review).
   @usage.spend
   Scenario: The panel says what's been spent, by the hour today, by the day, or by the week over 90 days
@@ -25,6 +25,11 @@ Feature: The Usage panel and its honey pot
     When I show the last 90 days on the Usage chart
     Then the Usage chart is "Tokens by week"
     And the Usage panel's tiles are "Today, Last hour, 90 days", each with a number
+    When I show the last 365 days on the Usage chart
+    Then the Usage chart is "Tokens by week"
+    And the Usage panel's tiles are "Today, Last hour, 365 days", each with a number
+    When I show all time on the Usage chart
+    Then the Usage panel's tiles are "Today, Last hour, All time", each with a number
 
   @usage.pools
   Scenario: A card for each pool, with what each login has left
@@ -63,13 +68,22 @@ Feature: The Usage panel and its honey pot
     And in the "Not in a pool" card, "Claude and GPT models" has the "antigravity" logo and a ring at 100%
     And in the "Not in a pool" card, "Claude and GPT models" has "5-hour 100% left, Weekly 100% left"
 
+  # Option B of Mike's 11 Dec 2026 review: crisp one-line forecasts ("Runs out
+  # 3 days early", "About 100% unused, resets Wed") with exact times on hover.
+  @usage.pools
+  Scenario: Usage forecasts stay one crisp line with exact run-out times on hover
+    When I click the honey pot in the activity bar
+    And a Gemini login with its plan's usage is added
+    Then in the "Not in a pool" card, "Gemini models"'s line matches "^Runs out \d+ days? early$"
+    And in the "Not in a pool" card, "Gemini models"'s line tooltip contains "so it runs out "
+    And in the "Not in a pool" card, "Claude and GPT models"'s line matches "^About \d+% unused, resets (tomorrow|[A-Z][a-z]{2}|\d+ [A-Z][a-z]{2})$"
+
   # Option A of Mike's 27 Nov 2026 review: OpenCode has no weekly quota for
   # pay-as-you-go API keys, so its row shows today's spend badge, today/week
   # spend, and expands to a 7-day chart and Google vs OpenCode breakdown.
-  @usage.pools
+  @usage.pools @opencode-spend
   Scenario: An OpenCode login shows its API spend inline and breaks it down when opened
-    When an OpenCode login with API spend is added
-    And I click the honey pot in the activity bar
+    When I click the honey pot in the activity bar
     Then in the "Not in a pool" card, "OpenCode" shows spend badge "$37" and line "$36.52 today · $50.03 this week"
     When I click "opencode-main"'s row in the Usage panel
     Then in the "Not in a pool" card, "OpenCode" is open
@@ -229,6 +243,72 @@ Feature: The Usage panel and its honey pot
     Then in the "Claude" card, "alex+3@example.com" says it has a year-long token
     And confetti was thrown from "claude-3"'s Usage row
     And the honey pot has no dot
+
+  # Seth, 19 Dec 2026: "it's not obvious how to add an account". Only the
+  # first run's setup cards offered it. Its sign-in opens in Terminal, which
+  # the app can't do on Windows or Linux yet (banner.signin), so the row isn't
+  # there either.
+  @usage.sign-in @windows-pending @linux-pending
+  Scenario: The Claude card adds another account, waits for its sign-in, and can be cancelled
+    When I click the honey pot in the activity bar
+    Then the "Claude" card offers to add an account
+    When I add a Claude account in Usage
+    Then Usage is waiting for the new account's sign-in
+    And Terminal was opened to sign in to "claude-5"
+    And the "Claude" card has no row for "claude-5"
+    And the honey pot has no dot
+    When I cancel adding the account
+    Then the "Claude" card offers to add an account
+    And the "Claude" card has no row for "claude-5"
+    # The same login again, never a second one, from a script of its own.
+    When I add a Claude account in Usage
+    Then Terminal was opened again to sign in to "claude-5"
+
+  # Nothing is taken away when it's cancelled: a sign-in finished in Terminal
+  # after that is an account like any other (the reviews of #190).
+  @usage.sign-in @windows-pending @linux-pending
+  Scenario: A sign-in finished after it was cancelled turns up as an account
+    When I click the honey pot in the activity bar
+    And I add a Claude account in Usage
+    Then Terminal was opened to sign in to "claude-5"
+    When I cancel adding the account
+    Then the "Claude" card offers to add an account
+    When "claude-5" is signed in to in Terminal as "new@example.com"
+    Then in the "Claude" card, "new@example.com" has a row
+    When I add a Claude account in Usage
+    Then Terminal was opened to sign in to "claude-6"
+
+  # Signing out of an account added this way put its row back to "Adding" and
+  # hid the account (found reviewing #190).
+  @usage.sign-in @windows-pending @linux-pending
+  Scenario: An account added in Usage keeps its row when it's signed out again
+    When I click the honey pot in the activity bar
+    And I add a Claude account in Usage
+    Then Terminal was opened to sign in to "claude-5"
+    When "claude-5" is signed in to in Terminal as "new@example.com"
+    Then in the "Claude" card, "new@example.com" has a row
+    And the "Claude" card offers to add an account
+    When "claude-5" is signed out
+    Then in the "Claude" card, "new@example.com" says "Signed out"
+    And the "Claude" card offers to add an account
+
+  @usage.sign-in @windows-pending @linux-pending
+  Scenario: With no Claude login yet, a Claude card of its own adds the first
+    Given the runner has only Codex logins
+    When I click the honey pot in the activity bar
+    Then the "Claude" card offers to add an account
+    When I add a Claude account in Usage
+    Then Terminal was opened to sign in to "claude-1"
+    When "claude-1" is signed in to in Terminal as "new@example.com"
+    Then in the "Claude" card, "new@example.com" has a row
+
+  # It's the runner that keeps an account nobody has signed in to out of
+  # everything, so one that can't isn't asked to.
+  @usage.sign-in
+  Scenario: A runner from before accounts could be added this way isn't offered it
+    Given the runner is an older one
+    When I click the honey pot in the activity bar
+    Then the "Claude" card is there, with no offer to add an account
 
   # claude-main's cancelled Max ran out on 16 Nov 2026 while its row still
   # offered Sign in… and a weekly reset. The frozen Swift app has none of it.

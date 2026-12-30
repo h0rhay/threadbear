@@ -3,7 +3,7 @@
 # node_modules for the repo root (the Convex functions), the runner and
 # the mock runner. The runner runs it in
 # the new worktree before the thread's first turn
-# (.threadbear/patches/checks.ts); it's safe to run again.
+# (.threadbear/worktree.json); it's safe to run again.
 #
 # Where the main checkout has the same package-lock.json and has installed
 # it, node_modules is a symlink to the main checkout's: a moment, rather
@@ -90,7 +90,7 @@ fi
 # through), which scripts/git-hooks/install.sh puts in the shared
 # .git/hooks: one copy there serves the main checkout and every worktree.
 if [ -f "$ROOT/scripts/git-hooks/install.sh" ]; then
-  bash "$ROOT/scripts/git-hooks/install.sh"
+  env -u THREADBEAR_HOOKS_FROM bash "$ROOT/scripts/git-hooks/install.sh"
 fi
 
 # docs/experiments.md merges line by line (.gitattributes' merge=lines,

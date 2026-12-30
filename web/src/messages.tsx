@@ -8,6 +8,7 @@ import remarkGfm from 'remark-gfm';
 import { go } from './route';
 import { escapeDestinations, findStep, readLink } from './thread-links';
 import { isNotionCard, pictureNumber, remarkPictureChips } from './picture-chips';
+import { namesPr, PrPill } from './pr-pill';
 import { hostOf, pictureSrc } from './picture-src';
 import { OutLink } from './link-confirm';
 import * as Icon from './icons';
@@ -18,10 +19,10 @@ import { useConvex, useMutation } from 'convex/react';
 import { useLiveQuery } from './live';
 import type { FunctionReturnType } from 'convex/server';
 import { api } from '../../convex/_generated/api';
-import { useContext, useEffect, useRef, useState, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { OpenReview } from './review-open';
 import { bareLinks, draftFrom, fenceClosed, draftHTML, draftLabel, draftLines, draftPlainText, editedLabel, type Draft, type Span } from './draft';
-import { planBody, planDecisionLabel, planTitle } from './plan';
+import { planBody, planStatus, planTitle } from './plan';
 
 // A message or tool line, from phone:messages or share:view.
 export type PageMessage = TurnMessage;
@@ -237,6 +238,23 @@ export function WorkingLine({ text }: { text?: string }) {
 // message's Markdown, otherwise it goes after its row.
 export type Picture = { seq: number; src?: string; url: string; mediaType?: string; width?: number; height?: number };
 
+// A link's words as text, or undefined with a picture in it, which a pill would lose.
+type LinkNode = { type: string; tagName?: string; value?: string; children?: LinkNode[] };
+function nodeWords(node: LinkNode): string | undefined {
+  if (node.tagName === 'img') return undefined;
+  if (!node.children) return node.value ?? '';
+  const words = node.children.map(nodeWords);
+  return words.includes(undefined) ? undefined : words.join('');
+}
+
+// A thread shared without its pictures (share:view's `pictures`): where one
+// was, the page says so rather than its alt text, which describes it.
+export const PicturesHidden = createContext(false);
+
+export function PrivatePicture() {
+  return <span className="private-picture">Private picture</span>;
+}
+
 // A message's text as Markdown, its links opening in a new tab. A picture
 // written as a path on Mike's Mac shows from `pictures` (src to URL) when
 // it was uploaded for a shared thread, and as its alt text otherwise,
@@ -268,6 +286,7 @@ export function MessageText({
   // The exact text Markdown reads, so a block's position can be looked up in it.
   const markdown = escapeDestinations(text);
   const openReview = useContext(OpenReview);
+  const picturesHidden = useContext(PicturesHidden);
   return (
     <div className="md" id={seq === undefined ? undefined : stepId(seq)}>
       <Markdown
@@ -302,7 +321,7 @@ export function MessageText({
             }
             return <pre {...p}>{children}</pre>;
           },
-          a: ({ node: _, href, children, ...p }) => {
+          a: ({ node, href, children, ...p }) => {
             const picture = href ? pictureNumber(href) : undefined;
             if (picture !== undefined) {
               const url = pasted?.get(picture);
@@ -314,7 +333,7 @@ export function MessageText({
                 );
               }
               return (
-                <span className="picture-chip" title="This picture is only on your Mac: it was pasted before pictures went up, is over 10 MB, or pictures are turned off on that runner">
+                <span className="picture-chip" title={picturesHidden ? 'This thread is shared without its pictures' : 'This picture is only on your Mac: it was pasted before pictures went up, is over 10 MB, or pictures are turned off on that runner'}>
                   <Icon.Photo />
                   Picture {picture}
                 </span>
@@ -330,6 +349,8 @@ export function MessageText({
                 </OutLink>
               );
             }
+            const words = href && node ? nodeWords(node) : undefined;
+            if (href && words !== undefined && namesPr(words, href)) return <PrPill href={href} words={words} />;
             const link = href ? readLink(href) : undefined;
             // A relative link (`[plan](shorts-plan/candidates.md)`) is a
             // file in the thread's folder on the Mac; as an address here
@@ -408,6 +429,7 @@ export function MessageText({
           // address is a link, never fetched by the page (picture-src.ts).
           img: ({ src, alt }) => {
             const picture = pictureSrc(typeof src === 'string' ? src : '', pictures);
+            if (picture.kind === 'none' && picturesHidden) return <PrivatePicture />;
             if (picture.kind === 'none') return <span className="muted">[{alt || 'image'}]</span>;
             if (picture.kind === 'link') {
               return (
@@ -575,18 +597,19 @@ function EditedDraft({ draft }: { draft: Draft }) {
 }
 
 // A Plan first plan (API 72) as a card, as the iPhone's PlanCard and the
-// Mac's draw it: its title, its steps, and Approved or Sent back once its
-// card is answered (planDecision, API 76). Going ahead isn't on the web yet.
-export function PlanCard({ m, rows, pictures, threadPath, button }: { m: PageMessage; rows?: PageMessage[]; pictures?: Map<string, string>; threadPath?: (id: string) => string; button?: Parameters<typeof MessageText>[0]['button'] }) {
+// Mac's draw it: its title, its steps, and whether it's waiting, approved
+// or sent back. `shared`: on a public page, where it isn't the reader it
+// waits for. Going ahead isn't on the web yet.
+export function PlanCard({ m, rows, shared, pictures, threadPath, button }: { m: PageMessage; rows: PageMessage[]; shared: boolean; pictures?: Map<string, string>; threadPath?: (id: string) => string; button?: Parameters<typeof MessageText>[0]['button'] }) {
   const body = planBody(m.text);
-  const decided = planDecisionLabel(m.planDecision);
+  const status = planStatus(m, rows);
   return (
     <section className="plan-card" aria-label={`Plan: ${planTitle(m.text)}`}>
       <div className="plan-card-head">
         <span className="plan-card-kind">
           <Icon.Clipboard /> Plan
         </span>
-        {decided ? <span className="plan-card-decided">{decided}</span> : null}
+        {status ? <span>{status === 'waiting' ? (shared ? 'Waiting' : 'Waiting for you') : status}</span> : null}
       </div>
       <h3 className="plan-card-title">{planTitle(m.text)}</h3>
       {body ? <MessageText text={body} pictures={pictures} seq={m.seq} rows={rows} threadPath={threadPath} button={button} /> : null}

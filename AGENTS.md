@@ -27,11 +27,9 @@ landing); one change they ask for by name can be cherry-picked.
 
 - Never read or copy OAuth tokens or Keychain credentials; only spawn the official
   `claude` and `codex` binaries under Mike's own logins. Exception: a login's year-long
-  token (`threadbear-token.json`) goes to that login's CLI, to Convex in the clear only when
-  Mike picks it on a cloud token card (`cloudTokens.useMac`), and to another runner only
-  sealed to that runner's key, when Mike switches on Use this Mac's Claude logins
-  (`login-share.ts`). A Make one cloud token goes only to `boxes:setCloudToken`, never to
-  disk or the log.
+  token (`threadbear-token.json`) goes to that login's CLI, never to Convex in the clear,
+  and to another runner only sealed to that runner's key, when Mike switches on Use this
+  Mac's Claude logins (`login-share.ts`).
 - Never kill processes you didn't start: T3 Code and other threads run the same CLIs.
 - Never restart the live runner (`deploy-runner.sh --now`, `install-runner.sh`,
   `tb restart` on it, `launchctl kickstart`, stopping its node): it ends your turn and
@@ -93,7 +91,8 @@ tinker-desk '~/.local/bin/desk "<cmd>"'`), removed after. How: features/README.m
   both sides tolerant of unknown fields and event types.
 - Changing a threadbear tool's arguments: keep taking the old ones. A resumed session
   keeps the definition it first loaded and goes on calling the old form
-  (docs/protocol/needs-you.md, "One reply").
+  (docs/protocol/needs-you.md, "One reply"). One taken out goes in `RETIRED`
+  (`runner/src/tool-args.ts`), or those calls are refused.
 - What every agent is handed (the threadbear tools, the standing instructions) has a byte
   budget, `runner/context-budget.json` (`context-budget.test.ts`). Before accepting
   growth, see if it can be shorter or go behind something agents look up.
@@ -108,8 +107,8 @@ tinker-desk '~/.local/bin/desk "<cmd>"'`), removed after. How: features/README.m
 - Keep true: `docs/guide.md` (what a user sees or does); `docs/on-your-mac.md` (files
   outside the repo, timers, what it reads, network calls: a stranger's agent checks the
   code against it); `docs/forking.md` (where features live, anything of Mike's in the
-  code; what only his setup needs goes in his runner.json). Patches here show in every
-  fork: a chip for Mike's accounts needs a `when` only his Mac passes.
+  code; what only his setup needs goes in his runner.json). A plugin here
+  shows in every fork: Mike's own go in `~/.threadbear`.
 - Rust in `desktop/`: `cd desktop && cargo fmt --all` before committing (light, fine
   here). Clippy runs with `-D warnings`; an exception is `#[expect(clippy::x, reason =
   "...")]`, never a bare `allow` (desktop/README.md, "Lints").
@@ -118,8 +117,8 @@ tinker-desk '~/.local/bin/desk "<cmd>"'`), removed after. How: features/README.m
 - TypeScript: a promise is awaited, ends in `.catch`, or is marked `void` only when its
   failure truly doesn't matter. Don't hand-edit `eslint-suppressions.json` (lint fails
   wrong counts): `npx eslint <file> --suppress-rule <rule>` adds, `--prune-suppressions` removes.
-- When Mike asks for a button or panel for a project, write a `.threadbear/patches/*.ts`
-  patch (docs/protocol/patches.md, "Patches") with Edit or Write, not the shell, so it's trusted.
+- When Mike asks for a button or panel for a project, make it a plugin
+  (docs/writing-plugins.md).
 
 ## UI
 
@@ -136,18 +135,17 @@ tinker-desk '~/.local/bin/desk "<cmd>"'`), removed after. How: features/README.m
   busy; try it with a temporary sleep after the click (docs/gpui-port.md, "Animations").
 - Screenshots: the app window only (by window id), deleted when done unless for a PR;
   dark mode for anything others see unless Mike asks (`--appearance dark`, `--dark`).
-- Cross-platform UI snapshot cache: `.stories/` in the main checkout holds dark and light
-  screenshots of core screens across Mac, iPhone, Android, and Web (refreshed nightly when
-  a platform's folder changes). Run `node scripts/stories/capture.mjs --status` (works from
-  worktrees too) to check freshness and get shot paths before editing or comparing UI across
-  platforms (`shared/stories/README.md`).
+- `.stories/` in the main checkout holds screenshots of the core screens on Mac, iPhone,
+  Android and web: `node scripts/stories/capture.mjs --status` says how fresh, and where.
+- Mock up the desktop app with the mock kit (`shared/mock-kit/README.md`: its real font,
+  colours, icons and left bar). `show_options` gets the built `.html`, never a picture of it.
 - A UI idea that moves or is felt (an animation, a drag, a gesture): mock it and show Mike
   a short clip in motion before building it (show_options for several), not words.
 - Building a design Mike picked: before landing, put a shot of the build beside the
   mockup and check the layout matches, not just the wording.
 - A feature Mike uses: once it's live on his app, show it working before calling it done,
   with a real example he can try there and then (a show_options with a clip, a small
-  thread offering the new button, a patch panel with sample rows) plus a clip or shot.
+  thread offering the new button, a plugin's panel with sample rows) plus a clip or shot.
 - Files and links for Mike go in the thread's Highlights with `pin` (`show: true` opens
   it), not `open`; the app's own panels with `show_panel`.
 

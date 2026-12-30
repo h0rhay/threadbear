@@ -109,3 +109,15 @@ Feature: Scheduled messages
     When I tick "Star each new thread" in the schedule editor and save it
     And I open the schedule "Weekly dependency check" in the editor
     Then the schedule editor stars each new thread
+
+  @schedule.page
+  Scenario: Clicking a schedule opens the run log and Settings in the main pane by default
+    Given I open the thread "Morning brief"
+    When I click "Scheduled" in the activity bar
+    And I click the schedule row starting "Look for outdated npm"
+    Then the schedule pane shows outcomes "skipped, failed, sent"
+    When I switch the schedule pane to Settings
+    Then the schedule pane edits "Weekly dependency check"
+    When I switch the schedule pane to Run log
+    And I click the schedule row starting "Check whether the cache"
+    Then the schedule pane shows outcomes ""

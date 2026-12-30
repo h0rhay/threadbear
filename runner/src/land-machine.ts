@@ -38,7 +38,7 @@ export type QueueEntry = {
   path: string; // its worktree
   base: string; // the main it was rebased on
   commit: string; // what it asked to land
-  // The check its patch asks for (null for none): only landings asking for
+  // The check its worktree.json asks for (null for none): only landings asking for
   // the same one are checked together.
   check?: string | null;
   checkFrom?: string; // where its check was looked up, from its root
@@ -57,6 +57,11 @@ export type QueueEntry = {
   ordinaryAt?: string;
   // tb land pushes main to GitHub once this lands (worktrees.ts, pushMain).
   push?: boolean;
+  // Its tb found no check host set (LandOptions.checkHere): checked by
+  // itself, on its own machine, and never put in another holder's group,
+  // whose check would go to that holder's hosts (Codex's and Gemini's
+  // reviews, 21 Dec 2026).
+  here?: boolean;
   // The most landings it may be checked with. Each failed check of a group
   // halves it for everyone in that group, so a failure is narrowed down in a
   // few checks rather than one by one.
@@ -94,6 +99,11 @@ export const CARRIED_MAX_FAILS = 2;
 
 // Explicit timeouts for every active landing phase.
 export const CHECK_MAX_MS = 45 * 60_000;
+// With no check host set, the check runs on the machine someone's working on,
+// for one landing by itself: the unit tests alone took 29 to 33 minutes on
+// three forks' busy Macs in a week (Dec 2026), and 45 ran out. Each step has
+// limits of its own there (check.sh), and it fits an agent's two hours.
+export const CHECK_HERE_MAX_MS = 90 * 60_000;
 export const CHECK_WALL_MAX_MS = 4 * 3600_000;
 export const WAIT_LOCK_MAX_MS = 3 * 3600_000;
 export const WAIT_LOCK_WALL_MAX_MS = 12 * 3600_000;

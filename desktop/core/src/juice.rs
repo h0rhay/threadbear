@@ -240,6 +240,37 @@ pub fn send_hop(t: f32) -> f32 {
     .at(t)
 }
 
+// MARK: The picture viewer
+
+/// A clicked picture grows out of its place to full size, and goes back into
+/// it (Mike picked this over a bounce and a plain fade, 22 Dec 2026).
+pub const PICTURE_OPEN: Duration = Duration::from_millis(240);
+pub const PICTURE_CLOSE: Duration = Duration::from_millis(190);
+
+/// The longest a flight moves on by in one frame.
+const PICTURE_LONGEST_FRAME: Duration = Duration::from_millis(34);
+
+/// How long a flight has run, `since` after a frame when it had run `run`.
+/// The app busy for longer than its 190 ms would otherwise skip all of it.
+pub fn picture_tick(run: Duration, since: Duration) -> Duration {
+    run + since.min(PICTURE_LONGEST_FRAME)
+}
+
+/// How far to full size it's got, 0 to 1.
+pub fn picture_open(elapsed: Duration) -> f32 {
+    cubic_bezier(0.2, 0.8, 0.2, 1., progress(elapsed, PICTURE_OPEN))
+}
+
+/// How far back into its place it's got, 0 to 1.
+pub fn picture_close(elapsed: Duration) -> f32 {
+    cubic_bezier(0.3, 0., 0.2, 1., progress(elapsed, PICTURE_CLOSE))
+}
+
+/// The rectangle (left, top, width, height) `t` of the way between two.
+pub fn rect_between(from: [f32; 4], to: [f32; 4], t: f32) -> [f32; 4] {
+    std::array::from_fn(|i| from[i] + (to[i] - from[i]) * t)
+}
+
 // MARK: The composer's card
 
 /// A card arriving while the thread's on screen comes up from this far below
@@ -286,29 +317,6 @@ pub fn tick_drawn(elapsed: Duration) -> f32 {
 }
 
 // MARK: Picking an answer
-
-/// An answer picked on a card: its button fills with the accent from the
-/// left, the tick with it, then hops (Mike picked this from clips on 18 Nov:
-/// it's the button he presses most, and it only changed colour). The fill
-/// is over before the hop peaks, and both before a paged card moves on to
-/// its next ask (300 ms after the click). Not under Reduce Motion.
-pub const PICK_FILL: Duration = Duration::from_millis(160);
-pub const PICK_HOP_DELAY: Duration = Duration::from_millis(110);
-pub const PICK: Duration = Duration::from_millis(270);
-
-/// How much of the button is filled, 0 to 1, from its left edge.
-pub fn pick_fill(elapsed: Duration) -> f32 {
-    cubic_bezier(0.3, 0., 0.2, 1., progress(elapsed, PICK_FILL))
-}
-
-/// The button's offset (negative is up): up 3 points and back.
-pub fn pick_hop(elapsed: Duration) -> f32 {
-    Track {
-        start: 0.,
-        keys: &[(0.06, -3.), (0.09, 0.)],
-    }
-    .at(elapsed.saturating_sub(PICK_HOP_DELAY).as_secs_f32())
-}
 
 /// A row's circle ticked (an answer in a list of rows, a follow-up on the
 /// done card): its ring pops, a little over its size and back, as the tick
@@ -663,6 +671,27 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_leaves_its_place_and_goes_back_to_it() {
+        let (tile, full) = ([340., 141., 520., 292.], [76., 75., 1048., 589.]);
+        let at = |t| rect_between(tile, full, t);
+        assert_eq!(at(picture_open(Duration::ZERO)), tile);
+        assert_eq!(at(picture_open(PICTURE_OPEN)), full);
+        assert_eq!(at(picture_open(PICTURE_OPEN * 5)), full, "it stays there");
+        assert_eq!(picture_close(Duration::ZERO), 0.);
+        assert_eq!(picture_close(PICTURE_CLOSE), 1.);
+        // A frame counts whole, and a busy half second as one long frame.
+        let (run, frame) = (Duration::from_millis(50), Duration::from_millis(8));
+        assert_eq!(picture_tick(run, frame), run + frame);
+        let after_busy = picture_tick(run, Duration::from_millis(500));
+        assert!(picture_close(after_busy) < 1., "still on its way");
+        // Never past full size: that was the bounce Mike passed over.
+        for ms in 0..240 {
+            let t = picture_open(Duration::from_millis(ms));
+            assert!((0. ..=1.).contains(&t), "{t} at {ms} ms");
+        }
+    }
+
+    #[test]
     fn bezier_ends_and_shape() {
         assert_eq!(cubic_bezier(0.2, 0.9, 0.25, 1., 0.), 0.);
         assert_eq!(cubic_bezier(0.2, 0.9, 0.25, 1., 1.), 1.);
@@ -825,14 +854,8 @@ mod tests {
     }
 
     #[test]
-    fn a_picked_answer_fills_then_hops_before_the_card_moves_on() {
-        assert_eq!(pick_fill(Duration::ZERO), 0.);
-        assert_eq!(pick_fill(PICK_FILL), 1.);
-        assert_eq!(pick_hop(PICK_HOP_DELAY), 0.);
-        assert!((pick_hop(PICK_HOP_DELAY + Duration::from_millis(60)) + 3.).abs() < 1e-3);
-        assert_eq!(pick_hop(PICK), 0.);
-        // The card pages on 300 ms after the click.
-        assert!(PICK < Duration::from_millis(300));
+    fn a_picked_answer_ticks_before_the_card_moves_on() {
+        assert!(TICK_POP < Duration::from_millis(300));
         let (scale, drawn) = tick_pop(Duration::ZERO);
         assert!(scale < 0.6 && drawn == 0.);
         assert!((0..24).any(|i| tick_pop(Duration::from_millis(i * 10)).0 > 1.1));

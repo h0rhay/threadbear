@@ -33,16 +33,16 @@ test("errors are counted by message, and only Mike's messages are named", () => 
   assert.deepEqual(r, { errors: [{ message: 'could not build a release of main', count: 2 }], otherErrors: 1 });
 });
 
-test("patches: Mike's by name, theirs as a count", () => {
+test("what a folder brings that can't be used: Mike's by name, theirs as a count", () => {
   const r = failingPatches(
     [
-      { id: 'checks', source: 'project', file: '/c/.threadbear/patches/checks.ts', error: 'items() threw\nstack' },
-      { id: 'my-crm', source: 'home', file: '/Users/x/.threadbear/patches/my-crm.ts', error: 'boom at /Users/x' },
-      { id: 'fine', source: 'project', file: '/c/.threadbear/patches/fine.ts' },
+      { id: 'worktree-setup', source: 'project', file: '/c/.threadbear/worktree.json', error: 'not JSON\nat line 2' },
+      { id: 'crm:worktree-setup', source: 'project', file: '/Users/x/crm/.threadbear/worktree.json', error: 'boom at /Users/x' },
+      { id: 'claude-settings', source: 'project', file: '/c/.claude/settings.json' },
     ],
     (f) => f.startsWith('/c/'),
   );
-  assert.deepEqual(r, { patches: [{ id: 'checks', error: 'items() threw' }], otherPatchesFailing: 1 });
+  assert.deepEqual(r, { patches: [{ id: 'worktree-setup', error: 'not JSON' }], otherPatchesFailing: 1 });
 });
 
 test('the report reads plainly, with the agent note last', () => {
@@ -64,7 +64,7 @@ test('the report reads plainly, with the agent note last', () => {
       'Runner errors in the last 14 days:',
       '- 2x could not build a release of main',
       "- 1 other (not from Threadbear's own code, so not listed)",
-      '1 patch of their own won\'t load.',
+      "1 worktree setup or settings of their own can't be used.",
       '',
       'From their agent: settings.ts clashed with their own change; kept both.',
     ].join('\n'),
@@ -211,6 +211,7 @@ test("landing checks: counts, typical and slowest times, Mike's step names only,
     JSON.stringify({ at: at(2), ok: false, seconds: 1440, waitedSeconds: 120, steps: [{ name: 'runner unit tests', status: 'FAIL', seconds: 800 }, { name: 'desktop core tests', status: 'ok', seconds: 90 }] }),
     JSON.stringify({ at: at(1), ok: true, seconds: 300, host: 'olli-mini', steps: [{ name: 'runner unit tests', status: 'ok', seconds: 200 }] }),
     JSON.stringify({ at: at(1), dryRun: true, seconds: 5 }),
+    JSON.stringify({ at: at(1), alone: true, passed: true, seconds: 77 }),
     '{"cut sho',
     JSON.stringify({ at: at(1), ok: true, seconds: 10, steps: [null, { name: 'private-client\nrunner unit tests', status: 'ok', seconds: 5 }] }),
     JSON.stringify({ at: at(1), ok: true, seconds: 10, steps: {} }),
@@ -218,6 +219,8 @@ test("landing checks: counts, typical and slowest times, Mike's step names only,
   ];
   const k = landingChecks(lines, NOW - 14 * DAY, (name) => name !== 'their secret step')!;
   assert.deepEqual(k, { count: 5, failed: 1, medianSeconds: 300, slowestSeconds: 1440, medianWaitSeconds: 120, onCheckHost: 1, steps: [{ name: 'runner unit tests', medianSeconds: 700 }, { name: 'desktop core tests', medianSeconds: 90 }] });
+  const mixed = [...lines, JSON.stringify({ at: at(1), ok: true, seconds: 1, waitedSeconds: 4, lockGapSeconds: 0 })];
+  assert.equal(landingChecks(mixed, NOW - 14 * DAY, () => true)?.medianWaitSeconds, 4);
   const c: Checkup = { sinceDays: 14, errors: [], otherErrors: 0, updateFailing: false, patches: [], otherPatchesFailing: 0, checks: k };
   const out = formatCheckup(c);
   assert.match(out, /Landing checks in the last 14 days: 5 \(1 failed\), 1 on a check host, 4 on their Mac\. Typical 5 min, slowest 24 min, typical wait for the lock 2 min\./);

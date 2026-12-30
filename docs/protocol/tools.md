@@ -17,17 +17,18 @@ drive Threadbear itself: `list_threads`, `read_thread`, `list_accounts`,
 and `list_projects`, `read_project`, `create_project`, `update_project`,
 `join_project` and `leave_project` (see Projects), and `pin` and
 `unpin` (see Highlights), `show_panel` (see Showing panels), and
-`wait_for_app_restart` (see App restarts). With the memoryVault experiment
-on, also `remember` (saves a topic to the memory vault: `scope` `repo`,
+`wait_for_app_restart` (see App restarts), and `remember` (saves a topic to the memory vault: `scope` `repo`,
 `project` or `global`, `project`, `topic`, `type`, `hook`, `text`) and
 `propose_rule` (`scope` `global` or `project`, `project`, `topic`, an
 existing topic's name or a new lowercase one, for a global rule topic once
 a `RULES.md` is approved,
-`rule`, one line: only ever a proposal the user approves, which appends just that line; its answer says when he gets
-an Add or Skip card for it under the reply, which the runner adds, so the
+`rule`, one line, and `replaces`, the old lines it goes in place of, each by its exact text or a part only
+it has, refused if that names no line or several (with no `rule`, those lines are only taken out): only ever a proposal the user approves, which
+appends just that line, or puts it in place of the lines it replaces; its answer says when he gets
+an Add, Replace or Remove card (with Skip) for it under the reply, which the runner adds, so the
 agent doesn't ask about it itself: needs-you.md, "Rule asks"; one already in
-the rules isn't proposed again), neither for coordinators or their helpers
-(runner/src/experiments/memoryVault.md has who reaches live memory and who
+the rules isn't proposed again)
+(settings.md, "Memory vault", has who reaches live memory and who
 only `memory-offers/`).
 `list_accounts` shows each account's provider, note and room left, then
 the pools with their logins and room, and which pool a new thread starts
@@ -43,11 +44,25 @@ thread rather than as Mike's, folded to its first sentence until opened.
 `send_message` takes an optional `subject`, which the runner puts first,
 bold on a line of its own (asterisks taken out, one line, at most 120
 characters), so the folded line shows it. The `then` a thread's agent gives
-`move_thread` starts with `[Sent by the agent before moving to <folder>]`
-instead, and the app draws it as a card from the thread's own agent. The
+`move_thread` for itself starts with `[Sent by the agent before moving to
+<folder>]` instead, and the app draws it as a card from the thread's own
+agent; moving another thread, it starts with the sending thread's line, then
+`It moved this thread to <folder> and sent this with the move:`. The
 runner doesn't take either kind for Mike's: they leave reviews open and
 don't stop a turn for a waiting login switch, and `read_thread` and the
-handoff note label them as the agent's. `delete_thread` always asks for approval,
+handoff note label them as the agent's.
+
+Every tool but `end_turn`, which checks its own, settles the names in a
+call's arguments before anything else reads them (`runner/src/tool-args.ts`,
+since 22 Dec 2026). A name the tool doesn't have used to be dropped in
+silence, so `read_thread` with `thread` showed the agent its own thread.
+`read_thread` and `read_project`, which only read, take the names agents reach
+for (`thread`, `thread_id`, `limit`; `projectId`, `project_id`, `id`). Any
+other is an error result naming it, the argument probably meant and the ones
+the tool takes, with nothing done and no approval card. A null, a blank, a name starting `_` and an argument the tool used to have
+(`RETIRED`) are let through and ignored.
+
+`delete_thread` always asks for approval,
 even in a thread with full access. Outside full access the tools that
 change something or act elsewhere ask too (`pin`, `show_options` and
 `show_panel` among them, as they can open a URL or a panel that runs
@@ -57,7 +72,10 @@ commands), and the ones that only read or end the turn
 or archive the thread that's calling it; `tb` inside a thread refuses the
 same.
 
-Raising access. From a thread whose mode isn't `full`, a call that would let
+Raising access. From a thread whose mode isn't `full`, or one in a
+[Sprite](../cloud-runner.md#a-sprite-for-each-thread) whatever its mode (it counts as `ask`
+beyond itself, and asks before anything it does to more than itself and its own projects;
+[what it's trusted with](../cloud-runner.md#a-sprite-for-each-thread)), a call that would let
 something run with more access than the caller has puts up its own
 `approval.requested` (options `["allow", "deny"]`, the title saying what it
 would do) and waits for it, whatever the CLI's rules or Auto's classifier
@@ -122,7 +140,9 @@ backend"), so only on the owner key: `list_threads` lists and searches them
 with this runner's (the same lists and the same word match on title and
 preview), each row's flags ending `on <runner name>`; `read_thread` reads
 one's messages from `threads.events` in relay seqs (its settings say the
-runner, and tool output stays there; like the app's view, it still has
+runner, and tool output stays there, but for a thread whose computer shares its
+threads for search, which `fromSeq` reads from the archive (keys.md, "Reading a
+hit"); like the app's view, it still has
 messages an edit there took out, as `thread.rewound` isn't mirrored);
 `send_message` sends with `threads.send`, and says the message is queued
 rather than sent when that runner hasn't taken it (`queued`). A thread id or prefix is looked for in both, and one that
@@ -186,18 +206,33 @@ three comes a turn. In such a turn without a message from Mike, `archive: true`
 over a reply to his own message he hasn't read (Quiet inbox's
 `unseenAnswerWhy`) is refused every time (`KEEPS_ANSWER`), and the runner keeps
 the thread in the inbox if one gets through, with the note `Kept in the inbox,
-not archived: ...` (`Runner.threadMessages`, `hidesUnseenAnswer`). Coordinators, their hidden
-helpers and sub-agents' calls are left alone. `schedule_message` likewise
+not archived: ...` (`Runner.threadMessages`, `hidesUnseenAnswer`). Sub-agents' calls are left alone. `schedule_message` likewise
 refuses, once a turn, a one-off (`when`) `new_thread` schedule that isn't
 starred or for another runner (`scheduleHereNudge`), as a check on the
 thread's own work belongs in that thread. Since 5 Dec 2026: on 3 and 4 Dec Mike
 opened such threads four times to say another thread had it.
 
+It refuses, once a turn too, a schedule back to the thread making it that reads
+as a look for a named person's reply by email or direct message
+(`replyCheckNudge`, `checksForReply` in `needs.ts`), and says to end the turn
+with a snooze in words instead ("until Priya replies on Slack about the export
+bug, or Friday"): the email watcher wakes the thread on that message, and the
+latest time still gives it a turn to check (hibernation.md, "Waiting on a
+person"). Only while this runner's own watcher is looking, for a Claude thread
+outside a private folder (`Runner.repliesWake`), as nothing else would wake it
+with a turn. It leaves alone what the watcher doesn't see (a pull request
+review, a build, a Slack channel), going through everyone's messages (a triage,
+a digest), jobs for a set time (a post to publish, a reminder) and a schedule
+with a shell `check`, which starts no turn until it finds something. A bad time,
+cron or time zone is said first, and calling again as it was books it.
+
 ## Agent plugins
 
 Support for local [agent-plugins.org](https://agent-plugins.org/) v1.0.0
 folders (`runner/src/agent-plugins.ts`), managed in Settings > Plugins. It was
-the `agentPlugins` experiment until 5 Dec 2026.
+the `agentPlugins` experiment until 5 Dec 2026. The buttons and panels a
+plugin can also add are in [plugins.md](plugins.md), with the fields and
+requests that adds to these.
 
 - **`plugins.list`** `{}` -> `{ enabled: boolean, plugins: PluginView[] }`
   (`enabled` is always `true` now, kept for tolerance).
@@ -208,11 +243,13 @@ the `agentPlugins` experiment until 5 Dec 2026.
   `(runs <program> <args>)`), `skills`,
   `mcpServers`, `ignoredExtensions`, `warnings` and `errors`.
 - **`plugins.add`** `{ dir }` -> `{ plugin, list }`. Validates `plugin.json`,
-  `skills/` and `mcp.json` under v1.0.0. Skills-only plugins start enabled;
-  plugins declaring MCP servers start disabled until trusted.
-- **`plugins.trust`** `{ id, enable?, digest? }` -> `PluginsListResponse`.
-  With `digest` (the `digest` the app showed), refuses if the folder changed
-  since, so nothing is trusted unseen (Settings > Plugins sends it). Records a
+  `skills/` and `mcp.json` under v1.0.0. A plugin with skills or MCP
+  servers starts disabled until trusted (skills-only ones too since Daybreak
+  249: a skill is instructions agents follow), and so does one with our
+  `extensions` section; one with none of those starts enabled, with nothing to trust.
+- **`plugins.trust`** `{ id, enable?, digest }` -> `PluginsListResponse`.
+  `digest` is the one the app showed: refused without it, or if the folder
+  changed since, so nothing is trusted unseen. Records a
   SHA-256 digest over every file in the plugin folder (path, kind, exec bit,
   size, contents, and each link's target, which must stay inside it; `.git`
   and `.DS_Store` left out) plus each program outside it a server starts: a
@@ -221,20 +258,26 @@ the `agentPlugins` experiment until 5 Dec 2026.
   where its links lead, and unless only root can change it (root owns it and
   its folder, neither writable by others: `/bin/sh`, `/usr/bin/python3`), by
   its bytes too (`programIdentity`), so a Homebrew or nvm upgrade of node
-  asks for trust again. A program that can be run but not read, or whose
+  asks for trust again, and what the card shows of it (name, skills,
+  servers and commands as parsed), so a file swapped between the card's
+  read and the hash can't be trusted from that card. Plugins trusted before
+  that (12 Dec 2026) come out `"changed"`. A program that can be run but not read, or whose
   real name is a package runner, isn't started. It
   copies the folder into a read-only snapshot under
   `<home>/agent-plugins-snapshots/<digest>/` and turns the plugin on unless
-  `enable` is `false`. MCP servers start only from that snapshot
+  `enable` is `false`. Its skills are linked into the harnesses' skill
+  folders from that snapshot, never the plugin folder (Daybreak 249), and
+  MCP servers start only from it
   (`PLUGIN_ROOT` is the snapshot, read-only; `PYTHONDONTWRITEBYTECODE=1`,
   `PYTHONNOUSERSITE=1` and an empty `NODE_PATH` unless `mcp.json` sets them),
   and Threadbear starts a script's interpreter itself by absolute path, so
   nothing is looked up on PATH as a server starts. Each session's start
-  checks the folder, the programs and the snapshot again: any change moves
-  `trustState` to `"changed"` and stops MCP injection until trusted again
-  (Daybreak 246). Refused, so the plugin can't be trusted to run servers: a
+  checks the folder, the programs and the snapshot again (before the harness
+  process starts): any change moves
+  `trustState` to `"changed"`, unlinks the plugin's skills and stops MCP
+  injection until trusted again (Daybreak 246, 249). Refused, so the plugin can't be trusted to run servers: a
   folder over 10,000 entries or 100 MB, a link out of it (a Python venv made
-  without `--copies`), a special file. Skipped servers: a command or `#!`
+  without `--copies`), a special file; such a plugin offers no skills either. Skipped servers: a command or `#!`
   interpreter that is a package runner fetching code as it starts (`npx`,
   `pnpm`, `bunx`, `uvx`, `pip`, `docker` and the like, pinned or not: a pin
   doesn't fix its dependencies) or a wrapper that looks a program up again
@@ -269,7 +312,7 @@ the `agentPlugins` experiment until 5 Dec 2026.
 - **Access:** `plugins.list` is readable by thread callers (`rpc-gate.ts`).
   All mutating `plugins.*` methods are refused to thread callers (even on Full
   access) so only the user in Settings > Plugins can add, trust or toggle
-  plugins. Read-only project coordinators never receive plugin MCP servers.
+  plugins.
 
 Restricted schedule updates include an expected authority snapshot (revision,
 thread, runner, folder, effective mode and check). Scheduler compares it inside its

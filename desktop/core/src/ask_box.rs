@@ -1,4 +1,4 @@
-// Asking for a thread in Open Anything (the `askBox` experiment;
+// Asking for a thread in Open Anything (
 // docs/protocol/threads.md, "Asking for a thread"). Mike typed `footage` to
 // find a running thread called "Upload SF office takes to Bruce", got eight
 // other threads, and started a new thread to ask where it was (10 Dec 2026).
@@ -13,12 +13,10 @@
 // drawing.
 use crate::inbox::fold;
 use crate::open_anything::{
-    flat, picked, score, thread_key, Catalog, Group, Item, Kind, Target, FOUND_MARK,
+    flat, picked, score, tab_for, thread_key, Catalog, Group, Item, Kind, Target, FOUND_MARK,
 };
 use serde_json::Value;
 
-/// The experiment's id in hello's `experiments`.
-pub const EXPERIMENT: &str = "askBox";
 /// Fewer characters than this are a name being typed, never a description.
 pub const MIN_CHARS: usize = 4;
 /// How long typing has to pause before a sentence is asked by itself.
@@ -27,8 +25,6 @@ pub const PAUSE_MS: u64 = 700;
 pub const MAX_TEXT: usize = 500;
 /// The most threads an answer shows.
 pub const HITS_SHOWN: usize = 3;
-/// The group's heading, always the box's last.
-pub const GROUP: &str = Kind::Ask.group();
 /// The key of the librarian's own row, offered or looking.
 pub const ASK_KEY: &str = "ask";
 /// On the right of the offered row: the key that asks.
@@ -60,15 +56,19 @@ pub fn need(text: &str, groups: &[Group]) -> Need {
     if text.chars().count() < MIN_CHARS {
         return Need::No;
     }
-    let items = flat(groups);
-    // Named for what's typed: Return opens it, as it always has.
-    if items.iter().any(|i| i.named > 0) {
+    // Named for what's typed, in the tab that shows: Return opens it. The
+    // start of a page's name while Threads shows is no reason to say nothing.
+    let shown = tab_for(groups, None, false);
+    if picked(groups, None).is_some_and(|i| i.named > 0 && i.kind == shown) {
         return Need::No;
     }
+    let items = flat(groups);
     let q = fold(text);
-    let strong = items
-        .iter()
-        .any(|i| score(&q, &fold(&i.title)).is_some_and(|s| s >= STRONG));
+    let strong = items.iter().any(|i| {
+        let title = fold(&i.title);
+        (i.kind == Kind::Thread && crate::open_anything::has_whole_words(&q, &title))
+            || score(&q, &title).is_some_and(|s| s >= STRONG)
+    });
     let sentence = text.split_whitespace().count() >= 3;
     if !strong && (sentence || items.is_empty()) {
         Need::Auto
@@ -118,8 +118,9 @@ impl Hit {
 pub enum Answer {
     /// Best first; none when nothing fits.
     Hits(Vec<Hit>),
-    /// The experiment is off on this runner, or it has no model to ask
-    /// (`off`): nothing of the librarian's shows.
+    /// The runner has no model to ask, or is from before this or from
+    /// when it was an experiment that was off (`off`): nothing of the
+    /// librarian's shows.
     Off,
 }
 
@@ -180,11 +181,14 @@ pub enum Arrived {
 /// The librarian's side of the box, for the words it was last matched to.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Asking {
-    /// The experiment is off, or the runner said so: nothing ever shows.
+    /// The runner said it can't be asked: nothing ever shows.
     off: bool,
     /// The trimmed words `state` is for.
     text: String,
     state: State,
+    /// The words changed and the box's own matches for them aren't in yet:
+    /// the group still shows what it did, but nothing in it is for them.
+    held: bool,
 }
 
 impl Asking {
@@ -212,17 +216,34 @@ impl Asking {
         matches!(self.state, State::Pausing | State::Looking { .. })
     }
 
-    /// The words changed: the wait is over and the group goes, until the
-    /// box's own matches for the new words are in (`matched`).
+    /// Whether it's looking for the words in the box or has answered: the
+    /// box shows Threads, where its rows are, if nothing better matched. The
+    /// offered row alone isn't worth going there for.
+    pub fn answering(&self) -> bool {
+        !matches!(self.state, State::Quiet | State::Offer)
+    }
+
+    /// The words changed: the wait is over, and an answer on its way is for
+    /// the words before. The group stays as it reads until the box's own
+    /// matches for the new words are in (`matched`), as the box's own rows
+    /// do: taken away meanwhile, it blinked on every letter of a sentence.
     pub fn typed(&mut self) {
         self.text.clear();
-        self.state = State::Quiet;
+        self.held = true;
+    }
+
+    /// Whether the group is still the words' before (`typed`), and
+    /// `matched` has to say what these need before a key is acted on.
+    pub fn held(&self) -> bool {
+        self.held
     }
 
     /// The runner has it off (`Answer::Off`, or it doesn't know the method).
     pub fn turn_off(&mut self) {
         self.off = true;
-        self.typed();
+        self.text.clear();
+        self.state = State::Quiet;
+        self.held = false;
     }
 
     /// The box's own matches for `text` are in. Asked or answered already
@@ -233,7 +254,9 @@ impl Asking {
         if self.off {
             return Start::Nothing;
         }
-        let same = text == self.text;
+        // Held, the state is the words' before, whatever these are.
+        let same = !self.held && text == self.text;
+        self.held = false;
         if same && !matches!(self.state, State::Quiet | State::Offer) {
             return Start::Nothing;
         }
@@ -253,7 +276,7 @@ impl Asking {
     /// The pause after `text` is over: true when it's still what's wanted,
     /// and the question goes now.
     pub fn paused(&mut self, text: &str) -> bool {
-        if self.state != State::Pausing || text.trim() != self.text {
+        if self.held || self.state != State::Pausing || text.trim() != self.text {
             return false;
         }
         self.state = State::Looking { armed: false };
@@ -265,6 +288,8 @@ impl Asking {
     pub fn tab(&mut self) -> Option<Start> {
         match self.state {
             State::Quiet => None,
+            // The row is the words' before: nothing to ask with yet.
+            _ if self.held => Some(Start::Nothing),
             State::Offer | State::Pausing => {
                 self.state = State::Looking { armed: false };
                 Some(Start::Ask)
@@ -282,6 +307,7 @@ impl Asking {
             return None;
         }
         Some(match self.state {
+            _ if self.held => Start::Nothing,
             State::Offer => {
                 self.state = State::Looking { armed: false };
                 Start::Ask
@@ -309,7 +335,7 @@ impl Asking {
         let State::Looking { armed } = self.state else {
             return Arrived::Stale;
         };
-        if text.trim() != self.text {
+        if self.held || text.trim() != self.text {
             return Arrived::Stale;
         }
         match answer {
@@ -353,8 +379,9 @@ impl Asking {
             State::Failed(why) => (Vec::new(), Some(why.clone())),
         };
         Some(Group {
-            title: GROUP,
+            kind: Kind::Ask,
             items,
+            more: false,
             note,
         })
     }
@@ -372,12 +399,15 @@ fn ask_row(title: &str, detail: &str) -> Item {
         named: 0,
         brief: None,
         maybe: false,
+        byline: None,
     }
 }
 
 /// A hit as the box lists it: the thread's own entry (its title, and on the
 /// right what a thread always has there) with the librarian's line under
-/// it. None for a thread the app doesn't have, which is left out.
+/// it. One something else started keeps that symbol (`Item::byline`), as
+/// the heading says whose rows these are. None for a thread the app doesn't
+/// have, which is left out.
 fn found_item(hit: &Hit, catalog: &Catalog) -> Option<Item> {
     let item = catalog.find(&thread_key(&hit.thread_id))?;
     Some(Item {
@@ -405,7 +435,7 @@ pub fn pick_after(before: &[Group], selected: Option<&str>, after: &[Group]) -> 
     }
     after
         .last()
-        .filter(|g| g.title == GROUP)
+        .filter(|g| g.kind == Kind::Ask)
         .and_then(|g| g.items.first())
         .map(|i| i.key.clone())
 }
@@ -489,6 +519,11 @@ mod tests {
         let c = catalog();
         assert_eq!(need_for(&c, "usage"), Need::No, "a page named for it");
         assert_eq!(need_for(&c, "inbox"), Need::No);
+        assert_eq!(
+            need_for(&c, "usag"),
+            Need::Offer,
+            "only the start of a page's, and the box shows a thread"
+        );
         assert_eq!(need_for(&c, "inb"), Need::No, "too short to be anything");
         assert_eq!(
             need_for(&c, "upload sf office"),
@@ -505,6 +540,20 @@ mod tests {
 
     #[test]
     fn hits_that_arent_named_for_it_offer_the_librarian() {
+        let top = thread("top", "New footage", 1);
+        let lower = thread("lower", "Footage upload plan", 10);
+        let both = Catalog::new([&top, &lower], &[], vec![], &[], &Utc::now());
+        assert_eq!(need_for(&both, "footage"), Need::Offer);
+        let long = thread(
+            "l",
+            &format!("Preview the bus, then review the bus {}", "x".repeat(120)),
+            1,
+        );
+        let catalog_with_long_title = Catalog::new([&long], &[], vec![], &[], &Utc::now());
+        assert_eq!(
+            need_for(&catalog_with_long_title, "review the bus"),
+            Need::Offer
+        );
         let c = catalog();
         // Mike's `footage`: two threads have the word, neither starts with it.
         assert_eq!(need_for(&c, "footage"), Need::Offer);
@@ -547,7 +596,7 @@ mod tests {
         );
         let groups = box_for(&c, &a, "footage");
         assert_eq!(
-            groups.iter().map(|g| g.title).collect::<Vec<_>>(),
+            groups.iter().map(|g| g.title()).collect::<Vec<_>>(),
             ["Threads", "Librarian"]
         );
         assert_eq!(lines(&groups[1]), ["Ask the librarian | ⇥"]);
@@ -638,7 +687,7 @@ mod tests {
         );
         let after = box_for(&c, &a, SENTENCE);
         let found = after.last().unwrap();
-        assert_eq!(found.title, GROUP);
+        assert_eq!(found.kind, Kind::Ask);
         assert_eq!(
             found
                 .items
@@ -818,9 +867,8 @@ mod tests {
         let mut a = Asking::new(true);
         a.matched(SENTENCE, &[]);
         a.paused(SENTENCE);
-        // Typing clears the group at once.
+        // Typing drops the question, though its row stays up meanwhile.
         a.typed();
-        assert_eq!(a.group(&c), None);
         let sure = || Ok(Answer::Hits(vec![hit("up", true, None)]));
         assert_eq!(a.answered(SENTENCE, sure(), &c), Arrived::Stale);
         // The rules run again for the new words.
@@ -851,6 +899,78 @@ mod tests {
         // And once answered, the same words matched again keep the answer.
         assert_eq!(a.matched(&longer, &[]), Start::Nothing);
         assert!(matches!(a.state(), State::Found(_)));
+    }
+
+    /// Mike's recording: every letter of a sentence took the Looking row
+    /// away for a frame, and the box said "Nothing by that name" under it.
+    #[test]
+    fn typing_keeps_the_group_until_the_new_words_are_matched() {
+        let c = catalog();
+        let mut a = Asking::new(true);
+        a.matched(SENTENCE, &[]);
+        let looking = a.group(&c);
+        assert_eq!(looking.as_ref().unwrap().items[0].title, LOOKING);
+        // A letter: the row is still there, and still reads Looking.
+        a.typed();
+        assert!(a.held());
+        assert_eq!(a.group(&c), looking);
+        assert!(a.looking());
+        // It isn't for these words, though: the pause before is over, and
+        // Tab and Return on it wait for the matches.
+        assert!(!a.paused(SENTENCE));
+        assert_eq!(a.tab(), Some(Start::Nothing));
+        assert_eq!(
+            a.enter(a.group(&c).unwrap().items.first()),
+            Some(Start::Nothing)
+        );
+        assert_eq!(a.state(), &State::Pausing);
+        // The matches for the new words start the pause again.
+        let longer = format!("{SENTENCE} please");
+        assert_eq!(a.matched(&longer, &[]), Start::Pause);
+        assert!(!a.held());
+        assert_eq!(a.group(&c), looking);
+
+        // An answer stays up the same way, until the new words say
+        // what they need: here a name, so it goes.
+        a.paused(&longer);
+        a.answered(&longer, Ok(Answer::Hits(vec![hit("up", true, None)])), &c);
+        let found = a.group(&c);
+        a.typed();
+        assert_eq!(a.group(&c), found);
+        assert_eq!(a.matched("usage", &c.groups("usage", &[])), Start::Nothing);
+        assert_eq!(a.group(&c), None);
+
+        // A letter typed and taken out again leaves the same words: the
+        // question was dropped with the letter, so it's asked again.
+        let mut a = Asking::new(true);
+        a.matched(SENTENCE, &[]);
+        a.paused(SENTENCE);
+        a.typed();
+        a.typed();
+        assert_eq!(a.matched(SENTENCE, &[]), Start::Pause);
+        assert_eq!(a.state(), &State::Pausing);
+    }
+
+    #[test]
+    fn a_found_thread_something_else_started_keeps_that_mark() {
+        let mine = thread("up", "Upload SF office takes to Bruce", 3);
+        let mut daily = thread("liz", "Databased: new footage from Liz", 60);
+        daily.started_by = Some(json!({ "kind": "schedule", "label": "Schedule" }));
+        let c = Catalog::new([&mine, &daily], &[], pages(), &[], &Utc::now());
+        let mut a = Asking::new(true);
+        a.matched(SENTENCE, &[]);
+        a.paused(SENTENCE);
+        let hits = vec![hit("up", true, None), hit("liz", false, None)];
+        a.answered(SENTENCE, Ok(Answer::Hits(hits)), &c);
+        let group = a.group(&c).unwrap();
+        // His own keeps the librarian's sparkle; the schedule's has its clock.
+        assert_eq!(group.items[0].byline, None);
+        assert_eq!(group.items[0].symbol, "sparkle");
+        let by = group.items[1].byline.as_ref().unwrap();
+        assert_eq!(
+            (by.symbol.as_str(), by.tip.as_str()),
+            ("clock", "Started by Schedule")
+        );
     }
 
     #[test]

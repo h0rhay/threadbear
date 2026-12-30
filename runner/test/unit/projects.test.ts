@@ -2,11 +2,16 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { z } from 'zod';
 import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
+import { patiently } from '../helpers/patience.ts';
+import { pluginsFor } from '../helpers/plugins.ts';
 import { checkSummary } from '../helpers/protocol-check.ts';
+import { engineProblem, PluginEngine } from '../../src/plugin-engine.ts';
+import { PLUGIN_NAMESPACE } from '../../src/plugin-ui.ts';
 import { Projects, drainProjectMethods, projectMethods, applyNoteEdits, BRIEF_MAX, NOTES_LONG, type ProjectHost } from '../../src/projects.ts';
 import { projectRouter, type PrimaryLink } from '../../src/handover.ts';
-import { Librarian, librarianMethods, saysNoFit, disclaims, mainCheckout, PICK_CHECKS_PER_LOOK, WAKE_RETRIES, WAKE_HAPPENED_SYSTEM, WAKE_TALK_SYSTEM, WAIT_MET_SYSTEM, SETTLE_MS, CATCH_UP_MS, CATCH_UP_MIN_CHARS, FIRST_MESSAGE_MS, SWEEP_MS, KEYWORDS_SYSTEM, QUESTIONS_SYSTEM, type LibrarianTasks } from '../../src/librarian.ts';
+import { Librarian, librarianMethods, saysNoFit, disclaims, mainCheckout, PICK_CHECKS_PER_LOOK, WAKE_RETRIES, WAKE_HAPPENED_SYSTEM, WAKE_TALK_SYSTEM, WAIT_MET_SYSTEM, SETTLE_MS, CATCH_UP_MS, CATCH_UP_MIN_CHARS, FIRST_MESSAGE_MS, SWEEP_MS, KEYWORDS_SYSTEM, QUESTIONS_SYSTEM, TASKS_FIRST_MS, TASKS_SWEEP_MS, STALE_MS, type LibrarianTasks } from '../../src/librarian.ts';
 import { ProjectTaskStore } from '../../src/project-tasks-store.ts';
 import { buildThreadbearTools } from '../../src/threadbear-mcp.ts';
 import { PROJECT_STEP_NUDGE } from '../../src/needs.ts';
@@ -512,9 +517,10 @@ test('the brief stays short however many projects there are', () => {
   assert.equal((brief.match(/^## /gm) ?? []).length, 4);
 });
 
-test("a thread in a project gets its folders' patches, and their actions run in that folder", async () => {
+test("a thread in a project gets the plugins that work in its folders, and their buttons run there", { skip: process.platform === 'win32' }, async () => {
   const { h, repo, projects, create } = setup();
-  const app = repo('dev/app', { '.threadbear/patches/tools.ts': `export default { actions: [{ title: "Where", run: "pwd" }] };` });
+  const app = repo('dev/app', { 'tools.md': '' });
+  const id = pluginsFor(h).turnOn('tools', { contributions: [{ id: 'where', kind: 'button', title: 'Where', run: ['pwd'], where: { files: ['tools.md'] } }] });
   const { thread } = create();
   await tick();
   await h.runner.patchesIdle();
@@ -526,35 +532,38 @@ test("a thread in a project gets its folders' patches, and their actions run in 
   await h.runner.patchesIdle();
   const s = h.runner.get(thread.id);
   assert.deepEqual(checkSummary(s), []);
-  assert.deepEqual(s.actions?.map((a) => [a.id, a.folder]), [['tools.where', app]]);
-  const r = await h.runner.runAction(thread.id, 'tools.where');
+  assert.deepEqual(s.actions?.map((a) => [a.id, a.folder]), [[`plugin.${id}.where`, app]]);
+  const r = await h.runner.runAction(thread.id, `plugin.${id}.where`);
   assert.equal(r.ok, true);
   const run = h.events(thread.id).find((e) => e.type === 'action.run');
   assert.equal(run.text.trim(), fs.realpathSync(app));
 });
 
-test("a patch's when sees the thread's projects and title: joining a project with no folders, or a rename, reads it again", async () => {
-  const { h, misc, projects, create } = setup();
-  fs.mkdirSync(path.join(misc, '.threadbear/patches'), { recursive: true });
-  fs.writeFileSync(path.join(misc, '.threadbear/patches/at.ts'), `export default { panels: [
-    { title: "AT runs", url: "http://127.0.0.1:1/", when: ({ thread }) => thread.projects.some((p) => p.title === "Acceptance testing") },
-    { title: "Draft", url: "http://127.0.0.1:2/", when: ({ thread }) => thread.title.startsWith("Draft") },
-  ] };`);
+test("a plugin told the thread's title and projects: joining a project with no folders, or a rename, reads it again", { skip: process.platform === 'win32' || engineProblem() }, async (t) => {
+  const { h, projects, create } = setup();
+  const engine = new PluginEngine();
+  t.after(() => engine.stop());
+  const button = (id: string, title: string) => ({ id, kind: 'button', title, prompt: title, read: { script: `${PLUGIN_NAMESPACE}/at.js` }, needs: ['button.read'] });
+  pluginsFor(h, engine).turnOn('at', { reach: { thread: ['title', 'projects'] }, contributions: [button('at', 'AT runs'), button('draft', 'Draft')] }, {
+    'at.js': `export async function read({ panel, thread }) { return { show: panel === 'at' ? thread.projects.includes('Acceptance testing') : thread.title.startsWith('Draft') }; }`,
+  });
   const { thread } = create();
-  await tick();
-  await h.runner.patchesIdle();
-  const panels = () => (h.runner.get(thread.id).panels ?? []).map((p) => p.title).filter((t) => t === 'AT runs' || t === 'Draft');
-  assert.deepEqual(panels(), []);
+  const buttons = () => (h.runner.get(thread.id).actions ?? []).map((a) => a.title);
+  const settle = async () => {
+    for (let i = 0; i < 40; i++) {
+      buttons();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      await h.runner.patchesIdle();
+    }
+  };
+  await settle();
+  assert.deepEqual(buttons(), []);
   projects.create({ title: 'Acceptance testing', threadIds: [thread.id], by: 'mike' });
-  h.runner.get(thread.id);
-  await tick(6);
-  await h.runner.patchesIdle();
-  assert.deepEqual(panels(), ['AT runs']);
+  await patiently(() => buttons().includes('AT runs'));
+  assert.deepEqual(buttons(), ['AT runs']);
   h.runner.update({ threadId: thread.id, title: 'Draft notes' });
-  h.runner.get(thread.id);
-  await tick(6);
-  await h.runner.patchesIdle();
-  assert.deepEqual(panels(), ['AT runs', 'Draft']);
+  await patiently(() => buttons().length === 2);
+  assert.deepEqual(buttons(), ['AT runs', 'Draft']);
 });
 
 // ----------------------------------------------------------- the librarian
@@ -765,6 +774,54 @@ test('the librarian waits without a pool, skips private folders, can be paused, 
 
 // ---------------------------------------------------------- agent tools
 
+// Project coordinators were removed on 16 Dec 2026. A session resumed from
+// before keeps the tool definitions it loaded and still sends `coordinator`.
+test('agent tools: a coordinator argument from an older session is taken, ignored and said so', async () => {
+  const { h, repo, projects, create } = setup();
+  const { thread } = create();
+  const text = (said: unknown) => {
+    const r = said as { content: { text: string }[]; isError?: boolean };
+    return { text: r.content.map((c) => c.text).join(''), error: Boolean(r.isError) };
+  };
+  const gone = /Project coordinators were removed from Threadbear, so the coordinator argument was ignored and nothing was started\./;
+  const claude = buildThreadbearTools(h.runner, thread.id, Date.now, undefined, projects);
+  const call = async (name: string, args: Record<string, unknown>) => text(await claude.find((x) => x.name === name)!.handler(args as never, {} as never));
+  for (const name of ['create_project', 'update_project']) {
+    const t = claude.find((x) => x.name === name)!;
+    assert.doesNotMatch(`${t.description} ${JSON.stringify(z.toJSONSchema(t.inputSchema as never))}`, /coordinator/i, `${name} no longer offers it`);
+  }
+  const made = await call('create_project', { title: 'App', folders: [repo('dev/app')], coordinator: { charter: 'Keep it moving' } });
+  assert.equal(made.error, false, made.text);
+  assert.match(made.text, /^Made the project "App"/);
+  assert.match(made.text, gone);
+  const p = projects.list()[0];
+  const both = await call('update_project', { project: p.id, state: 'Half done', coordinator: { start: true } });
+  assert.match(both.text, /^Updated "App"/);
+  assert.match(both.text, gone);
+  assert.equal(projects.get(p.id).project.state, 'Half done');
+  const only = await call('update_project', { project: p.id, coordinator: { pause: true } });
+  assert.equal(only.error, false);
+  assert.match(only.text, gone);
+  assert.match(only.text, /Nothing changed\.$/);
+  // Without it, nothing is said, and a bad argument is still refused.
+  assert.doesNotMatch((await call('update_project', { project: p.id, state: 'Done' })).text, /coordinator/i);
+  assert.equal((await call('update_project', { project: p.id, state: 7, coordinator: {} })).error, true);
+
+  // Codex and ACP check the call against the schema themselves, which drops
+  // the argument, so the handler is picked from the call as it came.
+  const codex = buildThreadbearTools(h.runner, thread.id, Date.now, undefined, projects, undefined, { provider: 'codex' }) as unknown as { name: string; inputSchema: z.ZodRawShape; handler: (a: unknown, e: unknown) => Promise<{ content: { text: string }[]; isError?: boolean }>; formFor?: (a: unknown) => { inputSchema: z.ZodRawShape; handler: (a: unknown, e: unknown) => Promise<{ content: { text: string }[]; isError?: boolean }> } }[];
+  const update = codex.find((x) => x.name === 'update_project')!;
+  const raw = { project: p.id, state: 'Shipped', coordinator: { start: true } };
+  const form = update.formFor!(raw);
+  const parsed = z.object(form.inputSchema).parse(raw);
+  assert.equal('coordinator' in parsed, false);
+  const told = text(await form.handler(parsed, {}));
+  assert.match(told.text, /^Updated "App"/);
+  assert.match(told.text, gone);
+  assert.equal(projects.get(p.id).project.state, 'Shipped');
+  assert.equal(update.formFor!({ project: p.id, state: 'x' }), update, 'an ordinary call is the tool as it is');
+});
+
 test('agent tools: make, read, update, join and leave projects', async () => {
   const { h, repo, projects, create } = setup();
   const app = repo('dev/app');
@@ -888,7 +945,7 @@ test("end_turn: a Done card in a project still going is told once of the project
   s = h.adapter.sessions.filter((x) => x.opts.threadId === thread.id).at(-1)!;
   s.init();
   s.text('m3', 'Which of these should I build?');
-  r = await endTurn({ needs: 'you', asks: [{ question: 'Neon suggested three bigger changes. Which should I build?', options: [{ label: 'Download all' }, { label: 'None' }] }, { question: "Send the site to Peter's list now?", options: [{ label: 'Send it' }, { label: 'Wait' }] }] });
+  r = await endTurn({ needs: 'you', asks: [{ question: 'Neon suggested three bigger changes. Which should I build?', options: [{ label: 'Download all', does: 'Add a batch download' }, { label: 'None', does: 'Leave the site as is' }] }, { question: "Send the site to Peter's list now?", options: [{ label: 'Send it', does: 'Email the list' }, { label: 'Wait', does: 'Leave the draft unsent' }] }] });
   assert.equal(r.error, false, r.text);
   s.text('m4', 'Asked.');
   s.result('completed');
@@ -976,8 +1033,8 @@ function projectStepThread(schedules?: Parameters<typeof buildThreadbearTools>[3
     s.out({ kind: 'event', event: { type: 'tool.result', itemId, ok: !r.isError, text, truncated: false, images: [] } });
     return { text, error: Boolean(r.isError) };
   };
-  const nextTurn = (text: string) => {
-    s.result('completed');
+  const nextTurn = (text: string, ended: 'completed' | 'interrupted' = 'completed') => {
+    s.result(ended);
     h.runner.send(thread.id, text);
     s = h.adapter.sessions.filter((x) => x.opts.threadId === thread.id).at(-1)!;
     s.init();
@@ -995,6 +1052,7 @@ function projectStepThread(schedules?: Parameters<typeof buildThreadbearTools>[3
       return s;
     },
     nextTurn,
+    joinAnother: () => tool('create_project').handler({ title: 'Shop', state: 'Next: take payments.' } as never, {} as never),
   };
 }
 
@@ -1034,6 +1092,65 @@ test('end_turn: no project-step note while a background job or sub-agent of its 
   t.nextTurn('reviewed');
   r = await t.endTurn({ needs: 'nothing' });
   assert.ok(r.text.startsWith(PROJECT_STEP_NUDGE), r.text);
+});
+
+// 22 Dec 2026: with nothing left unanswered the note only repeated itself,
+// and agents sent the same card straight back 9 times in 10.
+test('end_turn: the project-step note comes once while nothing is left unanswered, and again when something is', async () => {
+  const t = projectStepThread();
+  await t.start();
+  let r = await t.endTurn({ needs: 'nothing' });
+  assert.ok(r.text.startsWith(PROJECT_STEP_NUDGE), r.text);
+  // Stopped before it sent the card again: it judged nothing, so it's told anew.
+  t.nextTurn('actually, do this first', 'interrupted');
+  r = await t.endTurn({ needs: 'nothing' });
+  assert.ok(r.text.startsWith(PROJECT_STEP_NUDGE), r.text);
+  assert.equal((await t.endTurn({ needs: 'nothing' })).error, false);
+  t.nextTurn('and the tests?');
+  r = await t.endTurn({ needs: 'nothing' });
+  assert.equal(r.error, false, r.text);
+  // This card offers something, and Mike writes about something else.
+  t.nextTurn('what else is there?');
+  r = await t.endTurn({ needs: 'nothing', next: ['Load the rest of the photos'] });
+  assert.equal(r.error, false, r.text);
+  t.nextTurn('change the title first');
+  r = await t.endTurn({ needs: 'nothing' });
+  assert.ok(r.text.startsWith(PROJECT_STEP_NUDGE), r.text);
+  assert.match(r.text, /"Load the rest of the photos"/);
+});
+
+test('list_projects finds by words, and leaves out where each is up to when there are many', async () => {
+  const { h, projects, create } = setup();
+  const { thread } = create();
+  const list = buildThreadbearTools(h.runner, thread.id, Date.now, undefined, projects).find((x) => x.name === 'list_projects')!;
+  const say = async (args: Record<string, unknown>) => ((await list.handler(args as never, {} as never)) as { content: { text: string }[] }).content[0].text;
+  for (let i = 0; i < 13; i++) projects.create({ title: `Garden ${i}`, folders: [], goals: i === 7 ? 'Tomatoes in pots' : '', state: `Up to bed ${i}`, by: 'agent' });
+  const all = await say({});
+  assert.equal(all.split('\n').length, 14);
+  assert.doesNotMatch(all, /Up to bed/);
+  assert.match(all, /query narrows this/);
+  const found = await say({ query: 'TOMATOES garden' });
+  assert.match(found, /^\S+ "Garden 7" · 0 threads · state: Up to bed 7$/);
+  assert.match(await say({ query: 'submarine' }), /No project has all of those words, of 13/);
+});
+
+test('end_turn: a project-step note acted on is not repeated, but one about another project is given', async () => {
+  const t = projectStepThread();
+  await t.start();
+  let r = await t.endTurn({ needs: 'nothing' });
+  assert.ok(r.text.startsWith(PROJECT_STEP_NUDGE), r.text);
+  // It asks instead, and Mike answers, so nothing is left open.
+  r = await t.endTurn({ needs: 'you', asks: [{ question: 'Deploy the site now?', options: [{ label: 'Deploy', does: 'Puts it live' }, { label: 'Wait', does: 'Leaves it' }] }] });
+  assert.equal(r.error, false, r.text);
+  t.nextTurn('Deploy the site now? Deploy');
+  assert.equal((await t.endTurn({ needs: 'nothing' })).error, false);
+  t.nextTurn('thanks');
+  assert.equal((await t.endTurn({ needs: 'nothing' })).error, false);
+  await t.joinAnother();
+  t.nextTurn('and for the shop?');
+  r = await t.endTurn({ needs: 'nothing' });
+  assert.ok(r.text.startsWith(PROJECT_STEP_NUDGE), r.text);
+  assert.match(r.text, /"Shop"/);
 });
 
 // The primary's side of a handover in these tests: projects with no
@@ -2241,8 +2358,11 @@ test('update_project says how to make room when the notes are full', async () =>
 // keeps the old ones on disk and says so in what it did; it leaves short
 // notes alone, notes it couldn't shorten, and notes that changed while
 // the model was writing.
+// A tidy's answer as the model is asked for it: the three sections, bullets under each.
+const tidied = (bullet: string) => `## Decisions\n- ${bullet.repeat(20).trim()}\n\n## Facts and gotchas\n- ${bullet.repeat(20).trim()}\n\n## Open\n- ${bullet.repeat(10).trim()}`;
+
 test('the librarian tidies long project notes and keeps the old ones', async () => {
-  let answer = '```markdown\n## Decisions\n- ' + 'Keep pools provider-agnostic. '.repeat(10) + '\n```';
+  let answer = '```markdown\n' + tidied('Keep pools provider-agnostic. ') + '\n```';
   let during: (() => void) | undefined;
   const { h, projects, librarian, asked } = setup({
     models: (p) => {
@@ -2266,7 +2386,7 @@ test('the librarian tidies long project notes and keeps the old ones', async () 
   assert.equal(fs.readFileSync(path.join(dir, kept[0]), 'utf8'), before);
   const entry = librarian.status().recent[0];
   assert.deepEqual([entry.threadId, entry.reason, entry.outcome, entry.projectIds], ['', 'notes', 'updated', [long.id]]);
-  assert.match(entry.text, /^Tidied Long's notes, [\d,]+ to \d+ characters$/);
+  assert.match(entry.text, /^Tidied Long's notes, [\d,]+ to [\d,]+ characters$/);
 
   // An answer that's no shorter is dropped, and the same notes aren't sent again.
   projects.update(long.id, { notes: before });
@@ -2278,10 +2398,69 @@ test('the librarian tidies long project notes and keeps the old ones', async () 
 
   // A note added while the model was writing wins; the tidy waits for next time.
   projects.update(long.id, { notes: before + ' One more.' });
-  answer = '## Open\n- ' + 'A thing still owed. '.repeat(15);
+  answer = tidied('A thing still owed. ');
   during = () => projects.appendNote(long.id, 'Added mid-tidy.');
   await librarian.keepNotes();
   assert.match(projects.record(long.id)!.notes, /Added mid-tidy\.$/);
+});
+
+// A tidy's answer replaces the notes only when it is the notes. On 11 Dec
+// 2026 a model answered with an apology instead, and its 493 characters
+// passed as short enough and replaced a project's 12,397 characters of
+// notes: the only check then was the answer's length.
+test("the librarian leaves the notes alone when a tidy's answer isn't the notes", async () => {
+  const refusal = "I can't reproduce that response, so I'm not sending a rewritten version of the notes. The reminder says the earlier output was stopped by a safety classifier. Nothing in the notes or the project summary you sent me should have triggered that, and I'm not able to tell from here what did.\n\nIf you'd like the tidy-up, tell me which part you want and I'll redo it. I can also work from a smaller section, such as just the Decisions list or just the Open items, to make the output easier to check.";
+  assert.equal(refusal.length, 493);
+  let answer = refusal;
+  const said: { msg: string; why: unknown }[] = [];
+  const log: Logger = { ...nullLogger, info: (msg, extra) => void said.push({ msg, why: extra?.why }) };
+  const { h, projects, librarian, asked } = setup({ log, models: (p) => ({ ok: true, value: p.system?.startsWith('You tidy') ? answer : '{}', model: 'haiku' }) });
+  const notes = `## Decisions\n${'- Recordings stay on the phone until Mike says upload.\n'.repeat(120)}\n## Facts and gotchas\n${'- The pendant drops BLE when the case closes.\n'.repeat(120)}\n## Open\n- Battery test owed.`;
+  assert.ok(notes.length > NOTES_LONG);
+  const p = projects.create({ title: 'Pendant', by: 'mike', notes });
+  const tidyCalls = () => asked.filter((x) => x.system?.startsWith('You tidy')).length;
+  const left = (what: string, as: string, why: string) => {
+    assert.ok(projects.record(p.id)!.notes === as, `${what}: the notes are as they were`);
+    assert.equal(fs.existsSync(path.join(h.home, 'project-notes')), false, `${what}: nothing was replaced, so nothing is kept`);
+    assert.equal(librarian.status().recent.some((e) => e.reason === 'notes'), false, `${what}: it doesn't say it tidied them`);
+    assert.deepEqual(said.at(-1), { msg: 'librarian could not shorten notes', why }, what);
+  };
+
+  await librarian.keepNotes();
+  assert.equal(tidyCalls(), 1);
+  left('the apology of 11 Dec', notes, 'too short');
+
+  // Other answers that aren't the notes. The same notes aren't sent twice,
+  // so each goes with a note added first.
+  const tries: [what: string, answer: string, why: string][] = [
+    ['an empty answer', '', 'too short'],
+    ['three sections with next to nothing in them', '## Decisions\n- None.\n\n## Facts and gotchas\n- None.\n\n## Open\n- None.', 'too short'],
+    ['an apology long enough to pass for notes', `${refusal}\n\n`.repeat(3), 'not its three sections'],
+    ['the apology under one heading', `## Decisions\n\n${refusal}\n\n`.repeat(3), 'not its three sections'],
+    ['notes that lost a section', `## Decisions\n- ${'Keep it on the phone. '.repeat(30)}\n\n## Open\n- ${'Battery test owed. '.repeat(30)}`, 'not its three sections'],
+    ['words before the notes', `Here are the tidied notes:\n\n${tidied('Keep it on the phone. ')}`, 'not its three sections'],
+    ['the three headings with prose under them', `## Decisions\n${refusal}\n\n## Facts and gotchas\n${refusal}\n\n## Open\n${refusal}`, 'not a list'],
+  ];
+  let now = notes;
+  for (const [i, [what, value, why]] of tries.entries()) {
+    projects.appendNote(p.id, `Try ${i}.`);
+    now = projects.record(p.id)!.notes;
+    answer = value;
+    await librarian.keepNotes();
+    assert.equal(tidyCalls(), i + 2, what);
+    left(what, now, why);
+  }
+
+  // The notes it was asked for do replace them, and the old ones are kept.
+  projects.appendNote(p.id, 'One more.');
+  now = projects.record(p.id)!.notes;
+  answer = tidied('Keep it on the phone. ');
+  await librarian.keepNotes();
+  assert.equal(projects.record(p.id)!.notes, answer);
+  const dir = path.join(h.home, 'project-notes');
+  const kept = fs.readdirSync(dir);
+  assert.equal(kept.length, 1);
+  assert.equal(fs.readFileSync(path.join(dir, kept[0]), 'utf8'), now);
 });
 
 // ------------------------------------------------------- parts, retired
@@ -2368,6 +2547,30 @@ test('retired Notion boards: a saved notion is dropped on load, and projects.upd
   assert.equal('notion' in projects.record('p_board')!, false);
 });
 
+// With the Tasks page on, tasks aren't questions and the top level of the
+// list is the user's (docs/protocol/task-workspace.md, "Who adds what").
+test('with Tasks on, the librarian adds no questions but still ticks off an open one', async () => {
+  let answer: unknown = {};
+  let store!: ProjectTaskStore;
+  const s = setup({
+    models: () => reply(answer),
+    tasks: (projects, home) => (store = new ProjectTaskStore({ home, clock: new FakeClock(), log: nullLogger, on: () => true, workspace: () => true, publish: () => {}, source: () => undefined, projectExists: (id) => Boolean(projects.find(id)) })),
+  });
+  const { h, repo, create, finish, projects } = s;
+  const app = repo('dev/app');
+  const p = projects.create({ title: 'App', folders: [app], by: 'mike' });
+  const { thread } = create('Where should the app go next?');
+  answer = { projects: [p.id], reasons: { [p.id]: 'Plans the app' } };
+  h.clock.advance(FIRST_MESSAGE_MS);
+  await tick(8);
+  const open = store.create({ projectId: p.id, title: 'Ship on Android?', type: 'question', by: 'librarian' });
+  answer = { projects: [p.id], reasons: { [p.id]: 'Plans the app' }, questions: { [p.id]: [{ title: 'Charge for the app?' }] }, solved: { [open.id]: 'Yes, after iPhone' } };
+  await finish(thread.id, [path.join(app, 'plan.md')]);
+  h.clock.advance(SETTLE_MS);
+  await tick(8);
+  assert.deepEqual(store.list({ projectId: p.id, all: true }).map((q) => [q.title, q.state]), [['Ship on Android?', 'done']]);
+});
+
 test('with project tasks on, the librarian adds open questions and ticks them off with the user\'s answer', async () => {
   let answer: unknown = {};
   let store!: ProjectTaskStore;
@@ -2449,6 +2652,117 @@ test('with project tasks on, the librarian adds open questions and ticks them of
   assert.equal(store.list({ projectId: p.id }).some((q) => q.title === 'Drop patches?'), false);
   assert.equal(store.get(qs[2].id)?.state, 'done');
   assert.equal(store.get(qs[2].id)?.answer, 'Skip third');
+});
+
+// 5 to 11 Dec 2026: dated trip tasks and week-old questions sat open with
+// nobody closing them. Once a day the librarian puts a project's stale ones
+// to the model and closes those it says are settled, noting why.
+test('the librarian closes stale project tasks the model says are settled, and leaves the rest', async () => {
+  const tasksClock = new FakeClock();
+  let store!: ProjectTaskStore;
+  const prompts: GenerateParams[] = [];
+  let close: Record<string, unknown> = {};
+  const s = setup({
+    models: (p) => {
+      if (!p.prompt.includes('nobody has changed lately')) return reply({});
+      prompts.push(p);
+      return reply({ close });
+    },
+    tasks: (projects, home) => (store = new ProjectTaskStore({ home, clock: tasksClock, log: nullLogger, on: () => true, publish: () => {}, source: () => undefined, projectExists: (id) => Boolean(projects.find(id)) })),
+  });
+  const { h, projects } = s;
+  const p = projects.create({ title: 'Trip', goals: 'Film the videos', state: 'Back home, footage copied', by: 'mike' });
+  const flown = store.create({ projectId: p.id, title: 'Before you fly: packing', by: 'agent' });
+  const film = store.create({ projectId: p.id, title: 'Film the videos', by: 'agent' });
+  const q = store.create({ projectId: p.id, title: 'Which camera?', type: 'question', by: 'librarian' });
+  const dated = store.create({ projectId: p.id, title: 'Book the bus', due: '2026-10-27', by: 'agent' });
+  // Nothing is stale yet: no call.
+  h.clock.advance(TASKS_FIRST_MS);
+  await tick(6);
+  assert.equal(prompts.length, 0);
+  // A date with no hour includes that whole day in the runner's time zone.
+  const eligibleAt = new Date(2026, 9, 28, 0).getTime() + 12 * 3600_000;
+  h.clock.advance(eligibleAt - h.clock.now() - 1);
+  await tick(6);
+  await s.librarian.keepTasks();
+  assert.equal(prompts.length, 0);
+  h.clock.advance(1);
+  await s.librarian.keepTasks();
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0].prompt, /Book the bus/);
+  assert.doesNotMatch(prompts[0].prompt, /\): Film the videos/);
+  // A week on, all four; it closes the task and answers the question, leaves
+  // one, and a verdict for an id it wasn't shown or without a why is ignored.
+  // One changed meanwhile isn't touched.
+  h.clock.advance(STALE_MS);
+  await tick(6);
+  tasksClock.advance(1000);
+  close = { [flown.id]: { state: 'dropped', why: 'the trip is over' }, [q.id]: { state: 'done', why: 'Used the office Elgato' }, [film.id]: { state: 'done' }, [dated.id]: { state: 'done', why: 'Already booked' }, t_unknown: { state: 'done', why: 'x' } };
+  const real = s.librarian.keepTasks();
+  store.update(dated.id, { title: 'Book the bus home' });
+  await real;
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1].prompt, /Today: \d{4}-\d\d-\d\d\nProject "Trip"\nGoals: Film the videos\nState: Back home/);
+  assert.equal(store.get(flown.id)!.state, 'dropped');
+  assert.match(store.get(flown.id)!.details!, /Closed by the librarian on \d{4}-\d\d-\d\d: the trip is over/);
+  assert.equal(store.get(q.id)!.state, 'done');
+  assert.equal(store.get(q.id)!.answer, 'Used the office Elgato');
+  assert.equal(store.get(film.id)!.state, 'todo');
+  assert.equal(store.get(dated.id)!.state, 'todo');
+  const entry = s.librarian.status().recent[0];
+  assert.equal(entry.reason, 'tasks');
+  assert.deepEqual(entry.projectIds, [p.id]);
+  assert.match(entry.text, /Closed 2 old tasks in Trip: "Before you fly: packing" \(the trip is over\)/);
+  // The one it left isn't asked about again the next day, unless it changes.
+  close = {};
+  h.clock.advance(TASKS_SWEEP_MS);
+  await s.librarian.keepTasks();
+  assert.equal(prompts.length, 3);
+  assert.doesNotMatch(prompts[2].prompt, /\): Film the videos/);
+  assert.match(prompts[2].prompt, /Book the bus home/);
+  s.librarian.stop();
+  const again = new Librarian({ host: h.runner, projects, models: { generate: async (p) => { prompts.push(p); return reply({}); } }, tasks: store, clock: h.clock, log: nullLogger, home: h.home });
+  again.start();
+  await again.keepTasks();
+  assert.equal(prompts.length, 3, 'a runner update keeps the seven-day cooldown');
+  again.stop();
+});
+
+test('stale task cleanup retries a malformed response and preserves full details', async () => {
+  let store!: ProjectTaskStore;
+  let close: unknown = null;
+  const { projects, librarian } = setup({
+    models: () => reply({ close }),
+    tasks: (projects, home) => (store = new ProjectTaskStore({ home, clock: new FakeClock(), log: nullLogger, on: () => true, publish: () => {}, source: () => undefined, projectExists: (id) => Boolean(projects.find(id)) })),
+  });
+  const projectId = projects.create({ title: 'Trip', by: 'mike' }).id;
+  const details = 'x'.repeat(2000);
+  const t = store.create({ projectId, title: 'Book tickets', details, by: 'agent', due: '2026-10-20' });
+  await librarian.keepTasks();
+  assert.equal(store.get(t.id)?.state, 'todo');
+  close = { [t.id]: { state: 'done', why: 'Tickets purchased' } };
+  await librarian.keepTasks();
+  assert.equal(store.get(t.id)?.state, 'done');
+  assert.equal(store.get(t.id)?.details, details);
+  assert.match(store.get(t.id)?.answer ?? '', /Tickets purchased/);
+  librarian.stop();
+});
+
+test('stale task cleanup leaves new subtasks alone even if they appeared during the look', async () => {
+  let store!: ProjectTaskStore;
+  let parentId = '';
+  const { projects, librarian } = setup({
+    models: () => reply({ close: { [parentId]: { state: 'dropped', why: 'Superseded' } } }),
+    tasks: (projects, home) => (store = new ProjectTaskStore({ home, clock: new FakeClock(), log: nullLogger, on: () => true, publish: () => {}, source: () => undefined, projectExists: (id) => Boolean(projects.find(id)) })),
+  });
+  const projectId = projects.create({ title: 'Trip', by: 'mike' }).id;
+  parentId = store.create({ projectId, title: 'Travel', by: 'agent', due: '2026-10-20' }).id;
+  const look = librarian.keepTasks();
+  const child = store.create({ projectId, title: 'Claim the refund', parentId, by: 'you' });
+  await look;
+  assert.equal(store.get(child.id)?.state, 'todo');
+  assert.equal(store.get(parentId)?.state, 'todo');
+  librarian.stop();
 });
 
 // Daybreak finding 219 (Codex's review of the fix): the librarian's state
@@ -2600,4 +2914,205 @@ test('a folder change allowed for one folder takes only that folder into the bri
   projects.update(p.id, { folders: [e, a], ceiling: 'full', foldersAdded: [a], foldersRemoved: [] });
   assert.deepEqual(projects.briefAt(p.id, 'full')?.folders, [a]);
   assert.equal(projects.record(p.id)?.briefCeiling, 'auto');
+});
+
+test('workspace librarian links only an open task shown for this project, once, with its reason', async () => {
+  let answer: unknown = {};
+  let store!: ProjectTaskStore;
+  const s = setup({
+    models: () => reply(answer),
+    tasks: (projects, home) =>
+      (store = new ProjectTaskStore({
+        home,
+        clock: new FakeClock(),
+        log: nullLogger,
+        on: () => true,
+        workspace: () => true,
+        publish: () => {},
+        source: () => undefined,
+        projectExists: (id) => Boolean(projects.find(id)),
+      })),
+  });
+  const { h, repo, create, finish, projects } = s;
+  const app = repo('dev/app');
+  const p = projects.create({ title: 'App', folders: [app], by: 'mike' });
+  const other = projects.create({ title: 'Other', by: 'mike' });
+  const t = store.create({ projectId: p.id, title: 'Restore saved drafts', by: 'you' });
+  const alien = store.create({ projectId: other.id, title: 'Also restore drafts', by: 'you' });
+  const { thread } = create('Fix saved drafts');
+  const pick = { projects: [p.id], reasons: { [p.id]: 'Fixes saved drafts' } };
+  answer = pick;
+  h.clock.advance(FIRST_MESSAGE_MS);
+  await tick(8);
+  answer = {
+    ...pick,
+    taskLinks: [
+      { id: t.id, reason: 'Reproduced on the phone' },
+      { id: t.id, reason: 'Again' },
+      { id: alien.id, reason: 'Wrong' },
+    ],
+  };
+  await finish(thread.id, [path.join(app, 'storage.ts')]);
+  h.clock.advance(SETTLE_MS);
+  await tick(8);
+  assert.deepEqual(store.get(t.id)?.threadIds, [thread.id]);
+  assert.equal(store.get(t.id)?.state, 'todo');
+  assert.deepEqual(store.get(alien.id)?.threadIds, []);
+  const events = await store.activity({ threadId: thread.id });
+  assert.deepEqual(
+    events.items.map((i) => i.kind),
+    ['updated', 'comment'],
+  );
+  assert.ok(events.items.every((i) => i.by === 'librarian'));
+});
+
+
+test('Tasks keeps ideas saved for later out of stale cleanup and attributes other closures', async () => {
+  let store!: ProjectTaskStore;
+  const prompts: string[] = [];
+  let close: Record<string, unknown> = {};
+  const s = setup({
+    models: (p) => {
+      if (!p.prompt.includes('nobody has changed lately')) return reply({});
+      prompts.push(p.prompt);
+      return reply({ close });
+    },
+    tasks: (projects, home) => (store = new ProjectTaskStore({
+      home, clock: new FakeClock(), log: nullLogger, on: () => true, workspace: () => true,
+      publish: () => {}, source: () => undefined, projectExists: (id) => Boolean(projects.find(id)),
+    })),
+  });
+  const p = s.projects.create({ title: 'Trip', by: 'mike' });
+  const saved = store.create({ projectId: p.id, list: 'Backlog', title: 'Try kayaking', by: 'you' });
+  const next = store.create({ projectId: p.id, list: 'Up next', title: 'Pack shoes', by: 'you' });
+  const top = store.create({ projectId: p.id, state: 'doing', title: 'Plan the route', by: 'agent' });
+  // What's left for stale cleanup: subtasks the librarian or old agents added.
+  const holder = store.create({ projectId: p.id, state: 'done', title: 'Trip admin', by: 'you' });
+  const old = store.create({ projectId: p.id, parentId: holder.id, state: 'doing', title: 'Book a room', by: 'librarian' });
+  // His own task is his to close, however long it sits and whatever list.
+  const own = store.create({ projectId: p.id, state: 'doing', title: 'Renew passport', by: 'you' });
+  close = Object.fromEntries([saved, next, old, own, top].map((t) => [t.id, { state: 'done', why: 'Room is booked' }]));
+  s.h.clock.advance(STALE_MS + TASKS_FIRST_MS);
+  await tick(8);
+  await s.librarian.keepTasks();
+  assert.match(prompts.join(' '), /Book a room/);
+  assert.doesNotMatch(prompts.join(' '), /Try kayaking|Pack shoes|Renew passport|Plan the route/);
+  assert.equal(store.get(top.id)?.state, 'doing');
+  assert.equal(store.get(own.id)?.state, 'doing');
+  assert.equal(store.get(saved.id)?.state, 'todo');
+  assert.equal(store.get(next.id)?.state, 'todo');
+  assert.equal(store.get(old.id)?.state, 'done');
+  const page = await store.activity({ taskId: old.id });
+  assert.equal(page.items.at(-1)?.by, 'librarian');
+  assert.equal(page.items.at(-1)?.body, 'Room is booked');
+});
+
+// #137 (17 Dec 2026): with Tasks on, an agent's subtask closes once its
+// threads have finished and one says that work is done, the proof left as
+// its comment. Mike's own tasks, top-level ones, and subtasks with no
+// thread or a thread still going are never shown for it.
+test('with Tasks on, the librarian closes an agent subtask only on proof from its finished threads', async () => {
+  let store!: ProjectTaskStore;
+  const shown: string[] = [];
+  let close: Record<string, unknown> = {};
+  const s = setup({
+    models: () => reply({}),
+    check: (p) => {
+      if (!p.prompt.includes('Subtasks agents added')) return reply({ belongs: true, shows: true });
+      shown.push(p.prompt);
+      return reply({ close });
+    },
+    tasks: (projects, home) => (store = new ProjectTaskStore({
+      home, clock: new FakeClock(), log: nullLogger, on: () => true, workspace: () => true,
+      publish: () => {}, source: () => undefined, projectExists: (id) => Boolean(projects.find(id)),
+    })),
+  });
+  const { h } = s;
+  const p = s.projects.create({ title: 'App', by: 'mike' });
+  const report = async (text: string, done = true) => {
+    const { thread } = s.create('Build it');
+    const session = h.adapter.sessions.at(-1)!;
+    session.init();
+    session.text('r1', text);
+    session.result('completed');
+    await tick(5);
+    const r = rec(h, thread.id);
+    if (done) r.needs = { seq: r.lastTurnCompletedSeq, needs: 'nothing' };
+    return thread.id;
+  };
+  const shipped = await report('Landed the export button in 5f44cb7ee, tests pass.');
+  const half = await report('Started the import; the parser is still to do.');
+  const asking = await report('Built it. Which colour?', false);
+  const running = s.create('Still going').thread.id;
+  const parent = store.create({ projectId: p.id, title: 'Data tools', by: 'you', state: 'doing' });
+  const done = store.create({ projectId: p.id, parentId: parent.id, title: 'Export button', details: 'Part of data tools', threadId: shipped, by: 'agent' });
+  const partial = store.create({ projectId: p.id, parentId: parent.id, title: 'Import', details: 'Part of data tools', threadId: half, by: 'agent' });
+  const mine = store.create({ projectId: p.id, parentId: parent.id, title: 'Mine', threadId: shipped, by: 'you' });
+  const top = store.create({ projectId: p.id, title: 'Top', threadId: shipped, by: 'agent', state: 'doing' });
+  const unthreaded = store.create({ projectId: p.id, parentId: parent.id, title: 'No thread', details: 'x', by: 'agent' });
+  const going = store.create({ projectId: p.id, parentId: parent.id, title: 'Going', details: 'x', threadId: running, by: 'agent' });
+  const waits = store.create({ projectId: p.id, parentId: parent.id, title: 'Waits on Mike', details: 'x', threadId: asking, by: 'agent' });
+  const wrong = store.create({ projectId: p.id, parentId: parent.id, title: 'Named the wrong thread', details: 'x', threadId: half, by: 'agent' });
+  rec(h, shipped).archivedAt = new Date(h.clock.now()).toISOString();
+  const all = [done, partial, mine, top, unthreaded, going, waits, wrong];
+  close = Object.fromEntries(all.map((t) => [t.id, { thread: shipped.slice(0, 8), proof: 'landed in 5f44cb7ee' }]));
+  // Not a week old: proof doesn't wait to go stale.
+  await s.librarian.keepTasks();
+  assert.equal(shown.length, 1);
+  assert.match(shown[0], /Export button[\s\S]*archived[\s\S]*Landed the export button/);
+  assert.match(shown[0], /Under: "Data tools" \(doing\)/);
+  for (const t of [mine, top, unthreaded, going, waits]) assert.doesNotMatch(shown[0], new RegExp(`${t.id}:`));
+  assert.equal(store.get(done.id)?.state, 'done');
+  const page = await store.activity({ taskId: done.id });
+  assert.equal(page.items.at(-1)?.by, 'librarian');
+  assert.match(page.items.at(-1)?.body ?? '', /^Finished \(thread [0-9a-f]{8}\): landed in 5f44cb7ee$/);
+  // A verdict naming a thread the subtask isn't linked to doesn't hold.
+  for (const t of [partial, mine, top, unthreaded, going, waits, wrong]) assert.notEqual(store.get(t.id)?.state, 'done', t.title);
+  assert.match(s.librarian.status().recent[0].text, /Closed a finished subtask: #\d+ "Export button"/);
+  // Kept ones aren't shown again until something changes.
+  await s.librarian.keepTasks();
+  assert.equal(shown.length, 1);
+  close = { [partial.id]: { thread: half.slice(0, 8), proof: 'import landed' } };
+  rec(h, half).archivedAt = new Date(h.clock.now()).toISOString();
+  await s.librarian.keepTasks();
+  assert.equal(shown.length, 2);
+  assert.equal(store.get(partial.id)?.state, 'done');
+  // The project's own standing counts as proof, but only when it has one.
+  close = { [wrong.id]: { thread: 'project', proof: 'on main in d5d0598b8' } };
+  store.update(wrong.id, { details: 'y' });
+  await s.librarian.keepTasks();
+  assert.equal(shown.length, 3);
+  assert.equal(store.get(wrong.id)?.state, 'todo');
+  s.projects.update(p.id, { state: 'Named thread work is on main (d5d0598b8)' });
+  store.update(wrong.id, { details: 'z' });
+  await s.librarian.keepTasks();
+  assert.equal(shown.length, 4);
+  assert.match(shown[3], /stands at: Named thread work is on main/);
+  assert.equal(store.get(wrong.id)?.state, 'done');
+  assert.match((await store.activity({ taskId: wrong.id })).items.at(-1)?.body ?? '', /^Finished \(project state\): on main/);
+  s.librarian.stop();
+});
+
+test('with Tasks off, agent subtasks go through the stale sweep as before', async () => {
+  let store!: ProjectTaskStore;
+  const prompts: string[] = [];
+  const s = setup({
+    models: (p) => {
+      if (p.prompt.includes('nobody has changed lately')) prompts.push(p.prompt);
+      return reply({ close: {} });
+    },
+    check: (p) => {
+      assert.doesNotMatch(p.prompt, /Subtasks agents added/);
+      return reply({ belongs: true, shows: true });
+    },
+    tasks: (projects, home) => (store = new ProjectTaskStore({ home, clock: new FakeClock(), log: nullLogger, on: () => true, publish: () => {}, source: () => undefined, projectExists: (id) => Boolean(projects.find(id)) })),
+  });
+  const p = s.projects.create({ title: 'App', by: 'mike' });
+  const parent = store.create({ projectId: p.id, title: 'Parent', by: 'agent', state: 'done' });
+  store.create({ projectId: p.id, parentId: parent.id, title: 'Old child', by: 'agent' });
+  s.h.clock.advance(STALE_MS + TASKS_FIRST_MS);
+  await tick(8);
+  await s.librarian.keepTasks();
+  assert.match(prompts.join(' '), /Old child/);
+  s.librarian.stop();
 });

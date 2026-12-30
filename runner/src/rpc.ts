@@ -1,21 +1,25 @@
 // WebSocket JSON-RPC 2.0 server at ws://127.0.0.1:<port>/rpc.
+import type { AskedBy } from './archive-share.ts';
 import type { YearTokenParams } from './year-token-maker.ts';
-import { EXPERIMENTS, experimentOn } from './experiments.ts';
+import { helloExperiments } from './experiments.ts';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import type { Duplex } from 'node:stream';
 import { awakeTimeout, type AwakeTimer } from './awake-timer.ts';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { Runner, Notification, CliControl } from './runner.ts';
+import type { CloudStart } from './store.ts';
+import { paths } from './config.ts';
 import type { Logger } from './log.ts';
-import { AGENT_MESSAGE_PREFIX, ARCHIVE_VERDICTS, UNARCHIVE_VERDICTS, CLI_POLICIES, EFFORT_LEVELS, ErrorCode, PROVIDERS, RpcError, isEffortLevel, isPermissionMode, isProvider } from './protocol.ts';
-import type { AskViews } from './rule-cards.ts';
+import { AGENT_MESSAGE_PREFIX, ARCHIVE_VERDICTS, UNARCHIVE_VERDICTS, CARRY_ON_MOVING, CLI_POLICIES, EFFORT_LEVELS, ErrorCode, PROVIDERS, RpcError, isEffortLevel, isPermissionMode, isProvider } from './protocol.ts';
+import { askRuleOf, type AskViews } from './rule-cards.ts';
 import type { Account, ArchiveVerdict, UnarchiveVerdict, ApprovalDecision, AskAnswer, CliPolicy, EffortLevel, ImageRef, PermissionMode, Provider, ShareAccess, ThreadStartedBy, ThreadSummary } from './protocol.ts';
 import { MAX_BYLINE } from './needs.ts';
 import { isMoved, mergeSummaries, type Bucket } from './handover.ts';
 import { AUTH_VERSION, authProof, isNonce, isThreadId, newNonce, proofMatches, threadKey, type AuthChannel } from './rpc-auth.ts';
 import type { CallerGate } from './rpc-gate.ts';
-import { ForeignPeer, type PeerCaller, type PeerSocket } from './peer.ts';
+import { withoutPanels } from './agent-plugins.ts';
+import { ForeignPeer, HANDING_OVER, LeavingPeer, type PeerCaller, type PeerSocket } from './peer.ts';
 import { cutSafely } from './safe-cut.ts';
 import { wellFormedJson } from './well-formed-json.ts';
 import { unsupportedResetMessage } from './reset-hint.ts';
@@ -54,8 +58,9 @@ type Conn = {
   // undefined caller is nobody, never the owner (Daybreak finding 175).
   owner?: boolean;
   ownerPids?: number[];
+  // Started by this runner or a draining one (a schedule's check, a button's command), so not the user, though no thread's.
+  ownJob?: boolean;
   drainHelloSeen?: boolean;
-  projectWaitReports?: true;
   // While the process lookup runs, frames wait here so a request can't get
   // ahead of it (a stolen token's first request, say).
   identifying?: Promise<void>;
@@ -118,17 +123,19 @@ export const THREAD_METHODS = new Set([
   'threads.commands',
   'threads.contextUsage',
   'threads.explain',
+  'threads.regenerateTitle',
   'threads.hibernateWhen',
+  'threads.keepWaiting',
   'threads.removeHighlight',
   'threads.panelShown',
   'threads.showPanel',
   'threads.tickAsk',
+  'threads.carryOn',
   'threads.share',
   'approvals.respond',
   'plans.approve',
   'secrets.answer',
   'panels.render',
-  'panels.toggle',
   'panels.convexKey',
   'panels.convexDeployments',
   'panels.convexLogin',
@@ -151,6 +158,8 @@ export type RemoteThreads = {
   call(threadId: string, method: string, params: Record<string, unknown>): Promise<unknown>;
   summaries(include: Bucket[]): ThreadSummary[];
   search(query: string, limit: number): Promise<ThreadSummary[]>;
+  /** Why a thread between the two runners can't be reached now (handover.ts). */
+  notHereYet?(threadId: string): RpcError | undefined;
 };
 
 // relay.ts's Relay, as the server uses it.
@@ -179,7 +188,8 @@ export type RpcServerOptions = {
   // Methods served beside the runner's own (runner.status and
   // runner.restart, from restart.ts), and notices for a client that has
   // just said hello beside the runner's.
-  methods?: Record<string, (params: Record<string, unknown>) => unknown>;
+  // `by`: who asks, for what's only the user's to do (settings.ts, main.ts).
+  methods?: Record<string, (params: Record<string, unknown>, by?: AskedBy) => unknown>;
   helloNotices?: () => { level: 'info' | 'warning' | 'error'; message: string }[];
   // E's CliUpdates, for clis.*. Without it they answer -32601, as an older
   // runner's would.
@@ -191,8 +201,8 @@ export type RpcServerOptions = {
   // Other runners' threads, through the backend (relay.ts). Without it, or
   // for a thread it doesn't own, they're unknown here as before.
   relay?: RelayHandler;
-  // threads.create with a serviceId: a thread on a virtual runner (virtual-runners.ts).
-  virtualStart?: (params: Record<string, unknown>) => Promise<unknown>;
+  // threads.create with `cloud`: the thread held here until it's on Cloud (cloud-starts.ts).
+  cloudStart?: () => CloudStart;
   // Whether this runner knows of a move under way for another runner's
   // thread (main.ts remoteMoving). A relayed send or edit that doesn't say
   // which runner it's shown on is refused meanwhile (mustReachShown).
@@ -454,12 +464,15 @@ export class RpcServer {
             return this.dropConn(conn);
           }
           if (t) conn.caller = t;
-          else if (keyThread === undefined) { conn.owner = true; conn.ownerPids = found.kind === 'owner' ? found.pids : undefined; }
+          else if (keyThread === undefined) { conn.owner = true; conn.ownerPids = found.kind === 'owner' ? found.pids : undefined; conn.ownJob = found.kind === 'owner' && found.above?.some((pid) => pid === process.pid || this.opts.isDrainingPid?.(pid)); }
         })
         .catch((e) => {
           // Under another runner's thread (Daybreak finding 177): no use
           // trying again, so 4403, not 4503.
           if (e instanceof ForeignPeer) return this.dropConn(conn, 4403, "under another runner's thread");
+          // Under a thread this runner has just handed on: the new runner
+          // can place it, and peer.ts has logged it.
+          if (e instanceof LeavingPeer) return this.dropConn(conn, 4503, HANDING_OVER);
           this.opts.log.warn('could not tell which thread an RPC client is; closing it', { conn: conn.id, error: String(e) });
           this.dropConn(conn, 4503, 'could not tell which process connected');
         })
@@ -577,20 +590,21 @@ export class RpcServer {
 
   private broadcast(n: Notification): void {
     const msg = JSON.stringify({ jsonrpc: '2.0', method: n.method, params: n.params });
-    const withPending = n.method === 'thread.event' && n.projectWaitPending
-      ? JSON.stringify({ jsonrpc: '2.0', method: n.method, params: { ...n.params, projectWaitPending: true } })
-      : undefined;
+    // What a panel that's in no thread says can be anybody's words, so it's not an agent's either.
+    const forAgents = n.method === 'plugins.updated' && n.params.panels ? JSON.stringify({ jsonrpc: '2.0', method: n.method, params: withoutPanels(n.params) }) : msg;
     const transient = n.method === 'thread.event' && n.params.event.type.endsWith('.delta');
     for (const c of [...this.conns]) {
       // Not while the process lookup runs, nor after it refused (Gemini's
       // review of finding 175): it hasn't been placed yet.
       if (!c.authed || c.identifying || c.dropped || c.ws.readyState !== WebSocket.OPEN) continue;
       if (n.method === 'thread.event' && !c.subs.has(n.params.threadId)) continue;
-      if (n.method === 'drain.projectWait' && (!c.projectWaitReports || !c.subs.has(n.params.threadId))) continue;
-      // Which page's Data view is open, its rows, and visitor access requests:
-      // the app's and tb's business, not an agent's.
-      if ((n.method === 'artifacts.dataChanged' || n.method === 'artifacts.accessRequests' || n.method === 'artifacts.visibilityChanged') && c.owner !== true) continue;
-      this.write(c, c.projectWaitReports && withPending ? withPending : msg, transient);
+      // Which page's Data view is open, its rows, visitor access requests, the
+      // Live pages list (files from every thread) and Cloud's setup (its Fly
+      // sign-in page): the app's and tb's business, not an agent's.
+      if ((n.method === 'cloudRunner.changed' || n.method === 'plugins.panelsUpdated' || n.method === 'artifacts.dataChanged' || n.method === 'artifacts.accessRequests' || n.method === 'artifacts.visibilityChanged' || n.method === 'artifacts.updated') && c.owner !== true) continue;
+      // It can have a sign-in's code in it, and a thread can write the runner's own jobs (cloud-methods.ts).
+      if (n.method === 'cloudRunner.changed' && c.ownJob) continue;
+      this.write(c, c.owner === true ? msg : forAgents, transient);
     }
   }
 
@@ -662,6 +676,10 @@ export class RpcServer {
     };
     try {
       params = this.gated(conn, msg.method, (msg.params ?? {}) as Record<string, unknown>);
+      // Use the caller we identified, including when forwarding to a draining runner.
+      if (msg.method === 'threads.update' && conn.caller !== undefined && (params.accountId !== undefined || params.model !== undefined || params.poolId !== undefined)) {
+        params = { ...params, byAgent: true, agentThreadId: conn.caller };
+      }
       result = this.dispatch(conn, msg.method, params);
       if (result instanceof Promise) result = result.finally(releaseHeld);
       else releaseHeld();
@@ -734,6 +752,9 @@ export class RpcServer {
           const drain = conn.drainLink || conn.ownerPids?.some((pid) => this.opts.isDrainingPid?.(pid));
           if (drain) conn.drainLink = true;
           if (drain && !conn.drainMutationGuard) throw new RpcError(ErrorCode.notAllowed, 'This older runner cannot change or stop other threads safely. Wait for its turn to finish and move to the new runner.');
+          // Only a kept turn's agent calls over this link, never the user, so
+          // it can't lift an email's hold or change another machine's thread.
+          if (drain && method === 'threads.update' && p.permissionMode !== undefined) return { ...p, byAgent: true };
         }
         if (['schedules.update', 'schedules.delete', 'schedules.run'].includes(method)) {
           const drain = conn.drainLink || conn.ownerPids?.some((pid) => this.opts.isDrainingPid?.(pid));
@@ -804,6 +825,15 @@ export class RpcServer {
   // its live stream happen in the same tick and nothing can slip between.
   private dispatch(conn: Conn, method: string, p: Record<string, unknown>): unknown {
     const r = this.opts.runner;
+    if (method === 'threads.create' || method === 'threads.send') {
+      const local = p.runnerId == null && !p.notOwner && !p.startedBy && !p.origin && !p.sender;
+      if (p.fastOnce !== undefined && (!local || (p.fastOnce !== 'claude' && p.fastOnce !== 'codex'))) {
+        throw bad('Send fast once needs a local message from the user and a supported provider.');
+      }
+      if (p.persistentOnce !== undefined && (!local || p.persistentOnce !== true || p.fastOnce !== undefined)) {
+        throw bad('Persistent mode needs a local message from the user without Fast mode.');
+      }
+    }
     // A local tool needs to know whether its handoff can reach the Mac app.
     // Check on the primary, before forwarding to the runner owning the thread.
     if (method === 'threads.showPanel' && !this.opts.onlyOwn) {
@@ -815,7 +845,11 @@ export class RpcServer {
     // edit that would reach another is refused rather than passed on
     // (Daybreak 113). Only here on the primary: a draining runner answers
     // -32030 for one it let go, which the primary acts on.
-    if (tid !== undefined && SHOWN_ON_METHODS.has(method) && !this.opts.onlyOwn) this.mustReachShown(tid, p.runnerId);
+    // An access change too: a thread that moved here since it was drawn would
+    // take a pick made for the other machine as one for here, which can lift
+    // an email's hold that the app never showed.
+    const mustBeShown = SHOWN_ON_METHODS.has(method) || (method === 'threads.update' && p.permissionMode !== undefined);
+    if (tid !== undefined && mustBeShown && !this.opts.onlyOwn) this.mustReachShown(tid, p.runnerId);
     if (tid !== undefined && THREAD_METHODS.has(method) && !r.has(tid)) {
       // A send passed on from here (to a draining runner or another Mac) is
       // checked against its sender first: neither of those knows this
@@ -824,7 +858,12 @@ export class RpcServer {
         const { sender } = optSender(p);
         if (sender) r.checkSender(sender);
       }
+      // A draining runner makes no threads: a follow-up started from one of
+      // its threads waits for the thread to move (round-two review).
+      if (method === 'threads.carryOn' && this.opts.remote?.owns(tid)) throw new RpcError(ErrorCode.busy, CARRY_ON_MOVING);
       if (this.opts.remote?.owns(tid)) return this.forward(conn, method, p, tid);
+      const notYet = this.opts.remote?.notHereYet?.(tid);
+      if (notYet) throw notYet;
       if (this.opts.onlyOwn) throw new RpcError(ErrorCode.moved, 'This runner has handed that thread over to the new one.');
       if (this.opts.relay?.owns(tid)) {
         return this.opts.relay.call(tid, method, p).then((res) => {
@@ -869,8 +908,8 @@ export class RpcServer {
         // The experiments on here, for the app to show what's theirs (the
         // Move to menu). Read at each hello: a switch takes effect on the
         // app's next connect.
-        const experiments = EXPERIMENTS.filter((x) => experimentOn(r.cfg.home, x.id)).map((x) => x.id);
-        return { ...r.hello(), ...(updates ? { updates } : {}), experiments };
+        const experiments = helloExperiments(r.cfg.home);
+        return { ...r.hello(), supportsPersistentOnce: true, ...(updates ? { updates } : {}), experiments };
       }
       case 'threads.list': {
         // A bucket this runner doesn't know is left out, not refused: a
@@ -892,11 +931,12 @@ export class RpcServer {
         return remote.search(query, limit ?? 50).then((more) => ({ threads: mergeSummaries(local, more).slice(0, limit ?? 50) }));
       }
       case 'threads.create': {
-        // On a virtual runner (docs/protocol/keys.md, Virtual runners, "Starting from the Mac").
-        if (p.serviceId !== undefined) {
-          if (typeof p.serviceId !== 'string' || !p.serviceId) throw bad('serviceId must be a virtual runner\'s id');
-          if (!this.opts.virtualStart) throw bad("This runner can't start threads on a virtual runner.");
-          return this.opts.virtualStart(p);
+        if (p.cloud !== undefined && (p.cloud !== true || p.runnerId !== undefined || p.startedBy !== undefined)) throw bad('cloud: true goes without runnerId and startedBy');
+        // On Cloud (docs/protocol/cloud-start.md): made here as any other, and held.
+        let cloudStart: CloudStart | undefined;
+        if (p.cloud !== undefined) {
+          if (!this.opts.cloudStart) throw bad("This runner can't start threads on Cloud.");
+          cloudStart = this.opts.cloudStart();
         }
         // On another runner (docs/protocol/runners.md, "Other runners' threads through the backend").
         if (typeof p.runnerId === 'string' && this.opts.relay) {
@@ -924,6 +964,7 @@ export class RpcServer {
         // (taken out 16 Nov 2026), and it mustn't start outside one.
         if (p.confined === true) throw bad("This asks for a thread shut in a sandbox, which Threadbear no longer has, so it wasn't started.");
         return r.createAfterModelProbe({
+          ...oneTurnOptions(p),
           text: optString(p, 'text') ?? '',
           images: optImages(p),
           cwd: optString(p, 'cwd'),
@@ -945,7 +986,8 @@ export class RpcServer {
           ...(p.fromThread === true ? { fromThread: true as const } : {}),
           ...optProjectIds(p),
           // A CLI this connection had started ahead of it (threads.warm).
-          ...(typeof p.warmId === 'string' ? { warmId: p.warmId } : {}),
+          ...(typeof p.warmId === 'string' && !cloudStart ? { warmId: p.warmId } : {}),
+          ...(cloudStart ? { cloudStart } : {}),
           // Started by a thread outside content holds back, on a draining
           // runner: it starts held back too (runner/outside.ts). Only ever lowers.
           ...(typeof p.outside === 'string' && p.outside ? { outside: p.outside.slice(0, 40) } : {}),
@@ -975,7 +1017,7 @@ export class RpcServer {
       case 'reviews.list':
         return r.listReviews(reqString(p, 'threadId'));
       case 'reviews.create':
-        return r.createReview(reqString(p, 'threadId'), p as Parameters<Runner['createReview']>[1]);
+        return r.createDrawnReview(reqString(p, 'threadId'), p as Parameters<Runner['createReview']>[1]);
       case 'reviews.get':
         return r.getReview(reqString(p, 'threadId'), reqString(p, 'reviewId'));
       case 'reviews.save':
@@ -992,7 +1034,7 @@ export class RpcServer {
         // `ceiling`: set by the RPC gate for a thread's own key (runner/ceiling.ts),
         // as are `notOwner` (it's not Mike's) and `outside` (the sender is
         // held back by outside content, so the receiver is too: runner/outside.ts).
-        return r.send(reqString(p, 'threadId'), optString(p, 'text') ?? '', optImages(p) ?? [], { ...optAnswers(p), ...optAskViews(p), ...optSendOrigin(p), ...(isPermissionMode(p.ceiling) ? { ceiling: p.ceiling } : {}), ...(p.notOwner === true ? { notOwner: true as const } : {}), ...(typeof p.outside === 'string' && p.outside ? { outside: p.outside.slice(0, 40) } : {}), ...optSender(p) });
+        return r.send(reqString(p, 'threadId'), optString(p, 'text') ?? '', optImages(p) ?? [], { ...oneTurnOptions(p), ...optAnswers(p), ...optAskViews(p), ...optSendOrigin(p), ...(isPermissionMode(p.ceiling) ? { ceiling: p.ceiling } : {}), ...(p.notOwner === true ? { notOwner: true as const } : {}), ...(typeof p.outside === 'string' && p.outside ? { outside: p.outside.slice(0, 40) } : {}), ...optSender(p) });
       case 'threads.edit':
         return r.editMessage(reqString(p, 'threadId'), reqNumber(p, 'seq'), optString(p, 'text') ?? '', optImages(p) ?? [], { stopBackground: p.stopBackground === true });
       case 'threads.interrupt':
@@ -1014,6 +1056,7 @@ export class RpcServer {
         // older one says an agent's move as `unconfine: false` (the sandbox
         // experiment's, taken out 16 Nov 2026), which still counts.
         if (p.byAgent === true || p.unconfine === false) upd.byAgent = true;
+        if (upd.byAgent && typeof p.agentThreadId === 'string') upd.agentThreadId = conn.caller ?? p.agentThreadId;
         if (p.provider !== undefined && p.poolId !== undefined) {
           if (!isProvider(p.provider)) throw bad(`provider must be one of ${PROVIDERS.join(', ')}`);
           upd.provider = p.provider as Provider;
@@ -1027,6 +1070,9 @@ export class RpcServer {
           if (typeof p.archived !== 'boolean') throw bad('archived must be a boolean');
           upd.archived = p.archived;
         }
+        // Why, for the note an archive or unarchive leaves (update_thread
+        // names the thread that did it), as a draining runner passes it on.
+        if (typeof p.why === 'string' && p.why.trim()) upd.why = p.why.trim().slice(0, 300);
         if (p.archivedBy !== undefined) {
           if (p.archivedBy !== 'mike' && p.archivedBy !== 'agent' && p.archivedBy !== 'threadbear') throw bad('archivedBy must be "mike", "agent" or "threadbear"');
           upd.archivedBy = p.archivedBy;
@@ -1081,9 +1127,10 @@ export class RpcServer {
         conn.subs.add(threadId);
         // Opened: the done card's loose ends may have moved since (a land
         // from a terminal, another thread's turn), and an archived thread
-        // whose patches were deferred on list() loads them now.
+        // whose panels were deferred on list() loads them now.
         const st = r.threads.get(threadId);
         r.recheckLooseEnds(st, true);
+        r.threadTouched(threadId);
         if (st) r.warmPatches(st);
         return backlog;
       }
@@ -1094,6 +1141,8 @@ export class RpcServer {
         return r.markSeen(reqString(p, 'threadId'), reqNumber(p, 'seq'));
       case 'threads.highlights':
         return r.highlights(reqString(p, 'threadId'));
+      case 'threads.regenerateTitle':
+        return r.regenerateTitle(reqString(p, 'threadId'));
       case 'threads.explain': {
         const selection = reqString(p, 'selection');
         if (!selection.trim()) throw bad('selection is empty');
@@ -1120,6 +1169,8 @@ export class RpcServer {
         });
       case 'threads.hibernateWhen':
         return r.hibernateWhen({ threadId: reqString(p, 'threadId'), said: reqString(p, 'said') });
+      case 'threads.keepWaiting':
+        return r.keepWaiting(reqString(p, 'threadId'), reqString(p, 'id'));
       case 'threads.removeHighlight':
         return r.removeHighlight(reqString(p, 'threadId'), reqString(p, 'highlightId'));
       case 'threads.panelShown':
@@ -1127,11 +1178,18 @@ export class RpcServer {
       case 'threads.showPanel':
         return r.showPanel(reqString(p, 'threadId'), { panel: reqString(p, 'panel'), ...(p.reload === true ? { reload: true } : {}) }).then(result => ({ available: true, ...result }));
       case 'threads.share': {
-        const access = reqString(p, 'access');
-        if (access !== 'off' && access !== 'link') throw bad('access is "off" or "link"');
+        // Left out with `pictures`: only that changes.
+        const access = p.access === undefined && typeof p.pictures === 'boolean' ? undefined : reqString(p, 'access');
+        if (access !== undefined && access !== 'off' && access !== 'link') throw bad('access is "off" or "link"');
         if (p.newLink !== undefined && typeof p.newLink !== 'boolean') throw bad('newLink must be a boolean');
-        return r.share(reqString(p, 'threadId'), { access: access as ShareAccess, ...(p.newLink ? { newLink: true } : {}) });
+        if (p.pictures !== undefined && typeof p.pictures !== 'boolean') throw bad('pictures must be a boolean');
+        return r.share(reqString(p, 'threadId'), { ...(access === undefined ? {} : { access: access as ShareAccess }), ...(p.newLink ? { newLink: true } : {}), ...(p.pictures === undefined ? {} : { pictures: p.pictures }) });
       }
+      // The Done card's "Start it in a new thread" (connection.md): a thread
+      // another runner has is passed on above; a draining runner's is refused
+      // there until it moves.
+      case 'threads.carryOn':
+        return r.startFollowUp({ threadId: reqString(p, 'threadId'), index: reqNumber(p, 'index'), text: reqString(p, 'text') });
       case 'threads.tickAsk':
         if (typeof p.ticked !== 'boolean') throw bad('ticked must be a boolean');
         return r.tickAsk(reqString(p, 'threadId'), reqNumber(p, 'asksSeq'), reqNumber(p, 'index'), p.ticked);
@@ -1199,9 +1257,6 @@ export class RpcServer {
         });
       case 'panels.render':
         return r.renderPanel(reqString(p, 'threadId'), reqString(p, 'panelId'));
-      case 'panels.toggle':
-        if (typeof p.on !== 'boolean') throw bad('on must be true or false');
-        return r.togglePanel(reqString(p, 'threadId'), reqString(p, 'panelId'), reqString(p, 'toggleId'), p.on);
       case 'panels.convexKey':
         return r.convexPanelKey(reqString(p, 'threadId'), reqString(p, 'panelId'), p.renew === true, optString(p, 'deployment'));
       case 'panels.convexLogin':
@@ -1244,6 +1299,13 @@ export class RpcServer {
       // The Usage panel's Find work for it; never a thread's (rpc-gate).
       case 'accounts.findWork':
         return r.findWork(reqString(p, 'accountId'));
+      case 'accounts.refreshModels':
+        r.refreshPickerModels();
+        return {};
+      // Add a Claude account's folder (new-logins.ts). The app's, never a
+      // thread's: the gate refuses it.
+      case 'accounts.add':
+        return r.addLogin();
       // The app's, after its Sign in… (never a thread's: the gate refuses it).
       case 'accounts.recheck':
         return r.recheckAccounts(optString(p, 'accountId'));
@@ -1269,7 +1331,7 @@ export class RpcServer {
         return ghCall(() => fetchPrFiles(reqPrRef(p)));
       case 'github.prStates': {
         if (!Array.isArray(p.urls) || p.urls.some((u) => typeof u !== 'string')) throw bad('urls must be an array of strings');
-        return ghCall(async () => ({ states: await prStates(p.urls as string[]) }));
+        return ghCall(() => prStates(p.urls as string[]));
       }
       // What decides whether each of a thread's PRs can merge, for
       // Highlights' Pull requests.
@@ -1293,14 +1355,16 @@ export class RpcServer {
         return r.listPrWatch();
       case 'github.prAct': {
         const ref = reqPrRef(p);
-        const action = { action: reqString(p, 'action'), method: optString(p, 'method'), body: optString(p, 'body') } as PrAction;
+        if (p.images !== undefined && (!Array.isArray(p.images) || p.images.some((i) => typeof i !== 'string'))) throw bad('images must be an array of paths');
+        const action = { action: reqString(p, 'action'), method: optString(p, 'method'), body: optString(p, 'body'), images: p.images, id: optString(p, 'id'), content: optString(p, 'content'), thread: optString(p, 'thread'), on: p.on !== false } as PrAction;
         return ghCall(async () => {
           try {
-            await prAct(ref, action);
+            const done = await prAct(ref, action, undefined, paths.inbox(r.cfg.home));
+            if (action.action === 'merge') r.quiltMoment?.('merged');
+            return done;
           } finally {
             forgetStates(ref);
           }
-          return {};
         });
       }
       // Each starts its work and answers at once; progress comes through
@@ -1345,10 +1409,7 @@ export class RpcServer {
           return this.opts.relay.logins(reqString(p, 'runnerId'));
         }
         const methods = this.opts.methods;
-        if (methods && Object.hasOwn(methods, method)) {
-          if (method === 'drain.hello' && this.opts.onlyOwn && conn.owner && p.projectWaitReports === true) conn.projectWaitReports = true;
-          return methods[method](p);
-        }
+        if (methods && Object.hasOwn(methods, method)) return methods[method](p, { user: conn.caller === undefined && conn.owner === true && !conn.ownJob, conn: conn.id });
         throw new RpcError(ErrorCode.methodNotFound, `Unknown method ${method}`);
       }
     }
@@ -1497,6 +1558,17 @@ function optSender(p: Record<string, unknown>): { sender?: { threadId: string; m
   return v && typeof v.threadId === 'string' && v.threadId && isPermissionMode(v.mode) ? { sender: { threadId: v.threadId, mode: v.mode } } : {};
 }
 
+function oneTurnOptions(p: Record<string, unknown>): { fastOnce?: 'claude' | 'codex'; persistentOnce?: true } {
+  if (p.persistentOnce === true) return { persistentOnce: true };
+  return p.fastOnce === 'claude' || p.fastOnce === 'codex' ? { fastOnce: p.fastOnce } : {};
+}
+
+// The longest words an answer names its ask by: an agent's ask is 500 at
+// most (needs.ts), a rule card's the rule whole (rule-cards.ts MAX_QUESTION
+// and its note of how many more wait). Cut shorter, an answer to a long
+// rule's card would match no ask and do nothing.
+const MAX_ANSWER_ACTION = 2000;
+
 // threads.send's answers (Needs you, Answering): short, and only for the
 // app to show, so anything malformed is refused rather than half kept.
 function optAnswers(p: Record<string, unknown>): { answers?: AskAnswer[] } {
@@ -1506,7 +1578,11 @@ function optAnswers(p: Record<string, unknown>): { answers?: AskAnswer[] } {
   const answers = v.map((x) => {
     const r = (x ?? {}) as Record<string, unknown>;
     if (typeof r.action !== 'string' || typeof r.answer !== 'string') throw bad('each answer needs an action and an answer');
-    return { action: r.action.slice(0, 500), answer: r.answer.slice(0, 4000) };
+    // The parts of a rule card the app drew, as it has them: checked by the runner, so kept as given (bad ones match nothing).
+    const rule = r.rule === undefined || r.rule === null ? {} : { rule: askRuleOf(r.rule) ?? { title: '' } };
+    // The buttons it drew, likewise: anything but a short list of text matches no card's.
+    const options = r.options === undefined || r.options === null ? {} : { options: Array.isArray(r.options) && r.options.length <= 10 && r.options.every((o) => typeof o === 'string' && o.length <= 500) ? (r.options as string[]) : [''] };
+    return { action: r.action.slice(0, MAX_ANSWER_ACTION), answer: r.answer.slice(0, 4000), ...options, ...rule, ...(r.extras === true ? { extras: true as const } : {}) };
   });
   return answers.length ? { answers } : {};
 }
@@ -1516,7 +1592,7 @@ function optAnswers(p: Record<string, unknown>): { answers?: AskAnswer[] } {
 function optAskViews(p: Record<string, unknown>): { askViews?: AskViews } {
   const v = p.askViews;
   if (!v || typeof v !== 'object') return {};
-  const list = (x: unknown) => (Array.isArray(x) ? x.filter((s): s is string => typeof s === 'string').slice(0, 20).map((s) => s.slice(0, 500)) : undefined);
+  const list = (x: unknown) => (Array.isArray(x) ? x.filter((s): s is string => typeof s === 'string').slice(0, 20).map((s) => s.slice(0, MAX_ANSWER_ACTION)) : undefined);
   const { partial, unclear } = v as Record<string, unknown>;
   const views: AskViews = { ...(list(partial)?.length ? { partial: list(partial) } : {}), ...(list(unclear)?.length ? { unclear: list(unclear) } : {}) };
   return views.partial || views.unclear ? { askViews: views } : {};

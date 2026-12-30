@@ -52,6 +52,8 @@ pub(crate) struct PictureChip {
     /// (juice::picture_drop), timed from the first frame that draws it.
     /// None for one that came with a draft, and under Reduce Motion.
     pub(crate) dropping: Option<Cell<Option<Instant>>>,
+    /// Its thumbnail's, which the viewer grows it out of.
+    pub(crate) place: crate::viewer::Place,
 }
 
 pub struct Composer {
@@ -84,10 +86,17 @@ pub struct Composer {
     /// Stop was pressed and the turn hasn't ended yet: a spinner in its place.
     /// When Stop was pressed (`still_stopping`).
     stopping: Option<i64>,
+    /// One Return waiting for a card's transcript to catch up.
+    waiting_for_card: Option<Task<()>>,
     /// When Return last sent, for the arrow's hop (`sendNudges`).
     sent_hop: Option<std::time::Instant>,
     /// A refused send's draft, to put back at the next render.
     restore: Option<RestoreDraft>,
+    /// Answers typed on a card that's gone, to put in the box at the next
+    /// render (composer_carry.rs).
+    pub(crate) leftover: Vec<threadbear_core::card_carry::LeftAnswer>,
+    /// What there was to find them in at the last look.
+    pub(crate) looked_at: Option<crate::composer_carry::LookedAt>,
     /// The model picker's search and column, kept while it's open.
     pub(crate) model_picker: Option<Entity<ModelPickerView>>,
     /// The same picker as the limit box's Continue now opens it, whose
@@ -119,8 +128,20 @@ pub struct Composer {
     /// (thread_palette.rs).
     pub(crate) thread_picker: threadbear_core::thread_mentions::PickerState,
     pub(crate) thread_scroll: ScrollHandle,
+    /// While a # is being typed: draws again as PR titles come.
+    pub(crate) pr_titles_sub: Option<Subscription>,
+    /// The PRs the thread's messages linked to as that # was typed.
+    pub(crate) linked_prs: Vec<String>,
+    /// How far the thread had got when they were read, and its rows, which
+    /// come a moment after.
+    pub(crate) linked_prs_at: Option<(i64, usize)>,
+    /// The : emoji list's own state (emoji_palette.rs).
+    pub(crate) emoji_picker: crate::emoji_palette::EmojiPicker,
     /// The box's width at the last paint, for the palette's columns.
     pub(crate) card_width: Rc<Cell<f32>>,
+    /// Where the folder's action chips on the box's edge were last drawn,
+    /// for a council's bears, which sit behind them (council_bar.rs).
+    chips_place: Rc<Cell<Bounds<Pixels>>>,
     /// The chip row's right edge and the send button's, at the last paint:
     /// the button past the row would be chips running past the box.
     pub(crate) controls_fit: Rc<Cell<(f32, f32)>>,
@@ -142,10 +163,6 @@ pub struct Composer {
     /// The box's spelling marks and the text they were found in
     /// (composer_spelling.rs).
     pub(crate) spell: crate::composer_spelling::SpellState,
-    /// The token card's paste field, for that login (token_card.rs): its
-    /// words go out with Set and are never kept.
-    pub(crate) token_field: Option<(String, Entity<gpui_kit::component::input::InputState>)>,
-    pub(crate) token_sub: Option<Subscription>,
     _subs: Vec<Subscription>,
 }
 
@@ -166,6 +183,14 @@ pub(crate) struct SavedBox {
     content: InputContent,
     selection: Range<usize>,
     history: InputHistory,
+    failed_previews: Vec<SharedString>,
+}
+
+pub(crate) struct OutgoingMessage {
+    pub text: String,
+    pub images: Vec<ImageRef>,
+    pub answers: Value,
+    pub send_once: Option<crate::composer_send::SendOnce>,
 }
 
 /// What a refused send gives back: the words and pictures, and the picks that
@@ -261,8 +286,10 @@ impl Composer {
                 // The send button, the picture strip and the slash palette follow
                 // what's in the box.
                 InputEvent::Change => {
+                    this.number_keys_follow_box(cx);
                     this.palette_text_changed(cx);
                     this.thread_picker_text_changed(cx);
+                    this.emoji_picker_text_changed(window, cx);
                     // Marks, and a correction as a word ends (composer_spelling.rs).
                     this.spelling_after_edit(window, cx);
                     // Kept across a quit (drafts.rs).
@@ -273,14 +300,34 @@ impl Composer {
                             && !this.input.read(cx).value().trim().is_empty();
                         app.update(cx, |app, cx| {
                             app.drafts_changed(cx);
+                            // Typing can resume with the box still focused after
+                            // scrolling down to the activity chart.
+                            if this.thread_id.is_none() {
+                                app.new_thread.reveal_caret = true;
+                                cx.notify();
+                            }
                             // A new thread's CLI, started again if the box's
                             // settings changed since the page opened (warm start).
                             if new_thread {
                                 app.warm_new_thread(cx);
+                            } else if this.thread_id.is_none()
+                                && !app.new_thread.creating
+                                && app.new_thread.task.take().is_some()
+                            {
+                                // An empty draft no longer belongs to the task it was staged from.
+                                cx.notify();
                             }
                         });
                     }
                     cx.notify();
+                }
+                InputEvent::Focus if this.thread_id.is_none() => {
+                    if let Some(app) = this.app.upgrade() {
+                        app.update(cx, |app, cx| {
+                            app.new_thread.reveal_caret = true;
+                            cx.notify();
+                        });
+                    }
                 }
                 // Leaving the box marks the word it was in, as NSTextView does.
                 InputEvent::Blur => this.refresh_spelling_marks(false, false, cx),
@@ -304,8 +351,11 @@ impl Composer {
             #[cfg(feature = "automation")]
             debug_opened: None,
             stopping: None,
+            waiting_for_card: None,
             sent_hop: None,
             restore: None,
+            leftover: Vec::new(),
+            looked_at: None,
             model_picker: None,
             limit_picker: None,
             carry_on_pick: false,
@@ -319,14 +369,17 @@ impl Composer {
             pending_box: None,
             pending_saved: None,
             held_extras: Vec::new(),
-            token_field: None,
-            token_sub: None,
             palette: PaletteState::default(),
             palette_asked: None,
             palette_scroll: ScrollHandle::new(),
             thread_picker: Default::default(),
+            pr_titles_sub: None,
+            linked_prs: Vec::new(),
+            linked_prs_at: None,
             thread_scroll: ScrollHandle::new(),
+            emoji_picker: Default::default(),
             card_width: Rc::new(Cell::new(style::MAX_CONTENT_WIDTH)),
+            chips_place: Rc::default(),
             controls_fit: Rc::new(Cell::new((0., 0.))),
             box_top: Rc::new(Cell::new(f32::MAX)),
             spell: Default::default(),
@@ -633,9 +686,10 @@ impl Composer {
     /// U+FFFC pasted as text.
     /// The words and pictures in the box, for drafts.rs to keep.
     /// What to keep through a quit: what's waiting to be given back (not
-    /// drawn yet), messages still held for a restarting runner, then the box.
+    /// drawn yet), messages still held for a restarting runner, then the box
+    /// and the answers waiting to go in it.
     pub(crate) fn draft_for_saving(&self, cx: &App) -> (String, Vec<ImageRef>) {
-        let (text, images) = self.draft(cx);
+        let (text, images) = self.with_leftover(self.draft(cx));
         let mut all = RestoreDraft::plain(text, images);
         if let Some(id) = &self.thread_id {
             for held in crate::thread::held_drafts(id, cx).into_iter().rev() {
@@ -710,6 +764,8 @@ impl Composer {
             .open_card(cx)
             .is_some_and(|c| !c.is_done() && Some(c.source_seq) == self.card.source_seq);
         self.holds_anything(cx)
+            || !self.leftover.is_empty()
+            || (!open && self.unsent_answers(cx).is_some())
             || (open
                 && (!self.card.picks.is_empty()
                     || self
@@ -816,85 +872,8 @@ impl Composer {
     }
 
     /// Whether there's anything to send (ComposerView.canSend).
-    fn can_send(&self, cx: &App) -> bool {
-        !self.loading_pictures(cx)
-            && self.has_send_content(cx)
-            && self.paused_coordinator(cx).is_none()
-    }
-
-    /// Paused project coordinator for this thread, plus whether Pause/Resume
-    /// is currently in flight.
-    fn paused_coordinator(
-        &self,
-        cx: &App,
-    ) -> Option<(threadbear_core::coordinators::Coordinator, bool)> {
-        let id = self.thread_id.as_deref()?;
-        let app = self.app.upgrade()?;
-        let t = app.read(cx);
-        let coordinator = t.coordinator_for_thread(id)?;
-        if coordinator.state != threadbear_core::coordinators::State::Paused {
-            return None;
-        }
-        let busy = t
-            .coordinators
-            .busy
-            .contains(&format!("pause:{}", coordinator.project_id));
-        Some((coordinator.clone(), busy))
-    }
-
-    /// Quiet banner at the top of the composer when this thread's project
-    /// coordinator is paused, with a one-click Resume button.
-    fn render_paused_coordinator_box(&self, cx: &App) -> Option<AnyElement> {
-        use gpui_kit::component::button::{Button, ButtonVariants as _};
-        use gpui_kit::component::Disableable as _;
-        let (coordinator, busy) = self.paused_coordinator(cx)?;
-        let app = self.app.clone();
-        let secondary = style::secondary_text(cx);
-        let text = "This coordinator is paused. Resume it to send work, or hibernate or archive it from the sidebar.";
-        let row = h_flex()
-            .w_full()
-            .px(px(style::COMPOSER_PADDING))
-            .py(px(10.))
-            .gap(px(8.))
-            .items_center()
-            .text_size(px(style::size::LABEL))
-            .line_height(px(16.))
-            .child(
-                div().flex_none().child(
-                    crate::icons::symbol("pause.circle")
-                        .with_size(px(13.))
-                        .text_color(secondary),
-                ),
-            )
-            .child(
-                div()
-                    .id("composer-coordinator-paused-text")
-                    .flex_1()
-                    .min_w_0()
-                    .text_color(secondary)
-                    .child(text),
-            )
-            .child(
-                Button::new("composer-coordinator-resume")
-                    .label("Resume")
-                    .small()
-                    .secondary()
-                    .loading(busy)
-                    .disabled(busy)
-                    .tooltip("Resume this coordinator and its helpers")
-                    .on_click(move |_, _, cx| {
-                        if let Some(app) = app.upgrade() {
-                            app.update(cx, |this, cx| this.pause_coordinator(&coordinator, cx));
-                        }
-                    }),
-            );
-        Some(
-            v_flex()
-                .w_full()
-                .child(row)
-                .child(div().w_full().h(gpui_kit::px(1.)).bg(style::hairline(cx)))
-                .into_any_element(),
-        )
+    pub(crate) fn can_send(&self, cx: &App) -> bool {
+        self.waiting_for_card.is_none() && !self.loading_pictures(cx) && self.has_send_content(cx)
     }
 
     fn has_send_content(&self, cx: &App) -> bool {
@@ -915,7 +894,17 @@ impl Composer {
     /// at the end of the transcript until the runner has it; it comes back
     /// if the runner doesn't take it.
     pub(crate) fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.loading_pictures(cx) || self.refuse_dead_chip(cx) {
+        self.send_with_option(None, window, cx);
+    }
+
+    pub(crate) fn send_with_option(
+        &mut self,
+        send_once: Option<crate::composer_send::SendOnce>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.waiting_for_card.is_some() || self.loading_pictures(cx) || self.refuse_dead_chip(cx)
+        {
             return;
         }
         // The arrow hops as Return lands, when there's something to send
@@ -927,13 +916,8 @@ impl Composer {
         if self.moving_line(cx).is_some() {
             return;
         }
-        // A paused coordinator rejects messages on the runner; the banner over
-        // the composer has Resume so Return doesn't fire a doomed send.
-        if self.paused_coordinator(cx).is_some() {
-            return;
-        }
         if self.thread_id.is_none() {
-            return self.send_new_thread(window, cx);
+            return self.send_new_thread(send_once, window, cx);
         }
         if self.editing.is_some() {
             return self.send_edit(cx);
@@ -944,6 +928,9 @@ impl Composer {
         // With something ticked on the review beside the thread, the box's
         // words are that review's answer (review_window/pane.rs).
         if self.send_review_pane_answer(window, cx) {
+            return;
+        }
+        if self.wait_for_card(send_once, window, cx) {
             return;
         }
         let (draft_text, images) = self.draft(cx);
@@ -999,10 +986,18 @@ impl Composer {
             }
             return;
         }
-        let picks = self.saved_picks();
+        // The card's picks go with it only while the card's up: after that
+        // what's typed there is still unsent (composer_carry.rs).
+        let picks = self
+            .open_card(cx)
+            .is_some()
+            .then(|| self.saved_picks())
+            .flatten();
         self.input.update(cx, |s, cx| s.set_value("", window, cx));
         self.forget_chips();
-        self.clear_picks(cx);
+        if picks.is_some() {
+            self.clear_picks(cx);
+        }
         let composer = cx.entity().downgrade();
         let restore = RestoreDraft {
             text: draft_text,
@@ -1012,7 +1007,17 @@ impl Composer {
         };
         let is_command = text.trim_start().starts_with('/');
         pane.update(cx, |p, cx| {
-            p.send_message(text, images_to_send, answers, Some(restore), composer, cx)
+            p.send_message(
+                OutgoingMessage {
+                    text,
+                    images: images_to_send,
+                    answers,
+                    send_once,
+                },
+                Some(restore),
+                composer,
+                cx,
+            )
         });
         if !edits.is_empty() {
             crate::draft_boxes::note_edits_sent(&thread, cx);
@@ -1027,6 +1032,91 @@ impl Composer {
             self.close_review_pane_on_send(cx);
         }
         cx.notify();
+    }
+
+    /// A summary can arrive before the subscription brings us a message
+    /// that closed the card. Only the transcript can tell us if the answers
+    /// still go with Return (a runner wake, for example, leaves the card up).
+    fn wait_for_card(
+        &mut self,
+        send_once: Option<crate::composer_send::SendOnce>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(pane) = self.pane() else {
+            return false;
+        };
+        if !pane.read(cx).card_is_behind() || pane.read(cx).cant_send_now().is_some() {
+            return false;
+        }
+        let Some(answer) = self.card_message("", cx) else {
+            return false;
+        };
+        let Some(source) = self.card.source_seq else {
+            return false;
+        };
+        let snapshot = |composer: &Self, cx: &App| {
+            (
+                composer.draft(cx),
+                composer.story_chip(cx),
+                composer.review_pane_at(cx),
+                crate::draft_boxes::unsent_edits(
+                    composer.thread_id.as_deref().unwrap_or_default(),
+                    cx,
+                ),
+            )
+        };
+        let original = snapshot(self, cx);
+        let ((text, images), _, _, edits) = &original;
+        let ordinary_message = composer::can_send(text, images.len()) || !edits.is_empty();
+        pane.update(cx, |p, cx| p.retry_card_subscription(cx));
+        let pane = pane.downgrade();
+        let started = Instant::now();
+        self.waiting_for_card = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(25)).await;
+                let waiting = this.update_in(cx, |this, window, cx| {
+                    let current = pane.upgrade().filter(|p| Some(p) == this.pane().as_ref());
+                    let behind = current.as_ref().is_some_and(|p| p.read(cx).card_is_behind());
+                    let timed_out = started.elapsed().as_secs() >= 5;
+                    if behind && !timed_out {
+                        return true;
+                    }
+                    this.waiting_for_card = None;
+                    cx.notify();
+                    let Some(pane) = current else { return false };
+                    let safe = match this.open_card(cx) {
+                        Some(card) => card.source_seq == source
+                            && this.card_message("", cx).as_ref() == Some(&answer),
+                        // A schedule closed the card and is still running.
+                        // After a footer, drafts can move into the box on
+                        // the next render. Never beat that with a send.
+                        None => ordinary_message
+                            && pane.read(cx).feed.model().is_follow_up_to_other_turn(source),
+                    };
+                    if !timed_out && safe && this.editing.is_none()
+                        && !this.loading_pictures(cx) && this.moving_line(cx).is_none()
+                        && !this.has_review_pane_picks(cx) && snapshot(this, cx) == original
+                        && send_once.is_none_or(|once| this.send_choices(cx).contains(&once))
+                    {
+                        this.send_with_option(send_once, window, cx);
+                    } else {
+                        let reason = if timed_out {
+                            "The thread is still catching up. Check your reply and send again."
+                        } else {
+                            "Couldn't send while the thread was updating. Check your reply and send again."
+                        };
+                        pane.update(cx, |p, cx| p.show_error(reason.into(), cx));
+                    }
+                    false
+                });
+                if !matches!(waiting, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+        true
     }
 
     /// A message that starts with `!` (and has no pictures) is a command for
@@ -1094,7 +1184,12 @@ impl Composer {
 
     /// `AppModel.send(threadId: nil)`: the new-thread page's box. The words
     /// stay (greyed, locked) until the thread exists; a failure leaves them.
-    fn send_new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn send_new_thread(
+        &mut self,
+        send_once: Option<crate::composer_send::SendOnce>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (draft_text, images) = self.draft(cx);
         let text = composer::sent_text(&draft_text, 1).trim().to_string();
         if text.is_empty() && images.is_empty() {
@@ -1103,7 +1198,7 @@ impl Composer {
         let stored = self.input.read(cx).value().to_string();
         if let Some(app) = self.app.upgrade() {
             app.update(cx, |app, cx| {
-                app.send_new_thread(text, images, stored, window, cx)
+                app.send_new_thread(text, images, stored, send_once, window, cx)
             });
         }
     }
@@ -1165,6 +1260,7 @@ impl Composer {
                 content: s.content(),
                 selection: s.selected_range(),
                 history: s.take_history(),
+                failed_previews: Vec::new(),
             }),
         };
         let (words, order) = composer::edit_draft(text, images.len());
@@ -1201,6 +1297,12 @@ impl Composer {
             s.restore_history(saved.history);
             s.set_selected_range(saved.selection, cx);
         });
+        // A preview may have failed while this draft was behind an edit.
+        for id in saved.failed_previews {
+            if let Some(range) = Self::chip_range(&self.input, &id, cx) {
+                Self::remove_chip_range(&self.input, range, window, cx);
+            }
+        }
         // Pictures that came for a chip of this box while the edit was in
         // it go in beside their chip now.
         for (id, target, paths) in std::mem::take(&mut self.held_extras) {
@@ -1410,6 +1512,8 @@ impl Composer {
                 self.card.notes = saved.notes;
                 self.card.next_picks = saved.next_picks;
                 self.card.explain = saved.explain;
+                // The card may have gone while they were away.
+                self.looked_at = None;
                 self.push_card_state(cx);
             }
         }
@@ -1553,6 +1657,26 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Keep each SVG's editable source beside its own preview. A failed
+        // picture import takes out just that picture, leaving the file chip.
+        if paths.iter().any(|p| is_svg(p)) {
+            for path in paths {
+                if is_svg(&path) {
+                    let preview = if transient_picture(&path) {
+                        capture_picture(&path).unwrap_or_else(|| path.clone())
+                    } else {
+                        path.clone()
+                    };
+                    self.insert_paths(target, vec![path], window, cx);
+                    self.insert_pictures_in(target, vec![preview], window, cx);
+                } else if is_picture(&path) {
+                    self.insert_pictures_in(target, vec![keep_picture(path)], window, cx);
+                } else {
+                    self.insert_paths(target, vec![path], window, cx);
+                }
+            }
+            return;
+        }
         let (images, others): (Vec<_>, Vec<_>) = paths
             .into_iter()
             .map(keep_picture)
@@ -1657,6 +1781,7 @@ impl Composer {
                     source: path.clone(),
                     image: None,
                     dropping,
+                    place: Default::default(),
                 },
             );
         }
@@ -1713,7 +1838,14 @@ impl Composer {
             let grace = cx
                 .background_executor()
                 .timer(std::time::Duration::from_millis(500));
-            let ready = crate::composer_media::ready(&path, grace);
+            let mut app = cx.clone();
+            let ready = async {
+                if is_svg(&path) {
+                    crate::fit_picture::svg_attachment(path.clone(), &mut app).await
+                } else {
+                    crate::composer_media::ready(&path, grace).await
+                }
+            };
             let timeout = cx
                 .background_executor()
                 .timer(std::time::Duration::from_secs(60));
@@ -1847,14 +1979,35 @@ impl Composer {
                 // Taken out, with the space that came with it. Undo bringing
                 // the chip back finds no picture behind it: its tile says so,
                 // and sending says to take it out (`has_dead_chip`).
-                self.pictures.remove(&id);
+                let preview = self
+                    .pictures
+                    .remove(&id)
+                    .is_some_and(|chip| is_svg(&chip.source));
                 if let Some(range) = range {
                     Self::remove_chip_range(&target, range, window, cx);
+                } else if preview {
+                    let saved = self
+                        .editing
+                        .as_mut()
+                        .map(|e| &mut e.before)
+                        .or(self.pending_saved.as_mut());
+                    if let Some(saved) = saved {
+                        if saved.content.tokens().iter().any(|t| t.token().id() == &id) {
+                            saved.failed_previews.push(id);
+                        }
+                    }
+                    return;
                 }
+                let message = if preview {
+                    e.message
+                } else {
+                    format!("Couldn't add that picture: {}", e.message)
+                };
                 if let Some(pane) = self.pane() {
-                    pane.update(cx, |p, cx| {
-                        p.show_error(format!("Couldn't add that picture: {}", e.message), cx)
-                    });
+                    pane.update(cx, |p, cx| p.show_error(message, cx));
+                } else {
+                    use gpui_kit::component::WindowExt as _;
+                    window.push_notification(message, cx);
                 }
             }
         }
@@ -2091,12 +2244,14 @@ impl Composer {
         self.hover_serial += 1;
         self.hovered_chip = None;
         self.peek_shown = None;
-        let paths = Self::chips_in(target, cx)
+        let pictures = Self::chips_in(target, cx)
             .iter()
-            .filter_map(|(_, chip)| self.picture_path(chip))
-            .map(|p| p.to_string_lossy().into_owned())
+            .filter_map(|(_, chip)| {
+                let path = self.picture_path(chip)?.to_string_lossy().into_owned();
+                Some((path, self.pictures.get(chip)?.place.clone()))
+            })
             .collect();
-        let opened = crate::viewer::open_from_composer(paths, &chosen, window, cx);
+        let opened = crate::viewer::open_from_composer(pictures, &chosen, window, cx);
         let ok = opened.is_some();
         #[cfg(feature = "automation")]
         {
@@ -2260,7 +2415,8 @@ impl Composer {
                 .border_1()
                 .border_color(edge)
                 .overflow_hidden()
-                .bg(style::chip_fill(cx));
+                .bg(style::chip_fill(cx))
+                .children(chip.map(|c| c.place.tracker()));
             let tile = match image {
                 Some(image) => tile.child(
                     img(crate::rows::markdown::file_picture(&image.path))
@@ -2382,6 +2538,21 @@ impl Composer {
                 .size(side)
                 .rounded_full()
         };
+        if self.waiting_for_card.is_some() {
+            return circle()
+                .id("composer-waiting-for-card")
+                .test_support()
+                .role(Role::ProgressIndicator)
+                .aria_label("Checking the reply")
+                .bg(style::send_faint_fill(cx))
+                .child(
+                    Spinner::new()
+                        .color(style::quiet_text(cx))
+                        .with_size(px(18.)),
+                )
+                .tip("Checking the reply")
+                .into_any_element();
+        }
         if self.loading_pictures(cx) && (!running || self.has_send_content(cx)) {
             return circle()
                 .id("composer-loading-picture")
@@ -2392,7 +2563,7 @@ impl Composer {
                 .child(
                     Spinner::new()
                         .color(style::quiet_text(cx))
-                        .with_size(px(14.)),
+                        .with_size(px(18.)),
                 )
                 .tip("Loading picture")
                 .into_any_element();
@@ -2409,7 +2580,7 @@ impl Composer {
                 .child(
                     Spinner::new()
                         .color(style::quiet_text(cx))
-                        .with_size(px(14.)),
+                        .with_size(px(18.)),
                 )
                 .tip("Starting the thread")
                 .into_any_element();
@@ -2424,7 +2595,7 @@ impl Composer {
                 .child(
                     Spinner::new()
                         .color(style::quiet_text(cx))
-                        .with_size(px(14.)),
+                        .with_size(px(18.)),
                 )
                 .tip("Stopping")
                 .into_any_element();
@@ -2446,10 +2617,10 @@ impl Composer {
                 .aria_label("Stop")
                 .cursor_pointer()
                 .bg(bg)
-                // A filled square, as the Swift app's `stop.fill` at 9 pt bold:
+                // A filled square, as the Swift app's `stop.fill`:
                 // Lucide's Square is only an outline (12 Nov, Mike: "This stop
                 // button doesn't look quite right").
-                .child(div().size(px(9.)).rounded(px(2.)).bg(fg))
+                .child(div().size(px(12.)).rounded(px(2.5)).bg(fg))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.stop(cx)))
                 .tip(stop_tip)
                 // Its key to the left while ⌘ is held (key_hints.rs).
@@ -2460,10 +2631,10 @@ impl Composer {
                 ))
                 .into_any_element();
         }
-        let tip = if self.paused_coordinator(cx).is_some() {
-            "Resume this coordinator before sending work"
-        } else if running {
+        let tip = if running {
             "Send (into this turn)"
+        } else if self.schedules_from_send(cx) || !self.send_choices(cx).is_empty() {
+            "Send (Return). Right-click for more options"
         } else {
             "Send (Return)"
         };
@@ -2482,7 +2653,7 @@ impl Composer {
             .child(
                 self.hopping(
                     Icon::from(IconName::ArrowUp)
-                        .with_size(px(14.))
+                        .with_size(px(18.))
                         .text_color(fg)
                         .into_any_element(),
                 ),
@@ -2529,6 +2700,8 @@ impl Composer {
         let hover_target = this.clone();
         let click_target = this.clone();
         let token_owner = this.clone();
+        let task_drop = this.clone();
+        let pr_drop = this.clone();
         let thread_drop = this.clone();
         let file_drop = this.clone();
         let drop_target = this;
@@ -2543,6 +2716,12 @@ impl Composer {
                 if (action.shift && this.shift_return(window, cx))
                     || (!action.shift && this.palette_key(PaletteKey::Enter, window, cx))
                 {
+                    cx.stop_propagation();
+                }
+            }))
+            // A number picks an answer on the open card while the box is empty.
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.number_key(event, window, cx) {
                     cx.stop_propagation();
                 }
             }))
@@ -2593,6 +2772,18 @@ impl Composer {
                         this.caret_to_drop(&target, at, cx);
                         this.take_drop_in(&target, paths.paths().to_vec(), window, cx);
                     });
+                }
+            })
+            .on_drop(move |task: &crate::task_pills::Pill, window, cx| {
+                if let Some(this) = task_drop.upgrade() {
+                    let at = window.mouse_position();
+                    this.update(cx, |this, cx| this.take_task_drop(task, at, window, cx));
+                }
+            })
+            .on_drop(move |pr: &crate::pr_pills::PrPill, window, cx| {
+                if let Some(this) = pr_drop.upgrade() {
+                    let at = window.mouse_position();
+                    this.update(cx, |this, cx| this.take_pr_drop(pr, at, window, cx));
                 }
             })
             .on_drop(
@@ -2646,6 +2837,22 @@ impl Composer {
                     .on_token_click(move |event, window, cx| {
                         if let Some(this) = click_target.upgrade() {
                             this.update(cx, |this, cx| {
+                                if let Some(id) = this
+                                    .mentions
+                                    .get(event.token().id())
+                                    .and_then(|c| c.url.strip_prefix("task:"))
+                                {
+                                    let id = id.to_owned();
+                                    let app = this.app.clone();
+                                    window.defer(cx, move |window, cx| {
+                                        if let Some(app) = app.upgrade() {
+                                            app.update(cx, |app, cx| {
+                                                app.open_workspace_task(&id, window, cx)
+                                            });
+                                        }
+                                    });
+                                    return;
+                                }
                                 if this.open_file_chip(event.token().id(), cx) {
                                     return;
                                 }
@@ -2716,16 +2923,15 @@ impl Render for Composer {
             if let Some(restore) = self.restore.take() {
                 self.apply_restore(restore, window, cx);
             }
+            self.put_leftover_in_box(window, cx);
         }
         self.renumber_chips(cx);
         // With answers picked the box is for anything else; under asks with
         // none picked it's the way to answer in other words.
         let moving = self.moving_line(cx);
-        let paused_coordinator = self.paused_coordinator(cx).is_some();
         let placeholder: SharedString = match &moving {
             Some(line) => line.clone().into(),
             None if self.editing.is_some() => "Your message…".into(),
-            None if paused_coordinator => "Coordinator is paused. Resume above to send…".into(),
             None => self.card_placeholder(cx).into(),
         };
         if self.shown_placeholder != placeholder {
@@ -2743,15 +2949,17 @@ impl Render for Composer {
         let locked = creating || moving.is_some();
         let send_button = self.render_send_button(running, creating, cx);
         // Right-click it to send the message later (composer_send.rs).
-        let send_button = self.with_send_menu(send_button, cx);
+        let show_corner = !creating
+            && self.waiting_for_card.is_none()
+            && !self.loading_pictures(cx)
+            && (!running || self.can_send(cx));
+        let send_button = self.with_send_menu(send_button, show_corner, cx);
         let controls = self.render_controls(send_button, window, cx);
-        // The box: the limit box, paused coordinator banner and open card, each
-        // over a line, then the message.
-        let paused_banner = self.render_paused_coordinator_box(cx);
+        // The box: the limit box and open card, each over a line, then the
+        // message.
         let limit = self.render_limit_box(window, cx);
-        // A thread on a virtual runner whose login needs a cloud token
-        // (token_card.rs), in the same place.
-        let token_card = self.render_token_card(window, cx);
+        // A thread waiting for Cloud (cloud_card.rs), in the same place.
+        let cloud_card = self.render_cloud_card(cx);
         // An edit is a message of its own: the open card waits for after it.
         let card = if self.editing.is_some() {
             None
@@ -2788,10 +2996,12 @@ impl Render for Composer {
         let review_chips = self.render_review_pane_chips(cx);
         let needs_you = self.open_card(cx).is_some_and(|c| !c.is_done());
         // The slash palette, on the box's top edge, or else the # thread
-        // picker, on the text's (thread_palette.rs).
+        // picker or the : emoji list, on the text's (thread_palette.rs,
+        // emoji_palette.rs).
         let palette = self.render_palette(window, cx);
         let thread_picker = if palette.is_none() {
             self.render_thread_picker(window, cx)
+                .or_else(|| self.render_emoji_picker(cx))
         } else {
             None
         };
@@ -2809,6 +3019,13 @@ impl Render for Composer {
             let room = (self.card_width.get() - style::zoomed(style::COMPOSER_RADIUS) * 2.).max(0.);
             crate::viewer::action_chips(&summary, room, &icons, window, cx)
         });
+        // A running council: its bears behind the box, and its stages with
+        // Finish now and Stop in the box's top (council_bar.rs).
+        let covered = palette.is_some() || thread_picker.is_some();
+        let chips_place = shelves.is_some().then(|| self.chips_place.clone());
+        let (council_bears, council_strip) = self
+            .render_council(covered, chips_place.clone(), cx)
+            .unzip();
         // Claude refused the last turn: the offer to carry on with Codex,
         // just above the box (RefusalOffer).
         let refusal = match (&self.thread_id, self.app.upgrade()) {
@@ -2858,22 +3075,8 @@ impl Render for Composer {
                     .w_full()
                     .max_w(px(style::MAX_CONTENT_WIDTH))
                     .children(refusal)
-                    // Overlapping the box's border, so the two read as one piece.
-                    // The chips themselves measured for the tour's Patches step.
-                    .when_some(shelves, |s, shelves| {
-                        s.child(
-                            div()
-                                .px(px(style::COMPOSER_RADIUS))
-                                .mb(gpui_kit::px(-0.5))
-                                .child(h_flex().child(
-                                    div().relative().flex_none().child(shelves).children(
-                                        crate::tour::mark(
-                                            threadbear_core::tour::Target::ActionChips,
-                                        ),
-                                    ),
-                                )),
-                        )
-                    })
+                    .children(council_bears)
+                    .children(shelves.map(|shelves| chips_on_edge(shelves, chips_place)))
                     .child(
                         div()
                             .relative()
@@ -2917,8 +3120,8 @@ impl Render for Composer {
                                     window.prevent_default();
                                 }),
                             )
-                            .children(token_card)
-                            .children(paused_banner)
+                            .children(council_strip)
+                            .children(cloud_card)
                             .children(limit)
                             .children(card)
                             .child(body)
@@ -2956,6 +3159,36 @@ impl Render for Composer {
             )
             .children(self.render_peek(cx))
     }
+}
+
+/// The folder's action chips on the box's edge, overlapping its border, so the
+/// two read as one piece. Measured into `place` for a council's bears.
+fn chips_on_edge(shelves: impl IntoElement, place: Option<Rc<Cell<Bounds<Pixels>>>>) -> Div {
+    let chips = div()
+        .relative()
+        .flex_none()
+        .child(shelves)
+        .children(place.map(measured));
+    div()
+        .px(px(style::COMPOSER_RADIUS))
+        .mb(gpui_kit::px(-0.5))
+        .child(h_flex().child(chips))
+}
+
+/// Keeps where its parent, which should be `relative()`, was drawn. One that
+/// moved draws again, for what was laid out by it.
+fn measured(place: Rc<Cell<Bounds<Pixels>>>) -> impl IntoElement {
+    canvas(
+        move |bounds, window, _| {
+            if place.replace(bounds) != bounds {
+                window.request_animation_frame();
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+    .size_full()
 }
 
 /// A text box with no frame and none of the kit's padding inside it, so its
@@ -3088,6 +3321,11 @@ pub(crate) fn is_picture(path: &Path) -> bool {
     )
 }
 
+pub(crate) fn is_svg(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+}
+
 /// Whether a picked file is Markdown, which "+" takes besides pictures. It
 /// goes in as its path, as a dropped document does, for the agent to read.
 pub(crate) fn is_markdown(path: &Path) -> bool {
@@ -3146,8 +3384,18 @@ pub(crate) fn snapshot_picture(file: &std::fs::File, path: &Path) -> std::io::Re
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| std::io::Error::other("The picture has no filename"))?;
-    let kept =
-        threadbear_core::private_file::snapshot(file, folder.path(), name, 100 * 1024 * 1024)?;
+    let limit = if is_svg(path) {
+        image_budget::SVG_MAX_BYTES as u64
+    } else {
+        100 * 1024 * 1024
+    };
+    if file.metadata()?.len() > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::FileTooLarge,
+            "Picture too large",
+        ));
+    }
+    let kept = threadbear_core::private_file::snapshot(file, folder.path(), name, limit)?;
     STAGED
         .lock()
         .unwrap_or_else(|e| e.into_inner())

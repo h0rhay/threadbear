@@ -24,6 +24,10 @@
 //   --test-reporter=<name or path> --test-reporter-destination=<stdout,
 //       stderr or a file>, in pairs, as many as wanted
 //   --test-timeout=<ms>  --test-force-exit  --test-concurrency=<n>
+//   --file-limit=<ms>    a file's process still there after this long is
+//       killed, and the file fails by name (default 20 minutes; not on Windows)
+//   --memory-limit=<MB>  the same for one using more memory than this
+//       (default 4096; not on Windows)
 //   --times=<file>       read for the order, written with this run's times;
 //       <file>.failed keeps the files that failed, which go first next time
 //   --fail-fast=<file>   stop at the first file with a failing test, and
@@ -34,6 +38,7 @@
 // The files are paths from runner/, or globs, as node takes them. It
 // exits 1 when a test failed, as node does. Plain .mjs so node loads it
 // without a loader.
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -51,6 +56,8 @@ let forceExit = false;
 let concurrency = true;
 let times;
 let failFast;
+let fileLimit = 20 * 60_000;
+let memoryLimit = 4096;
 for (const arg of process.argv.slice(2)) {
   const [flag, value] = arg.startsWith('--') ? [arg.split('=')[0], arg.slice(arg.indexOf('=') + 1)] : ['', arg];
   if (flag === '--test-reporter') reporters.push(value);
@@ -59,6 +66,8 @@ for (const arg of process.argv.slice(2)) {
   else if (flag === '--test-timeout') timeout = Number(value);
   else if (flag === '--test-force-exit' && !arg.includes('=')) forceExit = true;
   else if (flag === '--test-concurrency') concurrency = Number(value);
+  else if (flag === '--file-limit') fileLimit = Number(value);
+  else if (flag === '--memory-limit') memoryLimit = Number(value);
   else if (flag === '--times') times = value;
   else if (flag === '--fail-fast' && arg.includes('=') && value) failFast = value;
   else if (flag === '') patterns.push(value);
@@ -78,7 +87,7 @@ if (process.execArgv.some((a) => filters.test(a)) || filters.test(process.env.NO
 }
 if (reporters.length === 0 && destinations.length === 0) reporters.push('spec');
 if (reporters.length === 1 && destinations.length === 0) destinations.push('stdout');
-if (reporters.length !== destinations.length || (timeout !== undefined && !(timeout > 0))
+if (reporters.length !== destinations.length || (timeout !== undefined && !(timeout > 0)) || !(fileLimit > 0) || !(memoryLimit > 0)
   || (concurrency !== true && !(Number.isInteger(concurrency) && concurrency > 0))) {
   console.error('run-test-files.mjs: each --test-reporter needs a --test-reporter-destination, and the numbers must be numbers');
   process.exit(2);
@@ -180,6 +189,92 @@ for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
     setTimeout(() => process.exit(code), 10_000).unref();
   });
 }
+// /usr/bin/git checks the Xcode licence again for each worker's private
+// HOME. Resolve Apple's Git once here. Its git-core directory has a link
+// to that same binary, without putting all of Xcode's tools ahead of ours.
+async function useAppleGit() {
+  const dirs = (process.env.PATH ?? '').split(':');
+  const index = dirs.findIndex((dir) => path.join(dir, 'git') === '/usr/bin/git');
+  if (index < 0) return;
+  try {
+    const opts = { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 };
+    if (path.normalize(execFileSync('/usr/bin/which', ['git'], opts).trim()) !== '/usr/bin/git') return;
+    const git = execFileSync('/usr/bin/xcrun', ['--find', 'git'], opts).trim();
+    if (!path.isAbsolute(git) || git.includes(':') || git === '/usr/bin/git') return;
+    const core = path.resolve(path.dirname(git), '../libexec/git-core');
+    // A developer directory owned by another account would invalidate
+    // the entire PATH for workers that use strict program lookup.
+    const { resolveProgramOnPath } = await import('../../src/script-trust.ts');
+    const lookup = resolveProgramOnPath('git', [core], { strict: true, top: path.resolve(import.meta.dirname, '../../..') });
+    if (!lookup.ok || lookup.resolved?.real !== fs.realpathSync(git)) return;
+    dirs.splice(index, 0, core);
+    process.env.PATH = dirs.join(':');
+  } catch {
+    // No developer tools or a different layout: leave the usual lookup alone.
+  }
+}
+if (process.platform === 'darwin') await useAppleGit();
+
+// --test-timeout is for a test, not for the process its file runs in: one
+// that freezes as it exits (Node 24's deadlock, in clean-env.ts) was waited on
+// for good, and held the Hetzner runner's update for ten hours (22 Dec 2026).
+// Killed, the file fails by name, and the update or check runs it again alone.
+// Counted in looks rather than by the clock, so a Mac's sleep doesn't count.
+// SIGKILL, as a frozen process doesn't answer SIGTERM if it handles it.
+//
+// And one that takes too much memory: when a comparison of two big values
+// fails, Node 22 to 26 copies its working data for every line that differs, so
+// a failed deepEqual of two 8,000-item lists took 3.7 GB, and bigger ones
+// filled a 48 GB Mac (issue 201; nodejs/node#68107 is the fix). It's outside
+// the JS heap, so --max-old-space-size doesn't stop it, and macOS has no limit
+// a file's own process would inherit. Only the file's process is measured, not
+// what its tests start.
+//
+// One look at a time, and none holds this process open: on a busy Mac a slow
+// ps kept a run going after its files were done (a fork's check-up, Dec 2026).
+// One still going after a minute is given up on.
+const killedFor = new Map();
+function killStuckFiles() {
+  const every = Math.min(2000, fileLimit / 20);
+  const since = new Map();
+  let look = 0;
+  let ps;
+  let psAt = 0;
+  const kill = (pid, file, why) => {
+    killedFor.set(key(file), why);
+    console.error(`run-test-files.mjs: ${file} was ${why}, so its process was killed`);
+    try { process.kill(pid, 'SIGKILL'); } catch { /* it just ended */ }
+  };
+  setInterval(() => {
+    look++;
+    if (ps) {
+      if (performance.now() - psAt > 60_000) ps.kill('SIGKILL');
+      return;
+    }
+    psAt = performance.now();
+    ps = execFile('ps', ['-A', '-o', 'pid=,ppid=,rss=,args='], { maxBuffer: 64 * 1024 * 1024 }, (error, out) => {
+      ps = undefined;
+      if (error) return;
+      const now = new Set();
+      for (const line of out.split('\n')) {
+        const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(.*?)\s*$/.exec(line);
+        const file = m && Number(m[2]) === process.pid && files.find((f) => m[4].endsWith(` ${f}`));
+        if (!file) continue;
+        const pid = Number(m[1]);
+        const mb = Math.round(Number(m[3]) / 1024);
+        now.add(pid);
+        if (!since.has(pid)) since.set(pid, look);
+        if (mb > memoryLimit) kill(pid, file, `using ${mb} MB of memory (the limit is ${memoryLimit} MB; a failed comparison of two big values can do this)`);
+        else if ((look - since.get(pid)) * every >= fileLimit) kill(pid, file, `still running after ${Math.round(fileLimit / 1000)} s`);
+      }
+      for (const pid of since.keys()) if (!now.has(pid)) since.delete(pid);
+    });
+    for (const h of [ps, ps.stdin, ps.stdout, ps.stderr]) h?.unref();
+  }, every).unref();
+  process.on('exit', () => ps?.kill('SIGKILL'));
+}
+if (process.platform !== 'win32') killStuckFiles();
+
 const stream = run({
   files: order.map(([f]) => f),
   concurrency: concurrency === true ? defaultConcurrency() : concurrency,
@@ -208,6 +303,19 @@ const fileItself = (d) => d.nesting === 0 && d.entryFile === undefined && (d.lin
 const passedFiles = new Set();
 const failedFiles = new Set();
 const failedTests = [];
+// A file can fail with every test in it passing or none run: its process
+// crashed, was killed or froze. Of the 24 landing checks that needed a second
+// run from 8 to 24 Dec 2026, 12 said nothing of what failed. So the file is
+// named in the tests' place, with how its process ended.
+const namedIn = new Set();
+// Before Node 24.22, a helper's failing test doesn't say which file it was
+// in, so no file can be said to name none.
+let namedNowhere = false;
+const endedHow = new Map();
+const noteEnd = (file, error) => {
+  const how = killedFor.has(file) ? `killed for ${killedFor.get(file)}` : error?.signal ? `killed by ${error.signal}` : error?.exitCode ? `exit ${error.exitCode}` : undefined;
+  if (how) endedHow.set(file, how);
+};
 const runFiles = new Set(order.map(([f]) => key(f)));
 const recordFail = (file) => {
   failedFiles.add(file);
@@ -222,7 +330,10 @@ const recordFail = (file) => {
 stream.on('test:complete', (d) => {
   if (!fileItself(d) || stopped.signal.aborted) return;
   if (d.details?.passed) passedFiles.add(key(d.file));
-  else if (d.details?.passed === false) recordFail(key(d.file));
+  else if (d.details?.passed === false) {
+    noteEnd(key(d.file), d.details.error);
+    recordFail(key(d.file));
+  }
 });
 stream.on('test:fail', (d) => {
   if (typeof d.file !== 'string' || d.todo !== undefined || stopped.signal.aborted) return;
@@ -232,14 +343,20 @@ stream.on('test:fail', (d) => {
   // Before Node 24.22 there's no entryFile: the helper isn't a file this
   // run was given, and the test file's own test:complete says it failed.
   const file = key(d.entryFile ?? d.file);
-  if (d.entryFile === undefined && !runFiles.has(file)) return;
+  if (d.entryFile === undefined && !runFiles.has(file)) {
+    namedNowhere = true;
+    return;
+  }
+  if (fileItself(d)) noteEnd(file, d.details?.error);
+  else namedIn.add(file);
   recordFail(file);
 });
 process.on('exit', () => {
   if (failFast && failedFiles.size > 0) {
     const unfinished = order.map(([f]) => key(f)).filter((f) => !passedFiles.has(f) && !failedFiles.has(f));
     try {
-      fs.writeFileSync(failFast, `${JSON.stringify({ failed: [...failedFiles], tests: failedTests, unfinished })}\n`);
+      const unnamed = [...failedFiles].filter((f) => !namedNowhere && !namedIn.has(f)).map((f) => `${f} (the file, naming no test${endedHow.has(f) ? `: ${endedHow.get(f)}` : ''})`);
+      fs.writeFileSync(failFast, `${JSON.stringify({ failed: [...failedFiles], tests: [...failedTests, ...unnamed], unfinished })}\n`);
     } catch (e) {
       console.error(`run-test-files.mjs: could not write ${failFast}: ${e.message}`);
       process.exitCode = 1;

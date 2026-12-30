@@ -11,10 +11,26 @@ videos, sounds and pages. It returns
 promptly, with the review's id and the `review:<id>` link that opens it
 from an ask or a message (see Needs you); the agent may finish its turn
 while Mike reviews the options.
-The app shows a compact card outside work groups. Opening it opens a
-resizable, modeless window that steps through every shot of every option,
-then shows the options side by side, with the options to tick, one reply
-box and Send down the right; arrival never steals focus.
+The desktop opens the card in a pane beside the thread.
+
+Give every option a short `question`
+(the tab name, up to 60 characters) for several independent decisions.
+Use distinct option IDs across the review. Each question has a pickable
+option and at most one `suggested: true`. The original flat list and limits
+stay in place. Without question names all old behaviour is unchanged,
+and one `suggested: true` there is taken as `recommended` (stored as that).
+One `reviews.save` draft holds the whole set. Each question has one pick,
+or its name in `noneFor` (reject the choices) or `later` (leave it open).
+An untouched question blocks submission. A global `none` rejects all.
+Older boards show the question in each title and can answer all at once.
+A typed message outside this draft leaves a review with two or more
+questions open, and one put off with `later`. One with a single question is
+an ordinary review, so the message supersedes it.
+
+One `reviews.respond` commits a single answer and queue entry. Any deferred
+questions get a fresh pending card in the same write, with their own copies
+of the media. A repeated request returns the original turn. Only choices
+from resolved questions can appear in the passed-over list.
 
 An option can have several shots (its overview, a state mid-interaction, a
 detail) and a live `url`. Agents used to pass extra shots as options of
@@ -76,7 +92,7 @@ The following RPCs take full thread/review IDs. Unknown IDs are errors.
 
 | method | params | result |
 |---|---|---|
-| `reviews.create` | `{ threadId, title, note?, options: { id, title, path?, shots?: { path, title?, note? }[], url?, note?, reference? }[] }` | `{ review: DesignReview }` |
+| `reviews.create` | `{ threadId, title, note?, options: { id, title, path?, shots?: { path, title?, note? }[], url?, note?, reference? }[] }` | `{ review: DesignReview, pageProblems?: { option, shot, problem: 'blank' \| 'failed' \| 'undrawn', error? }[] }`; `pageProblems` names the pages whose still came out wrong, `shot` counting from 1 |
 | `reviews.get` | `{ threadId, reviewId }` | `{ review: DesignReview }`; `reviewId` may be the start of one (8 or more characters) that names only it, among every review the thread has |
 | `reviews.list` | `{ threadId }` | `{ reviews: DesignReview[] }` pending reviews only, oldest first |
 | `reviews.save` | `{ threadId, reviewId, revision, draft: ReviewDraft }` | `{ review: DesignReview }` |
@@ -95,17 +111,28 @@ ffmpeg's waveform, light on dark (a plain dark card when
 none can), is its `image`, which thumbnails and older clients show. A
 page comes in a folder of its own with the files it names (`src`, `href`,
 `url()`, a stylesheet's own) from its folder down, at most 100 files and
-50 MB; never anything above its folder, nor other pages it links to. The
-Mac canvas keeps the page's static snapshot until its header's Interact
-button is pressed. Double-click only looks closer, preserving marks and notes.
-Interact runs that single self-contained HTML file in the sealed live-pages
-runtime: scripts on, no network or sibling files, dialogs, popups, external
-navigation or printing. Buttons, tabs, toggles and local state work offline.
-Only one card runs per comparison window. Stop, a marking tool, a change of
-review, closing the window or leaving valid canvas bounds destroys its view
-and restores the original snapshot. The top tools and Stop stay outside the
-native overlay. Live pages are standard (since 1 Dec 2026), with no experiment to gate them.
-The stage's ordinary page preview keeps scripts off.
+50 MB; never anything above its folder, nor other pages it links to. A page
+can say how big it's drawn, `<meta name="viewport" content="width=1280,
+height=800">` (each side 160 to 4096): its `media` carries that `width` and
+`height`, its still has that shape, and the desktop lays it out at that width
+and scales it to fit. One that doesn't is laid out 1,024 wide in its still's
+shape. `show_options` tells the agent when a page hasn't, and refuses once,
+in words, a picture with a page of the same name beside it, as that's nearly
+always a screenshot of the page (at least 130 of December 2026's options
+were). On a Mac a page's still is the page as WebKit draws it a moment after
+it opens, with its scripts run and its fades finished, light or dark as the Mac is, and nothing
+loaded but its own files (`runner/src/page-stills.ts`). Quick Look, which runs no scripts,
+still draws one WebKit couldn't. The agent is told of a page that came out one
+flat colour (`blank`), threw an error (`failed`) or wasn't drawn with its
+scripts (`undrawn`). A runner that isn't on a Mac refuses once a page with
+nothing to see until its script runs, whose still would be blank (101 of the
+1,583 pages in reviews kept up to 25 Dec 2026 were). The agent writes what the
+page first shows into its HTML, or calls again as it was when only a script can
+draw it.
+The desktop's review pane runs a page live in the sealed live-pages runtime
+(since 7 Dec 2026): scripts on, no network or sibling files, dialogs, popups,
+external navigation or printing. Buttons, tabs, toggles and local state work.
+A page can name its own things `open` and `print`.
 The iPhone opens delivered HTML media full screen in its existing sealed
 live-pages sandbox. The website keeps snapshots: browser iframes cannot
 disable WebRTC as the native runtimes do, so scripts never run there. A video
@@ -142,7 +169,9 @@ the thread's reading size beside the reply box. The review's card in the
 thread shows the note and each option's small picture and name. So `show_options`' answer tells the agent
 that each option's note is read there, and not to list or describe the
 options again in its reply (`REVIEW_NOTE` in `runner/src/threadbear-mcp.ts`).
-Nothing changed in these RPCs.
+For a choice of up to six previews, the agent also puts the pickable
+options on the Needs you card alongside the review link. Each answer says
+what picking it does. Reference pictures stay in the review only.
 
 Reply pictures: a picture pasted or dropped in the window's reply box is a
 chip, as in the thread's box, imported with `media.import` and sent in the
@@ -261,8 +290,8 @@ with the same response never add another reply.
 Both Claude and Codex receive `threadbear.show_options` through the shared
 MCP tool definitions, bound to the calling thread. Its schema matches
 `reviews.create` without `threadId`; it returns the review ID and explains
-that the choice/notes will arrive as a later message. The existing URL
-patch panels are independent of these review windows. Reviews take
+that the choice/notes will arrive as a later message. A thread's web page
+panels are independent of these review windows. Reviews take
 pictures, videos, sounds and pages, with a live `url` per option opened in the
 browser; overlays are deferred.
 
@@ -301,7 +330,7 @@ reply-picture limit (10 MB) or in a format the phone
 doesn't take is shrunk to a JPEG first, and one that can't be sent at all
 comes with `preview: false`, so the phone says so rather than waiting.
 
-Backend API 106 adds the comparison board. Each shot can carry the agent's
+Backend API 106 adds the agent's marks, media and marking up. Each shot can carry the agent's
 `marks` (`[{ kind, box, note?, ink }]`, as on the shot, with `ink` filled
 in as `yellow` when the agent gave none) and `media`, an opaque source
 named like a still's, for a video (`video/mp4`, `video/quicktime`) or
@@ -331,9 +360,24 @@ a pending review is checked for that: a retry of an answer that already
 went through is the same answer (a quiet success), and any other answer
 to an answered review is refused as answered.
 
+A review with several questions gives each option its `question`, its
+`optionTitle` (its title alone; `title` has the question in front, for an app
+that doesn't group them) and `suggested`. Backend API 189 lets the phone
+answer each as the desktop's tray does: the answer's draft takes `noneFor`
+and `later`, lists of question names (None of these, Decide later), and the
+draft or response the phone reads has them too. The runner says
+`perQuestion: true` on a review only when it and its backend take them, and
+an app offers the two only then: without it every question needs a pick. A
+shot's own `note` comes on the shot, and an option with any such note has
+`ownNote`, its own words alone (empty with none); `note` still has them all
+together, for an app from before 189.
+
 The phone's Reviews sheet opens from the pending-review button or a
-`review:<id>` link. It shows reference and recommended options, each shot's
-still, multiple picks, none, per-option notes and a reply. A delivered HTML
+`review:<id>` link. It shows one option at a time, as the desktop's pane
+does: its shots one under the other with the agent's notes under each, and a
+strip of every option along the bottom, a question at a time. It shows
+reference and recommended options, multiple picks (one a question), and a
+reply. A delivered HTML
 file opens full screen with Interact, using the sealed iOS live-pages
 sandbox and Stop to dismiss. HTML, videos and sounds stay on the Mac before
 API 106 or over 10 MB; the phone labels unavailable media's stills (a shot's `kind` is `image`, `video`, `audio` or
@@ -384,7 +428,7 @@ type ReplyButton = {
     threadTitle: string // its title when made
     text: string        // at most 20,000 characters
   }
-  panel?: {             // another folder's patch panel, opened beside this thread
+  panel?: {             // another folder's web panel, a plugin's or a built-in one, opened beside this thread
     cwd: string         // the folder, checked when made
     panelId: string     // its web panel's id there, checked when made
     title: string       // its title then: "YouTube"
@@ -400,22 +444,29 @@ type ReplyButton = {
 | `buttons.list` | `{ threadId }` | `{ buttons: ReplyButton[] }` every button the thread has, oldest first |
 
 **Panel buttons.** Mike asked on 18 Nov 2026 for the Daily brief's "Go
-through comments" to open the YouTube patch's panel (from
+through comments" to open the YouTube panel (from
 `yt-channel-manager`) rather than start a thread, as he'd write his
-comment replies there. A patch's panels only show for threads in its
+comment replies there. That panel only shows for threads in its
 folder, so `add_button`'s `panel: { folder, panel }` names a folder and one
-of its web panels, by id or title, found as a thread there would have
-them (a list panel, which the runner renders for a thread in that folder,
-is refused). Pressing it adds that panel to the pressing thread's
+of its web panels: a plugin's that works there, or a built-in one. It's found by its id, its
+title, or the last part of its id (`youtube` for `plugin.yt-panel.youtube`), in any
+capitals. A list panel, which the runner renders for a thread in that folder,
+is refused. A button from when the panel was a patch's (`youtube.youtube`) finds the
+plugin's by that last part too. Pressing it adds that panel to the pressing thread's
 `panels`, from then on, and asks for it to be shown as `show_panel` does
 (a `panelRequest`), on every press: it opens a panel rather than doing a
-job, so it's never spent, and the agent hears nothing of it. The panel's
-`badge` and `summary` run in its folder whenever the thread's patches are
-read, as for that folder's own threads, which is what starts a patch's
-server (the YouTube patch's badge starts its page's). A press runs that
-one panel's `badge` and `summary` and shows it, without waiting for the
-rest of the thread's patches (on a busy runner that wait once kept the
-panel away for 13 minutes, 23 Nov 2026). A client handed a `panelRequest` for a panel the summary
+job, so it's never spent, and the agent hears nothing of it. A press reads that one panel
+again (its badge, its summary and whether it's there, which is what starts the YouTube
+page's server) and then shows it, without waiting for anything else the thread shows (on
+a busy runner that wait once kept the panel away for 13 minutes, 23 Nov 2026). It's then
+read as often as the folder's own threads read it.
+
+The plugin's own rules hold ("Where it's on" in [plugins.md](plugins.md)): what it reads runs
+in that folder, only once **Start** has been pressed there and only in a thread with Full
+access. Until Start has been, a page from this computer isn't shown and the press says so, as
+nothing would be there.
+
+A client handed a `panelRequest` for a panel the summary
 doesn't have yet waits for the summary that brings it. Its `id` is
 `<panelId>@<8 hex of its folder's hash>` and it has `from`, its folder,
 so nothing takes the thread for one of that folder's (the YouTube page
@@ -425,7 +476,7 @@ of its own, and the YouTube page then offers its recent threads and New
 thread for Ask Claude. A thread's newest press of each panel counts, so
 a brief that makes the same button every day still has one panel. A
 folder that has gone by the press fails it; a panel that isn't there
-once the patches are read again (its patch broke, or its `when` hid it)
+once it's read (its plugin was turned off, or it has nothing to show)
 is saved as `failed` after the press. Only this runner's apps show it: the
 phone and the website get start and send buttons only, so a panel
 button's link is drawn there as its words.
@@ -508,9 +559,10 @@ Persisted event types (stored in `events.ndjson`, returned by `threads.events`):
 
 | type | fields |
 |---|---|
-| `user.message` | `text`, `images: ImageRef[]`, `answers?: AskAnswer[]` (the open card's asks it answers, as `threads.send` gave them: for showing, the agent only gets `text`), `origin?: "runner" \| "schedule" \| "phone"` (`runner` when the runner sent the message by itself, such as the resume after a restart, or one of its own tools did, such as `tb red-watch`'s news of CI on main (connection.md, `threads.send`); `schedule` when a schedule sent it, with `scheduleId`; `phone` when it came from the phone through the Convex mirror (Sync), and the agent then gets it after a line saying so and whether the user is at the Mac, though `text` keeps what was typed; absent for anything a person or client sent), `notOwner?: true` (sent with a thread's key or by an agent on another runner, not written by Mike: the turn it starts isn't his, and nothing reads it as his latest message; not on a thing he did himself that only isn't his writing, such as approving a plan), `wakeReason?: string` (only with `origin: "runner"`: what happened, in a few words, such as "The Threadbear GPUI app restarted onto daabd88f7"; a turn the runner's message started gets the same "14 h later" divider as one background work woke, saying this, or "Threadbear woke it" without one, unless a "Woke up" note already said so), `scheduleId?`, `editOf?: number` (the seq of the message this one replaced, see Editing a message), `sentAs?: string` (the `turnId` `threads.send` returned for a message that waited in the queue and then went into this running turn, as one sent while a cold thread compacts does; `tb send --wait` follows this turn instead) |
+| `user.message` | `text`, `images: ImageRef[]`, `answers?: AskAnswer[]` (the open card's asks it answers, as `threads.send` gave them less any `options`, `rule` and `extras`: for showing, the agent only gets `text`), `origin?: "runner" \| "schedule" \| "phone"` (`runner` when the runner sent the message by itself, such as the resume after a restart, or one of its own tools did, such as `tb red-watch`'s news of CI on main (connection.md, `threads.send`); `schedule` when a schedule sent it, with `scheduleId`; `phone` when it came from the phone through the Convex mirror (Sync), and the agent then gets it after a line saying so and whether the user is at the Mac, though `text` keeps what was typed; absent for anything a person or client sent), `notOwner?: true` (sent with a thread's key or by an agent on another runner, not written by Mike: the turn it starts isn't his, and nothing reads it as his latest message; not on a thing he did himself that only isn't his writing, such as approving a plan), `wakeReason?: string` (only with `origin: "runner"`: what happened, in a few words, such as "The Threadbear app restarted onto daabd88f7"; a turn the runner's message started gets the same "14 h later" divider as one background work woke, saying this, or "Threadbear woke it" without one, unless a "Woke up" note already said so), `reply?: { from, app?, subject?, text?, at?, url? }` (only with `origin: "runner"`: the email or direct message that woke the thread, for showing; hibernation.md, "The reply that woke it"), `scheduleId?`, `editOf?: number` (the seq of the message this one replaced, see Editing a message), `sentAs?: string` (the `turnId` `threads.send` returned for a message that waited in the queue and then went into this running turn, as one sent while a cold thread compacts does; `tb send --wait` follows this turn instead) |
 | `assistant.text` | `itemId`, `text` (complete markdown for that block), `summary?: true` (the turn's summary, written by the runner from `end_turn`; see "Needs you"), `givesWay?: true` (on a summary, with bullet replies off: see "The summary"), `narration?: true` (Claude sent this as a narration block, whose text reaches the runner only as a short summary of what the agent wrote, not its words: see Transient events), `final?: true` (with one reply, the agent's message after `end_turn`, the turn's reply: see "Needs you", One reply), `part?: number` (queued CLI part index 1, 2, … after an earlier CLI part rolled over with queued messages left). A later `assistant.text` with the same `itemId` replaces the earlier one where it stands |
 | `reasoning` | `itemId`, `text` (summary) |
+| `usage.banner` | `itemId`, `text`: the agent's harness saying in its reply that the login ran out (Antigravity's "⚠ Third-party quota reached. ... Resets in 77h19m34s.", or its whole-reply "Usage Limit Reached ..."), persisted in place of the `assistant.text` it streamed as (`isLimitBanner` in the ACP adapter). Kept for debugging, never shown: a client drops what streamed under that `itemId`, and the turn's failure and the pool's "Out of …" note say it (settings.md, "Moves in the transcript"). Not the preview, the reply or a mirrored message |
 | `tool.call` | `itemId`, `name` (raw tool name), `kind` (`command` \| `read` \| `edit` \| `write` \| `search` \| `web` \| `mcp` \| `task` \| `todo` \| `image` \| `other`; `image` is image generation), `title` (one line, e.g. "npm test" or "Edit src/a.ts"), `input` (object, large strings truncated to 16 KB) |
 | `tool.result` | `itemId` (matches the call), `ok`, `text` (truncated to 64 KB), `truncated`, `blobPath?`, `images: ImageRef[]` |
 
@@ -524,11 +576,11 @@ Persisted event types (stored in `events.ndjson`, returned by `threads.events`):
 | `plan.proposed` | `itemId`, `text` (Markdown): a "Plan first" plan waiting for Mike (see "Plan first") |
 | `plan.resolved` | `itemId`, `decision` (`go` \| `revise`): it was approved, or sent back for another go |
 | `turn.started` | `turnId`, `wokeBy?: {kind, description}[]`. A turn the agent starts by itself (a background task finished) has no `user.message` before it. `wokeBy` is on such a turn when background work finishing started it: each task that had finished since the last turn, `kind` as in `BackgroundTask` (`agent` \| `shell` \| `monitor` \| `other`), its `description` possibly empty. Clients mark the time between that turn and the one before it in the transcript (a "6 min later" divider, Mike 3 Nov). A `user.message` after `turn.started` was sent while the turn ran and went into it |
-| `turn.completed` | `turnId`, `outcome` (`completed` \| `interrupted` \| `failed`), `durationMs`, `costUsd?` (Codex turns have none), `usage?` (Claude: `{inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens}`; Codex: `{inputTokens, cachedInputTokens, cacheWriteTokens?, outputTokens, reasoningTokens}`), `error?`, `errorKind?` (`usageLimit` \| `contextWindow` \| `auth` \| `network`, when a failed turn's cause is known, so a client can offer the fix without reading `error`), `needs?` (`you` \| `nothing`), `asks?: Ask[]`, `next?: string[]` (with `nothing`: suggested follow-ups), `needsFrom?` (`tool` \| `text`): what a completed turn said it needs from Mike (Needs you), `review?: LabReviewLedger` (on the turn that answered a review by another lab's findings: see that) |
-| `asks.ticked` | `asksSeq`, `ticked: number[]` (indexes into that turn's `asks`, the whole set now ticked) and optional `resolved: number[]` (asks retired by the coordinator's task board, rule asks settled by an Add or Skip or in Librarian: needs-you.md, "Rule asks", or asks Mike already settled in another thread: needs-you.md, "Asks settled elsewhere"). Outside any turn. The latest event for an `asksSeq` gives that card's ticks. Resolved indexes stay resolved for that card |
-| `system.note` | `text` (e.g. "Resumed session", "Compacted the conversation", "Patch reseed added: action Reseed dev DB."), `wake?: true` on a background task's notification that went into the running turn, which the agent reads at its next step (see "Once a turn, or once a message"), `login?: true` on a note about the thread's login running out: its move to another one, its wait for room, or that wait being called off (Pools, "Moves in the transcript"), `savedMessage?: true` when an early Stop saved a message for the next send, `boxLost?: true` when a replacement cloud box had nothing to restore from its last machine, `outside?: true` on the notes that outside content holds the thread back and that Mike's message lifted it (outside.md, "Outside content"), `folder?: true` on the note that the thread's folder had gone, so it moved to the default folder ("Moved to the default folder, …"), `elsewhere?: true` on the note that an ask was ticked off the card because Mike settled it in another thread (needs-you.md, "Asks settled elsewhere"), `queuedUserInput?: boolean` on the note listing queued messages a restart stopped, `true` when any was someone's own (Updates, "Handovers"). Login, folder, saved-message, box-lost, outside and elsewhere notes, and the lines for a move to or from Hibernating or the archive, go up to the backend (Sync, "Messages"), so other Macs, the phone and the website show them |
+| `turn.completed` | `turnId`, `outcome` (`completed` \| `interrupted` \| `failed`), `durationMs`, `costUsd?` (Codex turns have none), `usage?` (Claude: `{inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens}`; Codex: `{inputTokens, cachedInputTokens, cacheWriteTokens?, outputTokens, reasoningTokens}`), `error?`, `errorKind?` (`usageLimit` \| `contextWindow` \| `auth` \| `network`, when a failed turn's cause is known, so a client can offer the fix without reading `error`), `needs?` (`you` \| `nothing`), `asks?: Ask[]`, `next?: string[]` (with `nothing`: suggested follow-ups), `needsFrom?` (`tool` \| `text`): what a completed turn said it needs from Mike (Needs you), `review?: LabReviewLedger` (on the turn that answered a review by another lab's findings: see that), `turnedAway?: string` (on a turn "Not it, keep waiting" stopped: the `turnId` of the message turned away, hibernation.md) |
+| `asks.ticked` | `asksSeq`, `ticked: number[]` (indexes into that turn's `asks`, the whole set now ticked) and optional `resolved: number[]` (rule asks settled by an Add or Skip or in Librarian: needs-you.md, "Rule asks", or asks Mike already settled in another thread: needs-you.md, "Asks settled elsewhere"). Outside any turn. The latest event for an `asksSeq` gives that card's ticks. Resolved indexes stay resolved for that card |
+| `system.note` | `text` (e.g. "Resumed session", "Compacted the conversation"), `wake?: true` on a background task's notification that went into the running turn, which the agent reads at its next step (see "Once a turn, or once a message"), `woke?: true` on a "Woke up …" with no message to the agent after it, `login?: true` on a note about the thread's login running out: its move to another one, its wait for room, or that wait being called off (Pools, "Moves in the transcript"), `savedMessage?: true` when an early Stop saved a message for the next send, `outside?: true` on the notes that outside content holds the thread back and that Mike's message lifted it (outside.md, "Outside content"), `folder?: true` on the note that the thread's folder had gone, so it moved to the default folder ("Moved to the default folder, …"), `elsewhere?: true` on the note that an ask was ticked off the card because Mike settled it in another thread (needs-you.md, "Asks settled elsewhere"), `queuedUserInput?: boolean` on the note listing queued messages a restart stopped, `true` when any was someone's own (Updates, "Handovers"), `startedThreadId?: string` on the note that a follow-up was started in a new thread (`threads.carryOn`), naming that thread, which the note's pill opens (on the phones, the website and another Mac from API 167), `reply?` on the note a Codex thread gets when an email or direct message it waited for came in, as `user.message` has it, `turnedAway?: string` on the "Back to waiting" note, as `turn.completed` has it. Login, folder, saved-message, outside, elsewhere, woke and started-thread notes, and the lines for a move to or from Hibernating or the archive, go up to the backend (Sync, "Messages"), so other Macs, the phone and the website show them. The desktop draws a note as a pill (its kind's icon, a bold headline, quieter words after it) that opens into a box of facts, all read back from `text` (desktop/core note_view.rs); the runner reads the same from the words and sends it with the row as `noteCard`, so the phones and the website draw the same pill |
 | `error` | `message` |
-| `action.run` | `actionId`, `patch`, `title`, `command`, `ok`, `exitCode?`, `text` (what it printed, truncated to 64 KB), `truncated`, `durationMs`, `trigger?` (`"turn.end"` when a hook ran it, `"worktree.setup"` for a new worktree's `setup`, `"worktree.teardown"` for an archived thread's worktree `teardown` (see Worktrees); absent for a chip or `tb run`). A command that `actions.run` or a hook ran; outside any turn unless one was running, in which case it carries that `turnId` |
+| `action.run` | `actionId`, `patch` (`plugin:<plugin id>`, or `worktree-setup` for a worktree's own setup and teardown), `title`, `command`, `ok`, `exitCode?`, `text` (what it printed, truncated to 64 KB), `truncated`, `durationMs`, `trigger?` (`"turn.end"` when a plugin's `afterTurn` ran it, `"worktree.setup"` for a new worktree's `setup`, `"worktree.teardown"` for an archived thread's worktree `teardown` (see Worktrees); absent for a button or `tb run`). A command that `actions.run`, a plugin or a worktree's setup ran; outside any turn unless one was running, in which case it carries that `turnId` |
 | `thread.rewound` | `fromSeq`, `toSeq`, `files: { undone: string[], failed: { path, reason }[], how: "checkpoint" \| "diffs" \| "none" }`. Mike edited the message at `fromSeq` (see Editing a message): every event from `fromSeq` to `toSeq` (inclusive, always this event's `seq` - 1) is gone from the conversation, and clients hide them. Outside any turn. The edited message comes next, as a `user.message` with `editOf: fromSeq` |
 
 Tool-result images (including base64, data URLs, generated-image fallbacks and

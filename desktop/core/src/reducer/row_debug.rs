@@ -93,26 +93,26 @@ impl RowDebug {
                 if card.is_done() {
                     let loose = match &card.loose_ends {
                         None => String::new(),
-                        Some(ends) if ends.is_empty() => ", loose ends: none".to_owned(),
+                        Some(ends) if ends.is_empty() => ", Still open: none".to_owned(),
                         Some(ends) => {
-                            // A booked check-in is drawn under its own label.
-                            let booked: Vec<String> = ends
-                                .iter()
-                                .filter(|e| e.is_booked())
-                                .map(|e| e.text.clone())
-                                .collect();
-                            let coming = if booked.is_empty() {
-                                String::new()
-                            } else {
-                                format!(", Coming back: {}", booked.join("; "))
-                            };
-                            format!(
-                                ", loose ends: {}{coming}",
+                            // Under the labels the card draws (composer_card.rs),
+                            // which the parity check looks for: open ones under
+                            // "Still open", booked check-ins under "Coming back".
+                            let texts = |booked: bool| -> Vec<String> {
                                 ends.iter()
+                                    .filter(|e| e.is_booked() == booked)
                                     .map(|e| e.text.clone())
-                                    .collect::<Vec<_>>()
-                                    .join("; ")
-                            )
+                                    .collect()
+                            };
+                            let (open, booked) = (texts(false), texts(true));
+                            let mut s = String::new();
+                            if !open.is_empty() {
+                                s += &format!(", Still open: {}", open.join("; "));
+                            }
+                            if !booked.is_empty() {
+                                s += &format!(", Coming back: {}", booked.join("; "));
+                            }
+                            s
                         }
                     };
                     let next = if card.next.is_empty() {
@@ -440,7 +440,7 @@ fn row_ids_for(
                 done.turn_id.clone()
             }
         )],
-        P::SystemNote(_) => vec![format!("n:{seq}")],
+        P::SystemNote { .. } => vec![format!("n:{seq}")],
         P::ThreadRewound(_) => vec![format!("rw:{seq}")],
         P::Error(_) => vec![format!("e:{seq}")],
         P::ActionRun(_) => vec![format!("t:{}", ActionRun::item_id(seq))],

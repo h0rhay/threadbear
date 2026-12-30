@@ -3,26 +3,73 @@ Feature: Open Anything
   I want one box that opens any thread, panel, project or page
   So I can get there without hunting through the sidebar and the rails
 
-  # Mike picked this design, "A, the palette", in thread 5d33618f.
+  # Mike picked this design, "A, the palette", in thread 5d33618f, and its
+  # tabs in thread bdb5ab30: with one list, three panels and four live pages
+  # came before the thread he wanted.
 
   Background:
     Given the app is connected to a runner with the demo threads
 
   @nav.openanything
-  Scenario: ⌘K puts the box up with the pages and their keys, and Esc puts it away
+  Scenario: ⌘K puts the box up on Threads, with the pages and their keys a tab away, and Esc puts it away
     When I press "k" with "cmd"
     Then the Open Anything box is up
-    And the box lists "Inbox | ⌘1" under "Go to"
-    And the box lists "Settings | ⌘," under "Go to"
+    And the box's tab is "Threads"
+    And the box lists "Inbox | ⌘1" under "App"
+    And the box lists "Settings | ⌘," under "App"
+    When I click the box's "App" tab
+    Then the box's tab is "App"
     And the box's pick is "Inbox"
     When I press Escape
     Then the Open Anything box is down
 
   @nav.openanything
-  Scenario: What was opened lately is under Recent
+  Scenario: What was opened lately is first before anything's typed
     When I open the thread "Rename the Settings tabs"
     And I press "k" with "cmd"
-    Then the box lists "Rename the Settings tabs | thread" under "Recent"
+    Then the box's tab is "Threads"
+    And the box's pick is "Rename the Settings tabs"
+
+  # "settings" is a page's whole name, so the box goes to it. The start of one
+  # isn't: the tabs would jump about on the way to a longer word.
+  @nav.openanything
+  Scenario: The arrows change tab and stay in it, and the tab gone to stays while it has a match
+    When I press "k" with "cmd"
+    And I type "settings" in the Open Anything box
+    Then the box's tab is "App"
+    And the box's pick is "Settings"
+    When I type "setting" in the Open Anything box
+    Then the box's tab is "Threads"
+    And the box's pick is "Rename the Settings tabs"
+    When I press the left arrow 1 time
+    Then the box's tab is "App"
+    And the box's pick is "Settings"
+    When I press the up arrow
+    Then the box's pick is "Settings"
+    When I type "sett" in the Open Anything box
+    Then the box's tab is "App"
+    When I type "dark mode" in the Open Anything box
+    Then the box's tab is "Threads"
+    And the box's pick is "Add dark mode to the dashboard"
+
+  @nav.openanything
+  Scenario: A thread something else started has that mark where its icon goes
+    When I open the thread "Rename the Settings tabs"
+    And I press "k" with "cmd"
+    Then the box marks "Rename the Settings tabs" with "pawprint", saying "Started by another thread: Uploads (fixing a hook it hit)"
+    When I type "cloudflare tunnel" in the Open Anything box
+    Then the box has no mark on "Set up the Cloudflare tunnel for the preview server"
+
+  @nav.openanything
+  Scenario: A whole word in a thread title beats a shorter prefix on Return
+    Given there's a thread called "When is the last bus?" with the id "thread_bus"
+    And there's a thread called "Buses" with the id "thread_buses"
+    When I press "k" with "cmd"
+    And I type "bus" in the Open Anything box
+    Then the box lists the thread "Buses"
+    And the box's pick is "When is the last bus?"
+    When I press Return in the Open Anything box
+    Then the open thread is "When is the last bus?"
 
   @nav.openanything
   Scenario: Typing finds a thread by name, archived ones too, and Return opens it
@@ -47,31 +94,6 @@ Feature: Open Anything
     When I press "k" with "cmd"
     Then the Open Anything box is up
 
-  # Experiment runnerScreens: a runner with a screen address (the mock gives
-  # mac-mini one) has its screen in the box, by typing, not under Go to.
-  @nav.openanything
-  Scenario: Typing "screen" finds a runner's screen, and Return opens it in the browser
-    When I press "k" with "cmd"
-    And I type "screen" in the Open Anything box
-    Then the box's pick is "mac-mini's screen"
-    When I press Return in the Open Anything box
-    Then the app opened "https://mac-mini.example.ts.net:6901/?token=handwritten"
-    And the Open Anything box is down
-
-  # One whose own shared screen is up opens it signed in, from the address
-  # its runner answers (screen.open).
-  @nav.openanything
-  Scenario: A runner's own shared screen opens from the box
-    Given laptop's screen is on
-    When I open the Runners panel
-    And I open laptop's details in the Runners panel
-    Then the Runners panel shows "Share its screen: on" under "laptop"
-    When I press "k" with "cmd"
-    And I type "laptop's screen" in the Open Anything box
-    Then the box's pick is "laptop's screen"
-    When I press Return in the Open Anything box
-    Then the app opened "https://laptop.example.ts.net:6901/?token=mock-screen-password"
-
   @nav.openanything
   Scenario: A panel opens where it's from, with its button lit
     When I press "k" with "cmd"
@@ -88,19 +110,21 @@ Feature: Open Anything
     When I press Return in the Open Anything box
     Then Settings shows "keyboard"
 
-  # "usage" finds "Make a poster for the meetup" by its words, and Threads
-  # come before App, but a page named for what's typed is the pick.
+  # "usage" finds "Make a poster for the meetup" by its words, and the box
+  # shows Threads first, but a page named exactly that is what Return opens.
   @nav.openanything
   Scenario: A page named for what's typed is the pick over a thread that mentions it
     When I press "k" with "cmd"
     And I type "usage" in the Open Anything box
     Then the box lists the thread "Make a poster for the meetup"
     And the box lists "Usage" under "App"
+    And the box's tab is "App"
     And the box's pick is "Usage"
 
   @nav.openanything
   Scenario: The arrows move the pick, and ⌘Return opens a thread in a panel of its own
     When I press "k" with "cmd"
+    And I click the box's "App" tab
     And I press the down arrow
     Then the box's pick is "Scheduled"
     When I type "dark mode" in the Open Anything box
@@ -132,7 +156,7 @@ Feature: Open Anything
     Then Settings lists "Open Anything: ⌘K" under Keyboard
     And Settings lists "Open Anything (second key): ⌘P" under Keyboard
 
-  # Experiment askBox (docs/protocol/threads.md, "Asking for a thread"): a
+  # Asking for a thread (docs/protocol/threads.md, "Asking for a thread"): a
   # thread whose name won't come can be described in a sentence, and the
   # runner's small model says which it is. Mike typed "footage" for a thread
   # called "Upload SF office takes to Bruce" and got eight others (10 Dec).
@@ -168,6 +192,18 @@ Feature: Open Anything
     Then the librarian finds "Make uploads resume after a crash | running"
     And the box's pick is the librarian's "Make uploads resume after a crash"
     And the box lists the thread "Make uploads resume after a crash"
+
+  # Its row is under Threads, so asking from another tab goes there.
+  @nav.openanything.ask @ask-box
+  Scenario: Tab asks the librarian from any tab, and shows Threads for the answer
+    When I press "k" with "cmd"
+    And I type "usag" in the Open Anything box
+    Then the box lists "Ask the librarian | ⇥" under "Librarian"
+    When I press the left arrow 1 time
+    Then the box's tab is "App"
+    When I press Tab
+    Then the box's tab is "Threads"
+    And the librarian answers "No thread like that"
 
   @nav.openanything.ask @ask-box
   Scenario: The arrows reach the librarian's row, and Return on it asks
@@ -242,7 +278,7 @@ Feature: Open Anything
     Then the librarian answers "The librarian's model didn't answer in 20 seconds."
 
   @nav.openanything.ask
-  Scenario: With the experiment off the box is as it always was
+  Scenario: With no model to ask the box is as it always was
     When I press "k" with "cmd"
     And I type "uploads" in the Open Anything box
     Then the box lists the thread "Make uploads resume after a crash"
@@ -250,4 +286,3 @@ Feature: Open Anything
     When I type "the one about uploads failing halfway" in the Open Anything box
     Then the box shows nothing from the librarian
     And the librarian was never asked which thread
-    And the runner was never warmed for the librarian

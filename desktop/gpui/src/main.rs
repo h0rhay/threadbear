@@ -24,10 +24,12 @@ mod a11y;
 mod about_window;
 mod activity;
 mod activity_panels;
+mod add_login;
 mod agent_browser;
 mod alert;
 mod app;
 mod app_log;
+mod app_panels;
 mod app_update;
 mod archive_flight;
 mod archive_search;
@@ -38,12 +40,15 @@ mod automation_compat;
 #[cfg(any(test, feature = "automation"))]
 mod automation_screenshot;
 mod chips;
+mod cloud_card;
+mod cloud_setup;
 mod code_colours;
 mod colour_space;
 mod composer;
 mod composer_account;
 mod composer_answers;
 mod composer_card;
+mod composer_carry;
 mod composer_chips;
 mod composer_context;
 mod composer_drafts;
@@ -55,19 +60,22 @@ mod composer_spelling;
 mod composer_url;
 mod confetti;
 mod connectors_panel;
-mod coordinator_home;
-mod coordinator_tasks;
-mod coordinators;
+mod council_bar;
+mod council_bears;
 mod crash_reporting;
 mod deep_links;
 mod ding;
 mod draft_boxes;
 mod drafts;
+mod due_calendar;
+mod elsewhere;
+mod emoji_palette;
 mod explain_pane;
 mod far_rows;
 mod file_drag;
 mod file_edit;
 mod file_find;
+mod file_patch;
 mod file_thumbs;
 mod file_watch;
 mod files;
@@ -86,11 +94,16 @@ mod highlights_project;
 mod highlights_store;
 mod home_page;
 mod icons;
+mod inbox_priority;
+mod inbox_tasks;
 mod input_probe;
+mod inside_threads;
 mod installed;
 mod key_hints;
+mod left_bar;
 mod librarian;
 mod live_pages;
+mod live_pages_list;
 mod mac_switch;
 mod media_view;
 mod memory_vault;
@@ -98,6 +111,7 @@ mod milestones;
 mod move_sheet;
 mod native_text;
 mod new_thread;
+mod new_thread_stats;
 mod notify;
 mod open_anything;
 mod open_gate;
@@ -105,11 +119,14 @@ mod open_motion;
 mod page_data;
 mod pane_cache;
 mod pane_store;
+mod panel_icons;
 mod panel_pins;
-mod patch_icons;
-mod patches;
+mod panels;
 mod pinned_panels;
+mod plugin_sections;
+mod plugins_page;
 mod popup_host;
+mod pr_pills;
 mod pr_view;
 mod prefs;
 mod project_page;
@@ -121,9 +138,11 @@ mod projects_list;
 mod projects_page;
 mod push_button;
 mod quiet_inbox;
+mod quilt;
 mod quit_prompt;
 mod rails;
 mod recipes;
+mod release_tour;
 mod remote;
 mod remote_pictures;
 mod reply_buttons;
@@ -136,13 +155,16 @@ mod row_swipe;
 mod rows;
 mod runner_launcher;
 mod runners_panel;
+mod schedule_detail;
 mod schedule_editor;
 mod scheduled;
 mod scripted;
 mod section_drag;
+mod section_menu;
 mod selection_bar;
 mod settings;
 mod settings_window;
+mod setup_hooks;
 mod setup_panel;
 mod shell;
 mod shell_blocks;
@@ -157,6 +179,17 @@ mod style;
 mod svg_worker;
 mod swift_import;
 mod swipe_nav;
+mod task_activity;
+mod task_badge;
+mod task_capture;
+mod task_librarian;
+mod task_pills;
+mod task_receipts;
+mod task_row_menu;
+mod task_view_dialog;
+mod task_views;
+mod task_work_card;
+mod task_workspace;
 mod terminal;
 mod terminal_element;
 mod text_services;
@@ -166,8 +199,8 @@ mod thread_map;
 mod thread_palette;
 mod thread_panels;
 mod tips;
-mod token_card;
 mod tour;
+mod tour_media;
 mod unsent;
 mod updates_panel;
 mod usage;
@@ -176,6 +209,7 @@ mod watch_tower;
 mod web_panels;
 mod web_runtime;
 mod window_menu;
+mod zoom_picture;
 
 use app::Threadbear;
 use gpui_kit::*;
@@ -375,6 +409,14 @@ fn initial_bounds(settings: &Settings, cx: &App) -> Bounds<Pixels> {
 static ALLOCATOR: svg_worker::Capped = svg_worker::Capped;
 
 fn main() {
+    // Chromium makes its allocator the process's when it loads, which is only
+    // safe with other threads running if its place was kept from the start:
+    // first, while this is the only thread (THREADBEAR-4E).
+    #[cfg(target_os = "macos")]
+    // SAFETY: nothing has started a thread yet.
+    unsafe {
+        threadbear_web::reserve_malloc_zone();
+    }
     // make-bundle.sh asking for the web runtime in a bundle: does that and
     // exits (web_runtime.rs).
     web_runtime::put_in_bundle_if_asked();
@@ -387,6 +429,9 @@ fn main() {
     // goes on gets a pasteboard of its own, before the platform reads it
     // (scripted.rs).
     scripted::guard();
+    // Opened by an agent: started again as the user's, before it connects or
+    // starts anything that would inherit the thread's id (app_update.rs).
+    app_update::restart_without_thread_identity();
     // A build staged while the app last ran, put in place and the new app
     // opened once this one's gone: before anything else (app_update.rs).
     // Not the new copy of a handover: the old one put it in place already,

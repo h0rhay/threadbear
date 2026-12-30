@@ -13,6 +13,8 @@ import { accountRoom, MIN_ROOM_PERCENT, resetTime, spendLimited } from './usage.
 // How long a wait lasts when no login in the pool says when it's back, and
 // how long a login that hit its limit counts as blocked with no reset time.
 export const UNKNOWN_WAIT_MS = 30 * 60_000;
+// How long a thread goes on waiting like that, as for the network (NET_WAIT_MAX_MS).
+export const ROOM_WAIT_MAX_MS = 24 * 3_600_000;
 // A wait ends a minute after the reset, so the provider has caught up.
 export const WAIT_SLACK_MS = 60_000;
 
@@ -72,9 +74,10 @@ function withFolders(pool: Pool, members: Account[], folders: Record<string, str
 
 // The pools in force: runner.json's `pools` when it has any, else the
 // built-in ones. A runner.json entry of the wrong shape is skipped.
-export function readPools(cfg: { pools?: unknown; accountNotes?: Record<string, string> }, accounts: Account[], folders: Record<string, string[]> = {}): Pool[] {
+export function readPools(cfg: { pools?: unknown; accountNotes?: Record<string, string> }, accounts: Account[], folders: Record<string, string[]> = {}, loginless = false): Pool[] {
   // A saved pool of nothing but an ACP agent this runner doesn't offer (the
-  // experiment off) isn't there.
+  // experiment off) isn't there. `loginless` keeps it, to know the folders
+  // it keeps (keptPoolFor).
   const missing = ACP_PROVIDERS.map((p) => ACP_AGENTS[p].accountId).filter((id) => !accounts.some((a) => a.id === id));
   const saved: Pool[] = [];
   const seen = new Set<string>();
@@ -82,7 +85,7 @@ export function readPools(cfg: { pools?: unknown; accountNotes?: Record<string, 
     for (const raw of cfg.pools) {
       const p = shapeOf(raw);
       if (!p || !p.id || !p.title || !p.accountIds.length || seen.has(p.id)) continue;
-      if (p.accountIds.every((id) => missing.includes(id))) continue;
+      if (!loginless && p.accountIds.every((id) => missing.includes(id))) continue;
       seen.add(p.id);
       saved.push(p);
     }
@@ -110,6 +113,7 @@ function shapeOf(raw: unknown): Pool | undefined {
     const f = (r.folders as string[]).map((x) => x.trim()).filter(Boolean);
     if (f.length) pool.folders = f;
   }
+  if (r.keepThreads === true && pool.folders) pool.keepThreads = true;
   // Only the app draws it, so anything that isn't a name is dropped rather
   // than refusing the pool.
   if (typeof r.icon === 'string' && r.icon.trim()) pool.icon = r.icon.trim();
@@ -395,6 +399,72 @@ export function parseResetIn(message: string): number | undefined {
   return undefined;
 }
 
+const MONTHS: Record<string, number> = {
+  jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6,
+  jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12,
+};
+
+// Claude's absolute reset wording: "resets Dec 17 at 9am (America/Los_Angeles)"
+// or "resets 5:30pm (America/Los_Angeles)". Returns UTC epoch ms within
+// (now, now + MAX_RESET_IN_MS] so malformed or far-off dates cannot pin a login out.
+const RESET_AT_RE = /\bresets?\s+(?:([a-z]{3})\s+(\d{1,2})(?:,|\s+at)?\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*\(([^()]+)\)/i;
+
+export function parseResetAt(message: string, now: number): number | undefined {
+  const m = RESET_AT_RE.exec(message);
+  if (!m) return undefined;
+  const monStr = m[1]?.toLowerCase();
+  const mo = monStr ? MONTHS[monStr] : undefined;
+  if (monStr && !mo) return undefined;
+  const day = m[2] ? Number(m[2]) : undefined;
+  const rawHour = Number(m[3]);
+  const minute = m[4] ? Number(m[4]) : 0;
+  const ampm = m[5]!.toLowerCase();
+  const zone = m[6]!.trim();
+  if (rawHour < 1 || rawHour > 12 || minute > 59 || (day !== undefined && (day < 1 || day > 31))) return undefined;
+  const hour = (rawHour % 12) + (ampm === 'pm' ? 12 : 0);
+  let fmt: Intl.DateTimeFormat;
+  try {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone: zone, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric',
+    });
+  } catch {
+    return undefined;
+  }
+  const partsOf = (ms: number) => {
+    const out: Record<string, number> = {};
+    for (const p of fmt.formatToParts(new Date(ms))) if (p.type !== 'literal') out[p.type] = Number(p.value);
+    return out;
+  };
+  const wallToUtc = (y: number, month: number, d: number) => {
+    const guess = Date.UTC(y, month - 1, d, hour, minute);
+    const p1 = partsOf(guess);
+    const off1 = Date.UTC(p1.year, p1.month - 1, p1.day, p1.hour, p1.minute) - guess;
+    let t = guess - off1;
+    const p2 = partsOf(t);
+    const off2 = Date.UTC(p2.year, p2.month - 1, p2.day, p2.hour, p2.minute) - t;
+    t = guess - off2;
+    const check = partsOf(t);
+    if (check.month !== month || check.day !== d) return undefined;
+    return t;
+  };
+  const cur = partsOf(now);
+  let target: number | undefined;
+  if (mo !== undefined && day !== undefined) {
+    const y = mo < cur.month - 6 ? cur.year + 1 : cur.year;
+    target = wallToUtc(y, mo, day);
+    if (target !== undefined && target <= now && mo < cur.month) target = wallToUtc(cur.year + 1, mo, day);
+  } else {
+    target = wallToUtc(cur.year, cur.month, cur.day);
+    if (target !== undefined && target <= now) {
+      const tomorrow = partsOf(now + 24 * 3600_000);
+      target = wallToUtc(tomorrow.year, tomorrow.month, tomorrow.day);
+    }
+  }
+  if (target === undefined || !Number.isFinite(target) || target <= now) return undefined;
+  if (target - now > MAX_RESET_IN_MS) return undefined;
+  return target;
+}
+
 export function isClaudeSpendLimit(account: Account, message: string): boolean {
   return account.provider === 'claude' && /\bindividual spend limit\b/i.test(message);
 }
@@ -483,7 +553,7 @@ export function findPool(pools: Pool[], q: string): Pool | undefined {
 // folders signed in to one account, issue 18) carries both: its runner
 // takes it by id, and the others by email as usual.
 export type PoolMember = { provider: Provider; email?: string; runnerId?: string; accountId?: string; backup?: boolean };
-export type SharedPool = { id: string; title: string; members: PoolMember[]; folders?: string[]; icon?: string };
+export type SharedPool = { id: string; title: string; members: PoolMember[]; folders?: string[]; keepThreads?: boolean; icon?: string };
 
 const emailOf = (a: Account): string | undefined => a.email?.trim().toLowerCase() || undefined;
 
@@ -535,11 +605,13 @@ function localLogin(m: PoolMember, accounts: Account[], runnerId: string): Accou
 
 // The shared list as this runner's pools: each with the logins it has, in
 // member order, and none it has no login for.
-export function fromShared(shared: SharedPool[], accounts: Account[], runnerId: string): Pool[] {
+// `loginless` keeps those too, with no accountIds: a folder kept to a pool
+// (keepThreads) is kept on a runner with none of its logins as well.
+export function fromShared(shared: SharedPool[], accounts: Account[], runnerId: string, loginless = false): Pool[] {
   const out: Pool[] = [];
   for (const p of shared) {
     const ids = [...new Set(p.members.map((m) => localLogin(m, accounts, runnerId)?.id).filter((id): id is string => !!id))];
-    if (!ids.length) continue;
+    if (!ids.length && !loginless) continue;
     const backup: Record<string, boolean> = {};
     for (const id of ids) {
       const matching = p.members.filter((m) => localLogin(m, accounts, runnerId)?.id === id);
@@ -549,7 +621,7 @@ export function fromShared(shared: SharedPool[], accounts: Account[], runnerId: 
         backup[id] = matching.every((m) => m.backup ?? backupByDefault(m.provider));
       }
     }
-    out.push({ id: p.id, title: p.title, accountIds: ids, ...(Object.keys(backup).length ? { backup } : {}), ...(p.folders?.length ? { folders: [...p.folders] } : {}), ...(p.icon ? { icon: p.icon } : {}) });
+    out.push({ id: p.id, title: p.title, accountIds: ids, ...(Object.keys(backup).length ? { backup } : {}), ...(p.folders?.length ? { folders: [...p.folders] } : {}), ...(p.keepThreads ? { keepThreads: true as const } : {}), ...(p.icon ? { icon: p.icon } : {}) });
   }
   return out;
 }
@@ -621,7 +693,7 @@ export function toShared(saved: Pool[], previous: SharedPool[], accounts: Accoun
       }
       members.push(...chosen.slice(next));
     }
-    return { id: p.id, title: p.title, members, ...(p.folders?.length ? { folders: [...p.folders] } : {}), ...(p.icon ? { icon: p.icon } : {}) };
+    return { id: p.id, title: p.title, members, ...(p.folders?.length ? { folders: [...p.folders] } : {}), ...(p.keepThreads && p.folders?.length ? { keepThreads: true } : {}), ...(p.icon ? { icon: p.icon } : {}) };
   });
   for (const p of previous) {
     if (!out.some((x) => x.id === p.id) && !p.members.some(seen)) out.push(p);
@@ -653,6 +725,7 @@ export function readShared(raw: unknown): SharedPool[] {
       const folders = (r.folders as string[]).map((f) => f.trim()).filter(Boolean);
       if (folders.length) pool.folders = folders;
     }
+    if (r.keepThreads === true && pool.folders) pool.keepThreads = true;
     if (typeof r.icon === 'string' && r.icon.trim()) pool.icon = r.icon.trim();
     out.push(pool);
   }

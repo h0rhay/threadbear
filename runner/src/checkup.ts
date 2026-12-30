@@ -15,8 +15,8 @@
 //   reinstall exit codes) or values verified against Mike's release (RPC
 //   method names, runner/src/ stack frames). Fork-only crashes and RPC
 //   methods are counted as "other", never named;
-// - a patch is named only when it's one of Mike's (built in, or a file in
-//   the release); theirs are a count;
+// - a worktree setup that won't load is named only when it's Mike's (a file
+//   in the release); theirs are a count;
 // - the draft goes through redaction.ts and has the home folder taken out;
 // - nothing posts until `tb checkup --post`, which the doc says to run only
 //   after they said Send on a card, and it posts the draft file they saw,
@@ -305,8 +305,8 @@ export function countErrors(
   return { errors, otherErrors };
 }
 
-// Patches that failed to load in this thread's folder: Mike's by name (built
-// in, or a file the release has), theirs as a count.
+// What of this thread's folder can't be used (its worktree.json, its Claude
+// Code settings): Mike's by name (a file the release has), theirs as a count.
 export function failingPatches(patches: PatchInfo[], inRelease: (file: string) => boolean): { patches: { id: string; error: string }[]; otherPatchesFailing: number } {
   const out: { id: string; error: string }[] = [];
   let other = 0;
@@ -331,19 +331,21 @@ const STEP_NAME = /^[a-z0-9][a-z0-9 .+-]{0,59}$/i;
 
 // The landing checks since `since`, from the times log's lines.
 export function landingChecks(lines: string[], since: number, knownStep: (name: string) => boolean): LandingChecks | undefined {
-  type Line = { at?: string; ok?: boolean; dryRun?: boolean; seconds?: number; waitedSeconds?: number; host?: string; steps?: { name?: string; status?: string; seconds?: number }[] };
+  type Line = { at?: string; ok?: boolean; alone?: boolean; lockGapSeconds?: number; dryRun?: boolean; seconds?: number; waitedSeconds?: number; host?: string; steps?: { name?: string; status?: string; seconds?: number }[] };
   const runs: Line[] = [];
   for (const line of lines) {
     try {
       const e = JSON.parse(line) as Line;
-      if (e && typeof e === 'object' && !e.dryRun && typeof e.seconds === 'number' && Number.isFinite(e.seconds) && typeof e.at === 'string' && Date.parse(e.at) >= since) runs.push(e);
+      if (e && typeof e === 'object' && !e.dryRun && !e.alone && typeof e.seconds === 'number' && Number.isFinite(e.seconds) && typeof e.at === 'string' && Date.parse(e.at) >= since) runs.push(e);
     } catch {
       // A line cut short.
     }
   }
   if (!runs.length) return undefined;
   const secs = runs.map((r) => r.seconds!);
-  const waits = runs.map((r) => r.waitedSeconds).filter((w): w is number => typeof w === 'number');
+  // Older entries timed preparation and sometimes even the check itself.
+  const measured = runs.filter((r) => typeof r.lockGapSeconds === 'number');
+  const waits = (measured.length ? measured : runs).map((r) => r.waitedSeconds).filter((w): w is number => typeof w === 'number');
   const byStep = new Map<string, number[]>();
   for (const r of runs) {
     // A line of any shape is skipped, never the whole check-up (Codex's review).
@@ -454,8 +456,8 @@ export function formatCheckup(c: Checkup): string {
     if (k.steps.length) lines.push(`Slowest steps (typical): ${k.steps.map((st) => `${st.name} ${duration(st.medianSeconds)}`).join(', ')}.`);
   }
   if (c.updateFailing) lines.push("The runner's own build of main is failing right now.");
-  for (const p of c.patches) lines.push(`Patch \`${p.id}\` won't load: ${p.error}`);
-  if (c.otherPatchesFailing) lines.push(`${plural(c.otherPatchesFailing, 'patch of their own', 'patches of their own')} won't load.`);
+  for (const p of c.patches) lines.push(`\`${p.id}\` can't be used: ${p.error}`);
+  if (c.otherPatchesFailing) lines.push(`${plural(c.otherPatchesFailing, 'worktree setup or settings of their own', 'worktree setups or settings of their own')} can't be used.`);
   if (c.note) lines.push('', `From their agent: ${c.note}`);
   return lines.join('\n');
 }

@@ -14,6 +14,9 @@ import type { BackgroundTask, LooseEnd, Schedule } from './protocol.ts';
 import { MAIN, type WorktreeRecord } from './worktrees.ts';
 import { untrustedGit } from './safe-git.ts';
 import { cutSafely } from './safe-cut.ts';
+import type { Highlight } from './highlights.ts';
+import { prStatus } from './github-pr.ts';
+import type { Gh } from './land-gate.ts';
 
 // Any repo a thread touched can be anyone's (a clone it just made, a folder
 // from a zip with its own .git/config), and these run by themselves when a
@@ -160,7 +163,20 @@ export async function editedLooseEnds(edited: string[], commits: string[], skip?
     if (unpushed > 0) out.push({ kind: 'unpushed', text: `${unpushed === 1 ? '1 commit' : `${unpushed} commits`} it made in ${name} ${unpushed === 1 ? "isn't" : "aren't"} pushed` });
     out.push(...(await unmergedLooseEnds(top, pushed, prs, budget)));
   }
-  return out;
+  return onePerUrl(out);
+}
+
+// Two checkouts of one GitHub repo (a clone and a worktree of it, folders
+// named anything) found the same PR, and the card showed it twice under two
+// folder names (17 Dec 2026). The first line for each PR stays.
+function onePerUrl(ends: LooseEnd[]): LooseEnd[] {
+  const urls = new Set<string>();
+  return ends.filter((e) => {
+    if (!e.url) return true;
+    if (urls.has(e.url)) return false;
+    urls.add(e.url);
+    return true;
+  });
 }
 
 // Pushed isn't finished. On 11 Nov 2026 the examples thread (0222c475) said
@@ -224,16 +240,20 @@ async function unmergedLooseEnds(top: string, pushed: string[], prs: PrLookup, b
     // and Codex's reviews, 1 Dec 2026).
     if (own && own.state !== 'OPEN' && atTip(own) && (own.state === 'MERGED' || !upstream)) continue;
     let pr = own;
+    let prRepo = repo;
     if (own?.state !== 'OPEN' && owner && upstream && budget.lookups++ < MAX_LOOKUPS) {
       const theirs = await prs(upstream, branch, owner);
       if (theirs?.state === 'MERGED' && atTip(theirs)) continue;
       // None found, or the lookup failed: the line stays, as nothing here says it's merged.
-      if (theirs) pr = theirs;
+      if (theirs) [pr, prRepo] = [theirs, upstream];
     }
-    out.push({
-      kind: 'unmerged',
-      text: pr?.state === 'OPEN' ? `PR #${pr.number} in ${name} ${pr.isDraft ? 'is still a draft' : "isn't merged"}` : `Work it pushed to ${branch} in ${name} isn't on ${into}`,
-    });
+    if (pr?.state === 'OPEN' && prRepo) {
+      // Named by the repo the PR is in, not this checkout's folder: a
+      // worktree's folder can be called anything (17 Dec 2026).
+      const repoName = prRepo.split('/')[1];
+      const after = pr.isDraft ? 'is still a draft' : "isn't merged";
+      out.push({ kind: 'unmerged', text: `PR #${pr.number} in ${repoName} ${after}`, url: `https://github.com/${prRepo}/pull/${pr.number}`, label: `${repoName} #${pr.number}`, after });
+    } else out.push({ kind: 'unmerged', text: `Work it pushed to ${branch} in ${name} isn't on ${into}` });
   }
   return out;
 }
@@ -292,6 +312,39 @@ export function newestPr(list: Pull[]): Pr | undefined {
   };
 }
 
+// For end_turn (threadbear-mcp.ts, checkOpenPrs): the pull requests the
+// thread opened (`gh pr create`, in its Highlights) or pushed commits to a
+// branch of, still open on GitHub. On 21 Dec 2026 a thread ended Done with
+// the draft PR it had opened unmerged and the merge still Mike's to approve:
+// "why have you flagged this as done when that PR hasn't been merged?!".
+// No git here, only gh, from the temp folder: one GraphQL call for the PRs'
+// states, never cached (one merged a moment ago isn't open), and one REST
+// call a pushed branch. Any failure leaves
+// a PR out, so end_turn is never held up by gh.
+export type OpenPr = { url: string; title: string; draft: boolean };
+const MAX_PR_BRANCHES = 3;
+const DEFAULT_BRANCHES = new Set(['main', 'master', 'HEAD']);
+
+export async function openPrsOf(items: Highlight[], gh: Gh, byBranch: PrLookup = githubPr): Promise<OpenPr[]> {
+  const urls = new Set(items.filter((h) => h.kind === 'pr' && h.url && (h.how === 'created' || h.created)).map((h) => h.url!));
+  const branches = new Map<string, { repo: string; branch: string }>();
+  for (const h of items) {
+    if (h.kind === 'commit' && h.pushed && h.repo && h.branch && !DEFAULT_BRANCHES.has(h.branch)) branches.set(`${h.repo.toLowerCase()}#${h.branch}`, { repo: h.repo, branch: h.branch });
+  }
+  const found = await Promise.all(
+    [...branches.values()].slice(0, MAX_PR_BRANCHES).map(({ repo, branch }) => byBranch(repo, branch, repo.split('/')[0]).catch(() => undefined).then((pr) => (pr?.state === 'OPEN' ? `https://github.com/${repo}/pull/${pr.number}` : undefined))),
+  );
+  for (const url of found) if (url) urls.add(url);
+  if (!urls.size) return [];
+  const states = await prStatus([...urls], gh, Date.now(), true).catch(() => ({}) as Awaited<ReturnType<typeof prStatus>>);
+  const out: OpenPr[] = [];
+  for (const url of urls) {
+    const s = states[url];
+    if (s?.state === 'open' || s?.state === 'draft') out.push({ url, title: s.title, draft: s.state === 'draft' });
+  }
+  return out;
+}
+
 // Background work the thread's CLI is still running (a shell, a monitor,
 // a sub-agent): archiving stops the CLI and that with it, so the line
 // says so. Seven of the 14 lines agents wrote for the card before 13 Nov
@@ -341,12 +394,16 @@ export function childLooseEnds(children: ChildThread[]): LooseEnd[] {
 // A schedule that will message this thread again (a check-in it booked).
 // Not a reason to keep it: an archived thread comes back when one runs.
 // It's on the card so Mike knows archiving it doesn't lose the check-in.
+// `work` only on the soonest it watches its own work with, the one its
+// waiting line names (Runner.workWatched): a second one stays listed.
 export function scheduleLooseEnds(threadId: string, schedules: Schedule[]): LooseEnd[] {
-  return schedules
+  const booked = schedules
     .filter((s) => s.threadId === threadId && !s.paused && s.nextRunAt)
-    .sort((a, b) => (a.nextRunAt! < b.nextRunAt! ? -1 : 1))
+    .sort((a, b) => (a.nextRunAt! < b.nextRunAt! ? -1 : 1));
+  const named = booked.find((s) => s.waitingFor);
+  return booked
     .slice(0, 3)
-    .map((s) => ({ kind: 'scheduled' as const, text: s.title, at: s.nextRunAt }));
+    .map((s) => ({ kind: 'scheduled' as const, text: s.title, at: s.nextRunAt, ...(s === named ? { work: true as const } : {}) }));
 }
 
 // Whether any of them should stop a plain Archive: a booked check-in doesn't.

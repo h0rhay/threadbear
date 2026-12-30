@@ -4,25 +4,33 @@
 // in thread 5d33618f's review. What it lists and in what order is worked out
 // here, with no window; the box itself is gpui/src/open_anything.rs.
 //
-// Nothing typed: what was opened lately (through the box or otherwise), then
-// the pages. Typing: the matches, grouped Panels, Threads, Projects, App.
+// It has a tab for each kind of thing, Threads first, and lists one at a time:
+// with one list, Panels and Live pages came first and the thread Mike wanted
+// was seven presses down (28 Dec 2026, thread bdb5ab30). Nothing typed: what
+// was opened lately of each, then the rest. Typing: the matches.
 // Threads match as the sidebar's search does (inbox::matches: title, last
 // reply, the librarian's search words), archived and hibernating ones too.
 use crate::highlights::Panel;
 use crate::inbox::{self, fold, ThreadSummary};
+use crate::live_pages::LivePage;
 use crate::projects::{is_inside, Project};
 use chrono::{DateTime, TimeZone};
+use std::cmp::Reverse;
 use std::collections::HashSet;
 
-/// How many entries Recent keeps, and how many the box shows.
+/// How many entries Recent keeps.
 pub const RECENT_KEPT: usize = 12;
-pub const RECENT_SHOWN: usize = 4;
-/// At most this many of each group while typing, so one group can't push
-/// the rest out of sight.
-const PANELS_SHOWN: usize = 6;
-const THREADS_SHOWN: usize = 8;
-const PROJECTS_SHOWN: usize = 4;
-const APP_SHOWN: usize = 6;
+/// At most this many in a tab: it scrolls, and nobody reads further.
+const SHOWN: usize = 30;
+
+/// The box's tabs, left to right.
+pub const TABS: [Kind; 5] = [
+    Kind::Thread,
+    Kind::Panel,
+    Kind::LivePage,
+    Kind::Project,
+    Kind::App,
+];
 
 /// The words in the empty box.
 pub const PROMPT: &str = "Open a thread, panel, project or page";
@@ -31,52 +39,57 @@ pub const PROMPT: &str = "Open a thread, panel, project or page";
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Page {
     Inbox,
+    /// The Tasks page, while the task workspace is on.
+    Tasks,
     Scheduled,
     Projects,
     Librarian,
     Recipes,
+    /// The Live pages page, while the runner keeps the list.
+    LivePages,
+    /// The quilt over the window (quilt.rs), if the runner has one.
+    Quilt,
+    /// The Plugins page, while the runner has it.
+    Plugins,
     /// Settings, on one of its sections (its name, "keyboard") or as it was.
     Settings(Option<String>),
     Usage,
     Updates,
-    Connectors,
-    Runners,
-    /// A runner's screen (experiment runnerScreens), by the runner's id:
-    /// opens its address in the browser.
-    Screen(String),
 }
 
 impl Page {
     pub fn name(&self) -> String {
         match self {
             Page::Inbox => "inbox".into(),
+            Page::Tasks => "tasks".into(),
             Page::Scheduled => "scheduled".into(),
             Page::Projects => "projects".into(),
             Page::Librarian => "librarian".into(),
             Page::Recipes => "recipes".into(),
+            Page::LivePages => "livepages".into(),
+            Page::Quilt => "quilt".into(),
+            Page::Plugins => "plugins".into(),
             Page::Settings(None) => "settings".into(),
             Page::Settings(Some(tab)) => format!("settings.{tab}"),
             Page::Usage => "usage".into(),
             Page::Updates => "updates".into(),
-            Page::Connectors => "connectors".into(),
-            Page::Runners => "runners".into(),
-            Page::Screen(id) => format!("screen.{id}"),
         }
     }
 
     fn symbol(&self) -> &'static str {
         match self {
             Page::Inbox => "bubble.left.and.bubble.right",
+            Page::Tasks => "checklist",
             Page::Scheduled => "clock",
             Page::Projects => "square.stack.3d.up",
             Page::Librarian => "books.vertical",
             Page::Recipes => "book",
+            Page::LivePages => "macwindow",
+            Page::Quilt => "square.grid.2x2",
+            Page::Plugins => "shippingbox",
             Page::Settings(_) => "gearshape",
             Page::Usage => "gauge.with.dots.needle.33percent",
             Page::Updates => "arrow.down.circle",
-            Page::Connectors => "powerplug",
-            Page::Runners => "server.rack",
-            Page::Screen(_) => "display",
         }
     }
 }
@@ -86,7 +99,7 @@ impl Page {
 pub enum Target {
     Thread(String),
     Project(String),
-    /// A patch panel: its id, the newest thread that has it from that folder
+    /// A thread's panel: its id, the newest thread that has it from that folder
     /// (whose summary has it now, badge and all), and the project its folder
     /// is in, if any, whose page has it on the rail too.
     Panel {
@@ -95,6 +108,9 @@ pub enum Target {
         project: Option<String>,
     },
     Page(Page),
+    /// A page on the Live pages list, by its id there: Return shows it on
+    /// the Live pages page, ⌘Return beside the thread.
+    LivePage(String),
     /// The librarian's own row (ask_box.rs): asks which thread the words
     /// describe rather than opening anything.
     Ask,
@@ -103,6 +119,8 @@ pub enum Target {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Panel,
+    /// An HTML page on the Live pages list (live_pages.rs).
+    LivePage,
     Thread,
     Project,
     App,
@@ -112,10 +130,11 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// The heading its entries go under.
+    /// Its tab's name, or for the librarian the heading its rows go under.
     pub const fn group(self) -> &'static str {
         match self {
             Kind::Panel => "Panels",
+            Kind::LivePage => crate::live_pages::TITLE,
             Kind::Thread => "Threads",
             Kind::Project => "Projects",
             Kind::App => "App",
@@ -123,13 +142,15 @@ impl Kind {
         }
     }
 
-    /// Before an entry's own words under Recent, where the groups don't say it.
-    fn word(self) -> Option<&'static str> {
+    /// Its tab's icon: the left bar's where it has one.
+    pub const fn symbol(self) -> &'static str {
         match self {
-            Kind::Panel => Some("panel"),
-            Kind::Thread => Some("thread"),
-            Kind::Project => Some("project"),
-            Kind::App | Kind::Ask => None,
+            Kind::Panel => "sidebar.right",
+            Kind::LivePage => "macwindow",
+            Kind::Thread => "bubble.left.and.bubble.right",
+            Kind::Project => "square.stack.3d.up",
+            Kind::App => "house",
+            Kind::Ask => "sparkle",
         }
     }
 }
@@ -157,15 +178,33 @@ pub struct Item {
     pub brief: Option<String>,
     /// A thread the librarian found but wouldn't bet on, drawn dimmer.
     pub maybe: bool,
+    /// Who started a thread Mike didn't (a schedule, another thread, a
+    /// tool), as the sidebar says it: its symbol takes the icon's place and
+    /// its words end the row's tip. None for his own and everything else.
+    pub byline: Option<crate::sidebar::Byline>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Group {
-    pub title: &'static str,
+    /// The tab it's in; the librarian's (`Ask`) goes at the end of Threads.
+    pub kind: Kind,
     pub items: Vec<Item>,
+    /// There were more than `SHOWN`.
+    pub more: bool,
     /// A line under the entries that can't be picked: the librarian finding
     /// nothing, or why it couldn't answer (ask_box.rs).
     pub note: Option<String>,
+}
+
+impl Group {
+    pub const fn title(&self) -> &'static str {
+        self.kind.group()
+    }
+
+    /// How many matched, as its tab says it: "8", or "30+".
+    pub fn count(&self) -> String {
+        format!("{}{}", self.items.len(), if self.more { "+" } else { "" })
+    }
 }
 
 /// One of the app's pages, as the app offers it now: only the ones it has
@@ -181,6 +220,8 @@ pub struct PageEntry {
 /// Everything the box can open, built from what the app holds.
 pub struct Catalog {
     panels: Vec<(Item, ThreadSummary)>,
+    /// The Live pages list's pages, each with when it was last opened.
+    live_pages: Vec<(Item, i64)>,
     threads: Vec<(Item, ThreadSummary)>,
     projects: Vec<Item>,
     pages: Vec<(Item, bool)>,
@@ -198,9 +239,12 @@ pub fn page_key(page: &Page) -> String {
     format!("page:{}", page.name())
 }
 
+pub fn live_page_key(id: &str) -> String {
+    format!("livepage:{id}")
+}
+
 /// A panel's place, one entry per place however many threads have it there:
-/// its project, else its patch's folder, else the thread's own folder (a
-/// built-in's), with "home" for ~/.threadbear's, which every thread has.
+/// its project, else the thread's own folder.
 pub fn panel_key(panel: &Panel, thread: &ThreadSummary) -> String {
     format!("panel:{}|{}", panel_origin(panel, thread).0, panel.id)
 }
@@ -214,9 +258,6 @@ fn panel_origin(panel: &Panel, thread: &ThreadSummary) -> (String, Option<String
         .or_else(|| patch.as_ref().and_then(|p| p.project_id.clone()))
     {
         return (format!("project:{id}"), None);
-    }
-    if patch.as_ref().is_some_and(|p| p.source == "home") {
-        return ("home".into(), None);
     }
     let folder = patch
         .and_then(|p| p.folder)
@@ -277,8 +318,7 @@ impl Catalog {
                     });
                 let detail = match (origin.strip_prefix("project:"), folder.as_deref()) {
                     (Some(id), _) => project_title(id).unwrap_or_else(|| "a project".into()),
-                    (None, Some(folder)) => inbox::folder_name(folder),
-                    (None, None) => "your own patches".into(),
+                    (None, folder) => inbox::folder_name(folder.unwrap_or(&thread.cwd)),
                 };
                 let item = Item {
                     key,
@@ -295,6 +335,7 @@ impl Catalog {
                     named: 0,
                     brief: None,
                     maybe: false,
+                    byline: None,
                 };
                 panels.push((item, (*thread).clone()));
             }
@@ -318,6 +359,7 @@ impl Catalog {
                     named: 0,
                     brief: None,
                     maybe: false,
+                    byline: crate::sidebar::byline(t),
                 };
                 (item, (*t).clone())
             })
@@ -352,6 +394,7 @@ impl Catalog {
                     named: 0,
                     brief: None,
                     maybe: false,
+                    byline: None,
                 }
             })
             .collect();
@@ -359,13 +402,9 @@ impl Catalog {
             .iter()
             .find(|p| p.page == Page::Settings(None))
             .and_then(|p| p.shortcut.clone());
-        // A runner's screen is found by typing, not listed under Go to.
         let mut page_items: Vec<(Item, bool)> = pages
             .into_iter()
-            .map(|p| {
-                let go_to = !matches!(p.page, Page::Screen(_));
-                (page_item(&p.page, p.title, p.shortcut), go_to)
-            })
+            .map(|p| (page_item(&p.page, p.title, p.shortcut), true))
             .collect();
         // Settings' sections too, under App only: "Settings › Keyboard".
         for (name, title) in settings_tabs {
@@ -377,112 +416,173 @@ impl Catalog {
         }
         Catalog {
             panels,
+            live_pages: Vec::new(),
             threads,
             projects,
             pages: page_items,
         }
     }
 
-    /// The groups for what's typed; Recent and Go to with nothing.
-    pub fn groups(&self, query: &str, recent: &[String]) -> Vec<Group> {
-        let query = query.trim();
-        if query.is_empty() {
-            let mut out = Vec::new();
-            let recent_items: Vec<Item> = recent
-                .iter()
-                .filter_map(|key| self.find(key))
-                .map(recent_look)
-                .take(RECENT_SHOWN)
-                .collect();
-            if !recent_items.is_empty() {
-                out.push(Group {
-                    title: "Recent",
-                    items: recent_items,
-                    note: None,
-                });
-            }
-            out.push(Group {
-                title: "Go to",
-                items: self
-                    .pages
-                    .iter()
-                    .filter(|(_, go_to)| *go_to)
-                    .map(|(i, _)| i.clone())
-                    .collect(),
-                note: None,
-            });
-            return out;
-        }
-        let q = fold(query);
-        let ranked = |items: Vec<(i32, i64, Item)>, limit: usize| -> Vec<Item> {
-            let mut items = items;
-            items.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-            items.into_iter().take(limit).map(|(_, _, i)| i).collect()
-        };
-        let panels = ranked(
-            self.panels
-                .iter()
-                .filter_map(|(i, t)| {
-                    best(&q, &[&i.title, &i.detail]).map(|s| (s, t.activity_ms(), i.clone()))
-                })
-                .collect(),
-            PANELS_SHOWN,
-        );
-        let threads = ranked(
-            self.threads
-                .iter()
-                .filter_map(|(i, t)| {
-                    // The title first; the last reply and the librarian's
-                    // words find it too, below anything named for it.
-                    let score =
-                        best(&q, &[&i.title]).or_else(|| inbox::matches(t, &q).then_some(150))?;
-                    // Archived ones after open ones that match as well.
-                    Some((
-                        score - if t.is_archived() { 50 } else { 0 },
-                        t.activity_ms(),
-                        i.clone(),
-                    ))
-                })
-                .collect(),
-            THREADS_SHOWN,
-        );
-        let projects = ranked(
-            self.projects
-                .iter()
-                .filter_map(|i| best(&q, &[&i.title]).map(|s| (s, 0, i.clone())))
-                .collect(),
-            PROJECTS_SHOWN,
-        );
-        let app = ranked(
-            self.pages
-                .iter()
-                .filter_map(|(i, _)| best(&q, &[&i.title]).map(|s| (s, 0, i.clone())))
-                .collect(),
-            APP_SHOWN,
-        );
-        [
-            (Kind::Panel, panels),
-            (Kind::Thread, threads),
-            (Kind::Project, projects),
-            (Kind::App, app),
-        ]
-        .into_iter()
-        .filter(|(_, items)| !items.is_empty())
-        .map(|(kind, items)| Group {
-            title: kind.group(),
-            items: items
-                .into_iter()
-                .map(|i| Item {
-                    named: name_fit(&q, &i.title),
-                    ..i
-                })
-                .collect(),
-            note: None,
-        })
-        .collect()
+    /// With the Live pages list's pages (live_pages.rs), found by their
+    /// titles. `pages` newest first, as the list is.
+    pub fn with_live_pages(mut self, pages: &[LivePage]) -> Catalog {
+        self.live_pages = pages
+            .iter()
+            .map(|p| {
+                let item = Item {
+                    key: live_page_key(&p.id),
+                    kind: Kind::LivePage,
+                    title: p.title.clone(),
+                    detail: p.detail(),
+                    byline: None,
+                    badge: None,
+                    symbol: p.symbol(),
+                    target: Target::LivePage(p.id.clone()),
+                    named: 0,
+                    brief: None,
+                    maybe: false,
+                };
+                (item, p.at)
+            })
+            .collect();
+        self
     }
 
-    /// An entry by its key, wherever it is.
+    /// For a local search review only. Replay the old order on the same
+    /// snapshot, before activity changes and without the eight-row cutoff.
+    pub fn previous_thread_rank(&self, query: &str, item: &Item) -> Option<usize> {
+        if item.kind != Kind::Thread || query.trim().is_empty() {
+            return None;
+        }
+        let q = fold(query.trim());
+        let mut matches: Vec<_> = self
+            .threads
+            .iter()
+            .filter_map(|(i, t)| {
+                let points =
+                    score(&q, &fold(&i.title)).or_else(|| inbox::matches(t, &q).then_some(150))?;
+                let points = points - if t.is_archived() { 50 } else { 0 };
+                Some((Reverse((points, t.activity_ms())), &i.key))
+            })
+            .collect();
+        matches.sort_by_key(|(rank, _)| *rank);
+        matches
+            .iter()
+            .position(|(_, key)| key.as_str() == item.kept_key())
+            .map(|i| i + 1)
+    }
+
+    /// What's in each tab for what's typed, in the tabs' order. A tab with
+    /// nothing in it is left out.
+    pub fn groups(&self, query: &str, recent: &[String]) -> Vec<Group> {
+        let query = query.trim();
+        let q = fold(query);
+        let lists = if query.is_empty() {
+            self.lately(recent)
+        } else {
+            self.matches(&q)
+        };
+        TABS.into_iter()
+            .zip(lists)
+            .filter(|(_, items)| !items.is_empty())
+            .map(|(kind, items)| Group {
+                kind,
+                more: items.len() > SHOWN,
+                items: items
+                    .into_iter()
+                    .take(SHOWN)
+                    .map(|i| Item {
+                        named: if query.is_empty() {
+                            0
+                        } else {
+                            name_fit(&q, &i.title)
+                        },
+                        ..i.clone()
+                    })
+                    .collect(),
+                note: None,
+            })
+            .collect()
+    }
+
+    /// Nothing typed: in each tab what was opened lately, then the rest as
+    /// they come (threads open ones first, newest first). App is the pages
+    /// in the left bar's order, without Settings' sections.
+    fn lately(&self, recent: &[String]) -> [Vec<&Item>; 5] {
+        [
+            recent_first(recent, self.threads.iter().map(|(i, _)| i).collect()),
+            recent_first(recent, self.panels.iter().map(|(i, _)| i).collect()),
+            self.live_pages.iter().map(|(i, _)| i).collect(),
+            recent_first(recent, self.projects.iter().collect()),
+            self.pages
+                .iter()
+                .filter(|(_, go_to)| *go_to)
+                .map(|(i, _)| i)
+                .collect(),
+        ]
+    }
+
+    /// What matches `q` (folded) in each tab, best first.
+    fn matches(&self, q: &str) -> [Vec<&Item>; 5] {
+        fn ranked(mut items: Vec<(i32, i64, &Item)>) -> Vec<&Item> {
+            items.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+            items.into_iter().map(|(_, _, i)| i).collect()
+        }
+        let mut threads: Vec<_> = self
+            .threads
+            .iter()
+            .filter_map(|(item, t)| {
+                let title = fold(&item.title);
+                let quality = if has_whole_words(q, &title) {
+                    1200
+                } else {
+                    match_quality(q, &title).or_else(|| inbox::matches(t, q).then_some(150))?
+                };
+                Some((
+                    (
+                        Reverse(quality),
+                        Reverse(t.activity_ms()),
+                        title.chars().count(),
+                    ),
+                    item,
+                ))
+            })
+            .collect();
+        threads.sort_by_key(|(rank, _)| *rank);
+        [
+            threads.into_iter().map(|(_, i)| i).collect(),
+            ranked(
+                self.panels
+                    .iter()
+                    .filter_map(|(i, t)| {
+                        best(q, &[&i.title, &i.detail]).map(|s| (s, t.activity_ms(), i))
+                    })
+                    .collect(),
+            ),
+            // By its title alone, as the Live pages page's own search has it.
+            ranked(
+                self.live_pages
+                    .iter()
+                    .filter_map(|(i, at)| best(q, &[&i.title]).map(|s| (s, *at, i)))
+                    .collect(),
+            ),
+            ranked(
+                self.projects
+                    .iter()
+                    .filter_map(|i| best(q, &[&i.title]).map(|s| (s, 0, i)))
+                    .collect(),
+            ),
+            ranked(
+                self.pages
+                    .iter()
+                    .filter_map(|(i, _)| best(q, &[&i.title]).map(|s| (s, 0, i)))
+                    .collect(),
+            ),
+        ]
+    }
+
+    /// An entry by its key, wherever it is. Not a live page: Recent never
+    /// keeps those.
     pub fn find(&self, key: &str) -> Option<Item> {
         self.panels
             .iter()
@@ -508,16 +608,14 @@ fn page_item(page: &Page, title: String, shortcut: Option<String>) -> Item {
         key: page_key(page),
         kind: Kind::App,
         title,
-        detail: shortcut.unwrap_or_else(|| match page {
-            Page::Screen(_) => "opens in your browser".to_owned(),
-            _ => String::new(),
-        }),
+        detail: shortcut.unwrap_or_default(),
         badge: None,
         symbol: page.symbol(),
         target: Target::Page(page.clone()),
         named: 0,
         brief: None,
         maybe: false,
+        byline: None,
     }
 }
 
@@ -541,45 +639,15 @@ fn thread_detail<Tz: TimeZone>(t: &ThreadSummary, now_ms: i64, now: &DateTime<Tz
     }
 }
 
-/// Under Recent the group doesn't say what each is, so its line does:
-/// "panel · Walkies", "thread · running", "project".
-fn recent_look(mut item: Item) -> Item {
-    // Its own key in the box, as the same entry can be under Go to as well.
-    item.key = format!("{RECENT_MARK}{}", item.key);
-    if let Some(word) = item.kind.word() {
-        let state = match item.kind {
-            // A thread's state, not its folder and date: the place is the
-            // other entries' business.
-            Kind::Thread => item
-                .detail
-                .split(" · ")
-                .next()
-                .filter(|s| matches!(*s, "running" | "hibernating" | "archived"))
-                .map(str::to_owned),
-            Kind::Project => None,
-            _ => Some(item.detail.clone()).filter(|d| !d.is_empty()),
-        };
-        item.detail = match state {
-            Some(state) => format!("{word} · {state}"),
-            None => word.to_owned(),
-        };
-    }
-    item
-}
-
-const RECENT_MARK: &str = "recent|";
 /// Before the key of a thread the librarian found (ask_box.rs): the same
 /// thread can be under Threads as well.
 pub(crate) const FOUND_MARK: &str = "found|";
 
 impl Item {
-    /// The key Recent keeps: the same for an entry under Recent, one the
-    /// librarian found, and elsewhere.
+    /// The key Recent keeps: the same for a thread the librarian found as
+    /// for that thread anywhere else.
     pub fn kept_key(&self) -> &str {
-        self.key
-            .strip_prefix(RECENT_MARK)
-            .or_else(|| self.key.strip_prefix(FOUND_MARK))
-            .unwrap_or(&self.key)
+        self.key.strip_prefix(FOUND_MARK).unwrap_or(&self.key)
     }
 
     /// One of the threads the librarian found for a description.
@@ -588,33 +656,81 @@ impl Item {
     }
 }
 
+/// What's in Recent first, newest first; the rest keep their order.
+fn recent_first<'a>(recent: &[String], mut items: Vec<&'a Item>) -> Vec<&'a Item> {
+    let at = |i: &&Item| recent.iter().position(|key| *key == i.key);
+    items.sort_by_cached_key(|i| at(i).unwrap_or(usize::MAX));
+    items
+}
+
 /// The best of `score` over a few texts.
 fn best(query: &str, texts: &[&str]) -> Option<i32> {
     texts.iter().filter_map(|t| score(query, &fold(t))).max()
 }
 
+/// Check both edges at every occurrence. "Buses and the bus" counts,
+/// as does "night bus" for "night shuttle bus".
+pub(crate) fn has_whole_words(query: &str, title: &str) -> bool {
+    !query.is_empty()
+        && query.split_whitespace().all(|word| {
+            title.match_indices(word).any(|(at, _)| {
+                !title[..at].ends_with(char::is_alphanumeric)
+                    && !title[at + word.len()..].starts_with(char::is_alphanumeric)
+            })
+        })
+}
+
+/// Which part of the title matched, without keeping either string.
+pub fn title_match_kind(query: &str, title: &str) -> &'static str {
+    let q = fold(query.trim());
+    let title = fold(title);
+    if q == title {
+        "exact"
+    } else if has_whole_words(&q, &title) {
+        "whole"
+    } else {
+        match match_quality(&q, &title) {
+            Some(1000) => "prefix",
+            Some(800) => "word start",
+            Some(600) => "substring",
+            Some(500) => "words",
+            Some(_) => "letters",
+            None => "other",
+        }
+    }
+}
+
+/// Other groups and the librarian's threshold still use the length bonus.
+pub fn score(query: &str, text: &str) -> Option<i32> {
+    let quality = match_quality(query, text)?;
+    let length = text.chars().count().min(200) as i32;
+    Some(match quality {
+        0 => 0,
+        1..=300 => quality - length / 10,
+        _ => quality - length,
+    })
+}
+
 /// How well `query` (folded) names `text` (folded): its start, a word's
 /// start, anywhere in it, each of its words somewhere in it, or its letters
 /// in order ("ytcm" for "yt-channel-manager"). None when it doesn't.
-pub fn score(query: &str, text: &str) -> Option<i32> {
+pub(crate) fn match_quality(query: &str, text: &str) -> Option<i32> {
     if query.is_empty() {
         return Some(0);
     }
-    // A shorter name it fits is the better match: "Usage" over "Usage history".
-    let shorter = -(text.chars().count().min(200) as i32);
     if text.starts_with(query) {
-        return Some(1000 + shorter);
+        return Some(1000);
     }
     if let Some(at) = text.find(query) {
         let word_start = text[..at]
             .chars()
             .last()
             .is_none_or(|c| !c.is_alphanumeric());
-        return Some(if word_start { 800 } else { 600 } + shorter);
+        return Some(if word_start { 800 } else { 600 });
     }
     let words: Vec<&str> = query.split_whitespace().collect();
     if words.len() > 1 && words.iter().all(|w| text.contains(w)) {
-        return Some(500 + shorter);
+        return Some(500);
     }
     // Letters in order, worth less the more spread out they are.
     let mut chars = text.chars().enumerate();
@@ -630,7 +746,7 @@ pub fn score(query: &str, text: &str) -> Option<i32> {
     if spread > fits * 4 + 4 {
         return None;
     }
-    Some((300 - (spread - fits) * 10).max(1) + shorter / 10)
+    Some((300 - (spread - fits) * 10).max(1))
 }
 
 /// Recent with `key` at the front, once, kept to RECENT_KEPT.
@@ -666,15 +782,57 @@ fn name_fit(query: &str, title: &str) -> u8 {
         .unwrap_or(0)
 }
 
+/// The tab to show for everything listed (`all`, the librarian's group too).
+/// `keep` is the one to stay on while it has anything: gone to by hand, or
+/// showing already for these words. Otherwise Threads, unless something in
+/// another tab is named exactly what's typed ("usage" shows App, so Return
+/// opens Usage) or no thread matches. The start of a name isn't enough: every
+/// few letters start something, and the tabs would jump about as he types.
+/// `answering`: the librarian is looking or has answered, under Threads.
+pub fn tab_for(all: &[Group], keep: Option<Kind>, answering: bool) -> Kind {
+    if let Some(keep) = keep.filter(|k| all.iter().any(|g| in_tab(g, *k))) {
+        return keep;
+    }
+    if let Some(named) = picked(all, None).filter(|i| i.named == 2) {
+        return named.kind;
+    }
+    // In the tabs' order, so Threads if it has any.
+    all.iter()
+        .map(|g| g.kind)
+        .find(|kind| *kind != Kind::Ask && !answering)
+        .unwrap_or(Kind::Thread)
+}
+
+/// ← or → from `tab`: the next with anything in it, round from one end to
+/// the other. `all` has the librarian's group too, which is under Threads.
+pub fn next_tab(all: &[Group], tab: Kind, right: bool) -> Kind {
+    let at = TABS.iter().position(|k| *k == tab).unwrap_or(0);
+    (1..TABS.len())
+        .map(|by| if right { by } else { TABS.len() - by })
+        .map(|by| TABS[(at + by) % TABS.len()])
+        .find(|kind| all.iter().any(|g| in_tab(g, *kind)))
+        .unwrap_or(tab)
+}
+
+/// Whether a group is listed in `tab`: its own, and the librarian's at the
+/// end of Threads, as threads are all it finds.
+pub fn in_tab(group: &Group, tab: Kind) -> bool {
+    group.kind == tab || (tab == Kind::Thread && group.kind == Kind::Ask)
+}
+
 /// The picked entry: the one chosen if it's still listed, else the first
 /// whose name fits what's typed best (`Item::named`), else the first.
 pub fn picked<'a>(groups: &'a [Group], selected: Option<&str>) -> Option<&'a Item> {
     let all = flat(groups);
     // max_by_key keeps the last of equals; the first in the box should win.
     let best = || {
+        // Only the top thread can win. A lower "Buses"
+        // shouldn't move Return away from "Night bus" or another group.
+        let first_thread = all.iter().find(|i| i.kind == Kind::Thread);
         all.iter()
             .rev()
-            .max_by_key(|i| i.named)
+            .filter(|i| i.kind != Kind::Thread || first_thread.is_some_and(|t| t.key == i.key))
+            .max_by_key(|i| (i.named, i.named == 2 && i.kind == Kind::App))
             .filter(|i| i.named > 0)
             .copied()
     };
@@ -770,44 +928,156 @@ mod tests {
         ]
     }
 
+    fn names(groups: &[Group]) -> Vec<&str> {
+        groups.iter().map(Group::title).collect()
+    }
+
     fn titles(g: &Group) -> Vec<&str> {
         g.items.iter().map(|i| i.title.as_str()).collect()
     }
 
     #[test]
-    fn nothing_typed_shows_recent_then_the_pages() {
+    fn nothing_typed_has_what_was_opened_lately_first_in_each_tab() {
         let a = thread("a", "Plan the GPUI port", "/w/threadbear", 5);
-        let c = Catalog::new([&a], &[], pages(), &tabs(), &Utc::now());
+        let b = thread("b", "Book the ferry", "/w/misc", 50);
+        let mut old = thread("old", "Pick a font", "/w/misc", 90);
+        old.archived_at = Some(Utc::now().to_rfc3339());
+        let projects = [
+            project("p", "Walkies", &[]),
+            project("q", "Threadbear", &[]),
+        ];
+        let c = Catalog::new([&a, &b, &old], &projects, pages(), &tabs(), &Utc::now());
         let groups = c.groups(
             "",
-            &[thread_key("a"), thread_key("gone"), page_key(&Page::Usage)],
+            &[
+                thread_key("old"),
+                thread_key("gone"),
+                page_key(&Page::Usage),
+                project_key("q"),
+                thread_key("b"),
+            ],
         );
-        assert_eq!(groups[0].title, "Recent");
+        assert_eq!(names(&groups), ["Threads", "Projects", "App"]);
         assert_eq!(
             titles(&groups[0]),
-            ["Plan the GPUI port", "Usage"],
-            "a thread that's gone is left out"
+            ["Pick a font", "Book the ferry", "Plan the GPUI port"],
+            "lately opened, then the rest; one that's gone is left out"
         );
-        assert_eq!(groups[0].items[0].detail, "thread");
-        assert_eq!(groups[1].title, "Go to");
+        assert_eq!(titles(&groups[1]), ["Threadbear", "Walkies"]);
         assert_eq!(
-            titles(&groups[1]),
+            titles(&groups[2]),
             ["Inbox", "Scheduled", "Settings", "Usage"],
-            "Settings' sections only when typed"
+            "in the bar's order, and Settings' sections only when typed"
         );
-        assert_eq!(groups[1].items[0].detail, "⌘1");
-        // Nothing opened yet: just the pages.
+        assert_eq!(groups[2].items[0].detail, "⌘1");
+        // Nothing opened yet, and spaces are nothing typed: the newest first.
         assert_eq!(
-            c.groups("  ", &[])
-                .iter()
-                .map(|g| g.title)
-                .collect::<Vec<_>>(),
-            ["Go to"]
+            titles(&c.groups("  ", &[])[0]),
+            ["Plan the GPUI port", "Book the ferry", "Pick a font"]
         );
+        assert_eq!(tab_for(&groups, None, false), Kind::Thread);
     }
 
     #[test]
-    fn typing_groups_panels_threads_projects_and_the_app() {
+    fn the_box_opens_on_threads_unless_a_name_is_exactly_whats_typed() {
+        // Mike's own case (28 Dec): "rav" had three panels and four live
+        // pages above the thread, which was seven presses down.
+        let rav = thread(
+            "r",
+            "Roadside coverage email to Kelsey for RAV",
+            "/w/misc",
+            22,
+        );
+        let mentions = with_panel(
+            thread("m", "Check the usage graph", "/w/walkies", 90),
+            "sim",
+            "Simulator",
+            "sim",
+            "/w/travel",
+            None,
+        );
+        let c = Catalog::new([&rav, &mentions], &[], pages(), &tabs(), &Utc::now());
+        let tab = |text: &str| tab_for(&c.groups(text, &[]), None, false);
+        assert_eq!(names(&c.groups("rav", &[])), ["Threads", "Panels"]);
+        assert_eq!(tab("rav"), Kind::Thread);
+        assert_eq!(tab("usage"), Kind::App, "a page's whole name");
+        assert_eq!(tab("usag"), Kind::Thread, "only its start");
+        assert_eq!(tab("simulator"), Kind::Panel);
+        assert_eq!(tab("keyb"), Kind::App, "no thread matches");
+        assert_eq!(tab("zzzz"), Kind::Thread, "nothing does");
+        let panel_only = c.groups("simul", &[]);
+        assert_eq!(tab_for(&panel_only, None, false), Kind::Panel);
+        assert_eq!(
+            tab_for(&panel_only, None, true),
+            Kind::Thread,
+            "where the librarian's answer comes"
+        );
+        // An offer to ask isn't worth going there for, but it's a tab to stay
+        // on for someone who did.
+        let mut offered = panel_only;
+        offered.push(Group {
+            kind: Kind::Ask,
+            items: vec![],
+            more: false,
+            note: None,
+        });
+        assert_eq!(tab_for(&offered, None, false), Kind::Panel);
+        let threads = Some(Kind::Thread);
+        assert_eq!(tab_for(&offered, threads, false), Kind::Thread);
+        // Gone to by hand, a tab stays until nothing in it matches.
+        let app = Some(Kind::App);
+        assert_eq!(tab_for(&c.groups("usag", &[]), app, false), Kind::App);
+        assert_eq!(tab_for(&c.groups("rav", &[]), app, false), Kind::Thread);
+    }
+
+    #[test]
+    fn left_and_right_go_round_the_tabs_with_anything_in_them() {
+        let t = with_panel(
+            thread("t", "Settings tabs", "/w/x", 1),
+            "s",
+            "Settings board",
+            "s",
+            "/w/x",
+            None,
+        );
+        let c = Catalog::new([&t], &[], pages(), &tabs(), &Utc::now());
+        let mut all = c.groups("settings", &[]);
+        assert_eq!(names(&all), ["Threads", "Panels", "App"]);
+        assert_eq!(next_tab(&all, Kind::Thread, true), Kind::Panel);
+        assert_eq!(
+            next_tab(&all, Kind::Panel, true),
+            Kind::App,
+            "past two empty"
+        );
+        assert_eq!(next_tab(&all, Kind::App, true), Kind::Thread);
+        assert_eq!(next_tab(&all, Kind::Thread, false), Kind::App);
+        // No thread of its own, but the librarian's row is under Threads.
+        all.remove(0);
+        assert_eq!(next_tab(&all, Kind::App, true), Kind::Panel);
+        all.push(Group {
+            kind: Kind::Ask,
+            items: vec![],
+            more: false,
+            note: None,
+        });
+        assert_eq!(next_tab(&all, Kind::App, true), Kind::Thread);
+        assert_eq!(next_tab(&[], Kind::Thread, true), Kind::Thread);
+    }
+
+    #[test]
+    fn a_tab_says_when_there_are_more_than_it_lists() {
+        let threads: Vec<ThreadSummary> = (0..SHOWN as i64 + 1)
+            .map(|n| thread(&format!("t{n}"), "Night bus", "/w", n))
+            .collect();
+        let c = Catalog::new(&threads, &[], pages(), &[], &Utc::now());
+        let groups = c.groups("bus", &[]);
+        assert_eq!(groups[0].items.len(), SHOWN);
+        assert_eq!(groups[0].count(), "30+");
+        assert_eq!(c.groups("inbox", &[])[0].count(), "1");
+    }
+
+    #[test]
+    fn typing_groups_threads_panels_projects_and_the_app() {
         let yt = with_panel(
             thread("y", "YouTube management patch", "/w/yt-channel-manager", 60),
             "yt.comments",
@@ -821,17 +1091,17 @@ mod tests {
         let c = Catalog::new([&yt, &other], &projects, pages(), &tabs(), &Utc::now());
         let groups = c.groups("yout", &[]);
         assert_eq!(
-            groups.iter().map(|g| g.title).collect::<Vec<_>>(),
-            ["Panels", "Threads", "Projects"]
+            groups.iter().map(|g| g.title()).collect::<Vec<_>>(),
+            ["Threads", "Panels", "Projects"]
         );
-        assert_eq!(groups[0].items[0].title, "YouTube comments");
-        assert_eq!(groups[0].items[0].badge, Some(4));
+        assert_eq!(groups[1].items[0].title, "YouTube comments");
+        assert_eq!(groups[1].items[0].badge, Some(4));
         assert_eq!(
-            groups[0].items[0].detail, "yt-channel-manager",
+            groups[1].items[0].detail, "yt-channel-manager",
             "which folder it's from"
         );
         assert_eq!(
-            titles(&groups[1]),
+            titles(&groups[0]),
             [
                 "YouTube management patch",
                 "Nipunn video: YouTube title test"
@@ -839,6 +1109,104 @@ mod tests {
             "a title that starts with it first"
         );
         assert_eq!(groups[2].items[0].detail, "", "no open threads in it");
+    }
+
+    #[test]
+    fn live_pages_are_found_by_title() {
+        let live = crate::live_pages::LivePage::decode_list(&serde_json::json!([
+            { "id": "bbq", "title": "Christmas BBQ RSVP", "path": "/p/bbq.html", "url": "https://x/a/1", "visibility": "public",
+              "threads": [], "projects": [{ "id": "p_home", "title": "Home" }], "opens": 3, "at": 200 },
+            { "id": "old", "title": "BBQ shopping list", "path": "/p/list.html", "threads": [], "projects": [], "opens": 1, "at": 100 },
+            { "id": "other", "title": "Garden lights 3D", "path": "/p/bbq-garden.html", "threads": [], "projects": [], "opens": 1, "at": 300 },
+        ]));
+        let invites = with_panel(
+            thread("t", "Christmas BBQ invites", "/w/home", 60),
+            "bbq.board",
+            "BBQ board",
+            "bbq",
+            "/w/home",
+            None,
+        );
+        let c = Catalog::new([&invites], &[], pages(), &tabs(), &Utc::now()).with_live_pages(&live);
+        let groups = c.groups("bbq", &[]);
+        assert_eq!(
+            groups.iter().map(|g| g.title()).collect::<Vec<_>>(),
+            ["Threads", "Panels", "Live pages"]
+        );
+        // By title only (not the path of "Garden lights 3D"); the name that
+        // starts with it first, then the rest.
+        assert_eq!(
+            titles(&groups[2]),
+            ["BBQ shopping list", "Christmas BBQ RSVP"]
+        );
+        let rsvp = &groups[2].items[1];
+        assert_eq!(rsvp.detail, "Home · Shared");
+        assert_eq!(rsvp.symbol, "globe");
+        assert_eq!(rsvp.target, Target::LivePage("bbq".into()));
+        assert_eq!(groups[2].items[0].detail, "Not on the web");
+        // Nothing typed: all of them, as the Live pages page has them.
+        let empty = c.groups("", &[]);
+        assert_eq!(names(&empty), ["Threads", "Panels", "Live pages", "App"]);
+        assert_eq!(empty[2].items.len(), 3);
+    }
+
+    #[test]
+    fn whole_words_win_anywhere_then_activity_then_shorter_titles() {
+        assert!(has_whole_words("night bus", "night shuttle bus"));
+        assert!(!has_whole_words("night bus", "night buses"));
+        let prefix = thread("a", "Buses", "/w", 1);
+        let mut newest = thread("b", "Buses and the bus: delays", "/w", 2);
+        newest.archived_at = Some(Utc::now().to_rfc3339());
+        let longer = thread("c", "Bus pickup times", "/w", 10);
+        let mut shorter = thread("d", "Night bus", "/w", 10);
+        shorter.last_activity_at = longer.last_activity_at.clone();
+        let catalog = Catalog::new(
+            [&prefix, &longer, &shorter, &newest],
+            &[],
+            vec![],
+            &[],
+            &Utc::now(),
+        );
+        let groups = catalog.groups("BUS", &[]);
+        assert_eq!(
+            titles(&groups[0]),
+            [
+                "Buses and the bus: delays",
+                "Night bus",
+                "Bus pickup times",
+                "Buses"
+            ]
+        );
+        assert_eq!(picked(&groups, None).unwrap().title, newest.title);
+        assert_eq!(
+            catalog.previous_thread_rank("BUS", &groups[0].items[0]),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn a_pick_below_the_old_cutoff_has_a_rank_even_if_it_was_hidden() {
+        let mut rows: Vec<_> = (0..SHOWN)
+            .map(|n| thread(&format!("{n}"), "Buses", "/w", 1))
+            .collect();
+        rows.push(thread("bus", "Take a bus", "/w", 5));
+        let c = Catalog::new(&rows, &[], vec![], &[], &Utc::now());
+        let groups = c.groups("bus", &[]);
+        let item = picked(&groups, None).unwrap();
+        assert_eq!(item.title, "Take a bus");
+        assert_eq!(c.previous_thread_rank("bus", item), Some(SHOWN + 1));
+    }
+
+    #[test]
+    fn return_opens_the_first_whole_word_even_over_a_title_prefix() {
+        let whole = thread("w", "Take the night-bus", "/w", 60);
+        let prefix = thread("p", "Busy", "/w", 1);
+        let exact = thread("e", "Bus", "/w", 90);
+        let catalog = Catalog::new([&prefix, &whole, &exact], &[], vec![], &[], &Utc::now());
+        let groups = catalog.groups("bus", &[]);
+        assert_eq!(titles(&groups[0]), ["Take the night-bus", "Bus", "Busy"]);
+        assert_eq!(picked(&groups, None).unwrap().title, whole.title);
+        assert_eq!(step(&groups, None, true).unwrap(), thread_key("e"));
     }
 
     #[test]
@@ -863,7 +1231,7 @@ mod tests {
     fn the_app_has_settings_sections_as_well_as_the_pages() {
         let c = Catalog::new([], &[], pages(), &tabs(), &Utc::now());
         let groups = c.groups("keyb", &[]);
-        assert_eq!(groups[0].title, "App");
+        assert_eq!(groups[0].title(), "App");
         assert_eq!(groups[0].items[0].title, "Settings › Keyboard");
         assert_eq!(groups[0].items[0].detail, "⌘,");
         assert_eq!(
@@ -874,28 +1242,6 @@ mod tests {
             titles(&c.groups("phone", &[])[0]),
             ["Settings › Phone & browser"]
         );
-    }
-
-    #[test]
-    fn a_runners_screen_is_found_by_typing_and_not_listed_under_go_to() {
-        let mut with_screen = pages();
-        with_screen.push(PageEntry {
-            page: Page::Screen("r-bruce".into()),
-            title: "bruce's screen".into(),
-            shortcut: None,
-        });
-        let c = Catalog::new([], &[], with_screen, &tabs(), &Utc::now());
-        let go_to = c.groups("", &[]);
-        assert!(!titles(go_to.last().unwrap()).contains(&"bruce's screen"));
-        let groups = c.groups("screen", &[]);
-        assert_eq!(groups[0].title, "App");
-        assert_eq!(groups[0].items[0].title, "bruce's screen");
-        assert_eq!(groups[0].items[0].detail, "opens in your browser");
-        assert_eq!(
-            groups[0].items[0].target,
-            Target::Page(Page::Screen("r-bruce".into()))
-        );
-        assert_eq!(titles(&c.groups("bruce", &[])[0]), ["bruce's screen"]);
     }
 
     #[test]
@@ -956,24 +1302,45 @@ mod tests {
         );
     }
 
+    /// Mike's ask: about 6 in 10 of his threads were started by something
+    /// else, and the box gave no sign of which.
     #[test]
-    fn recent_says_what_each_is() {
-        let mut busy = thread("b", "Plan the GPUI port", "/w/tb", 1);
-        busy.status = "running".into();
-        let p = with_panel(
-            thread("y", "Y", "/w/yt", 1),
-            "yt.c",
-            "YouTube comments",
-            "yt",
-            "/w/yt",
-            None,
+    fn a_thread_something_else_started_says_who_wherever_its_listed() {
+        let mine = thread("m", "Footage upload plan", "/w/misc", 1);
+        let mut daily = thread("d", "New footage from Liz", "/w/misc", 2);
+        daily.schedule = Some(json!({ "id": "s1", "title": "Footage check" }));
+        daily.started_by =
+            Some(json!({ "kind": "schedule", "label": "Schedule", "why": "no new footage" }));
+        let mut sentry = thread("s", "Footage export crashed", "/w/misc", 3);
+        sentry.started_by = Some(json!({ "kind": "tool", "label": "Sentry", "icon": "ladybug" }));
+        let c = Catalog::new([&mine, &daily, &sentry], &[], vec![], &[], &Utc::now());
+        let found = c.groups("footage", &[]);
+        let by = |title: &str| {
+            let item = found[0].items.iter().find(|i| i.title == title).unwrap();
+            item.byline
+                .as_ref()
+                .map(|b| (b.symbol.clone(), b.tip.clone()))
+        };
+        assert_eq!(by("Footage upload plan"), None);
+        assert_eq!(
+            by("New footage from Liz"),
+            Some((
+                "clock".into(),
+                "Started by Schedule (no new footage)".into()
+            ))
         );
-        let projects = [project("p", "Threadbear GPUI port", &["/w/tb"])];
-        let c = Catalog::new([&busy, &p], &projects, vec![], &[], &Utc::now());
-        let key = c.groups("youtube", &[])[0].items[0].key.clone();
-        let recent = c.groups("", &[key, thread_key("b"), project_key("p")]);
-        let details: Vec<&str> = recent[0].items.iter().map(|i| i.detail.as_str()).collect();
-        assert_eq!(details, ["panel · yt", "thread · running", "project"]);
+        assert_eq!(
+            by("Footage export crashed"),
+            Some(("ladybug".into(), "Started by Sentry".into()))
+        );
+        // Before anything's typed too.
+        let lately = c.groups("", &[thread_key("d")]);
+        assert_eq!(lately[0].items[0].byline.as_ref().unwrap().symbol, "clock");
+        // Who started it isn't searched: "schedule" would find hundreds.
+        assert!(c
+            .groups("schedule", &[])
+            .iter()
+            .all(|g| g.title() != "Threads"));
     }
 
     #[test]
@@ -1013,6 +1380,12 @@ mod tests {
 
     #[test]
     fn a_page_named_for_whats_typed_is_the_pick_over_a_thread_that_mentions_it() {
+        let thread_named_inbox = thread("i", "Inbox", "/w", 1);
+        let c = Catalog::new([&thread_named_inbox], &[], pages(), &tabs(), &Utc::now());
+        assert_eq!(
+            picked(&c.groups("inbox", &[]), None).unwrap().target,
+            Target::Page(Page::Inbox)
+        );
         // "usage" found "Make a poster for the meetup" by its last reply, and
         // as Threads come before App it was the pick over Usage (13 Nov).
         let mut poster = thread("m", "Make a poster for the meetup", "/w/meetup", 10);
@@ -1020,7 +1393,7 @@ mod tests {
         let c = Catalog::new([&poster], &[], pages(), &tabs(), &Utc::now());
         let groups = c.groups("usage", &[]);
         assert_eq!(
-            groups.iter().map(|g| g.title).collect::<Vec<_>>(),
+            groups.iter().map(|g| g.title()).collect::<Vec<_>>(),
             ["Threads", "App"],
             "the groups keep their order"
         );
@@ -1066,25 +1439,16 @@ mod tests {
     }
 
     #[test]
-    fn the_arrows_move_through_every_group_and_stop_at_the_ends() {
+    fn the_arrows_move_through_a_tab_and_stop_at_the_ends() {
         let c = Catalog::new([], &[], pages(), &[], &Utc::now());
         let groups = c.groups("", &[page_key(&Page::Usage)]);
-        assert_eq!(
-            picked(&groups, None).unwrap().title,
-            "Usage",
-            "the first to start with"
-        );
+        assert_eq!(picked(&groups, None).unwrap().title, "Inbox");
         let down = step(&groups, None, true).unwrap();
-        assert_eq!(down, page_key(&Page::Inbox), "into Go to");
+        assert_eq!(down, page_key(&Page::Scheduled));
         assert_eq!(
             step(&groups, None, false).unwrap(),
-            format!("recent|{}", page_key(&Page::Usage)),
+            page_key(&Page::Inbox),
             "stops at the top"
-        );
-        assert_eq!(
-            picked(&groups, None).unwrap().kept_key(),
-            page_key(&Page::Usage),
-            "Recent keeps it as itself"
         );
         let last = flat(&groups).last().unwrap().key.clone();
         assert_eq!(
@@ -1094,7 +1458,7 @@ mod tests {
         );
         assert_eq!(
             picked(&groups, Some("page:gone")).unwrap().title,
-            "Usage",
+            "Inbox",
             "a pick that's gone falls back to the first"
         );
     }

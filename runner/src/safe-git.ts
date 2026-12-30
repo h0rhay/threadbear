@@ -1,8 +1,7 @@
-import { execFile, execFileSync } from 'node:child_process';
-import { dataDirFor, noHooksPath } from './platform.ts';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { dataDirFor, noHooksPath, pathNamedIn } from './platform.ts';
 import os from 'node:os';
 import fs, { digestOf } from './trusted-fs.ts';
-import { startupEnv } from './startup-env.ts';
 import type { Stats } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 // guard. Resolve Git from absolute PATH entries, never the working folder.
 export function gitProgram(): string {
   if (process.platform !== 'win32') return 'git';
-  const env = startupEnv();
+  const env = { ...process.env };
   for (const dir of (Object.entries(env).find(([k]) => k.toUpperCase() === 'PATH')?.[1] ?? '').split(path.delimiter)) {
     if (!path.isAbsolute(dir)) continue;
     const file = path.join(dir, 'git.exe');
@@ -27,17 +26,14 @@ export function gitProgram(): string {
 // `git worktree add`. Settings given with -c beat the repo's own, so these
 // turn it off (and the untracked cache, which feeds from it) whatever the
 // folder says. Every git the runner runs in a thread's folder goes through
-// these (docs/protocol/trust.md, "Trusting a repo's patches").
+// these (docs/protocol/trust.md, "Trusting a repo's worktree setup").
 const UNTRUSTED_GIT_CONFIG: readonly string[] = ['-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false'];
 
 // Keep Git's commit identities and its non-executable discovery ceiling.
 // Other GIT_ variables set when the runner was started from inside a git hook (or by hand) could point git
 // at another repo, or add config (GIT_CONFIG_COUNT, GIT_CONFIG_PARAMETERS)
-// that comes after the -c settings above. From the environment as it was
-// before any patch ran in the runner (startup-env.ts): patch trust lists
-// files with it, so a patch's PATH or LD_PRELOAD mustn't choose the git
-// that answers (Gemini's review of Daybreak 221).
-export function untrustedGitEnv(base: NodeJS.ProcessEnv = startupEnv()): NodeJS.ProcessEnv {
+// that comes after the -c settings above.
+export function untrustedGitEnv(base: NodeJS.ProcessEnv = { ...process.env }): NodeJS.ProcessEnv {
   const env = { ...base };
   for (const k of Object.keys(env)) if (/^GIT_/i.test(k) && !/^GIT_(?:(AUTHOR|COMMITTER)_(NAME|EMAIL|DATE)|CEILING_DIRECTORIES)$/.test(k)) delete env[k];
   // Git for Windows starts helpers by name (ssh, git merge-file) in the
@@ -136,7 +132,7 @@ export function untrustedGitSync(dir: string, args: readonly string[]): string {
 //   owner's own, and it doesn't lazy fetch (GIT_NO_LAZY_FETCH).
 // Every name above comes from a listing of the repo's config, so the
 // command must read that same config: a process that can write the repo
-// (an Ask thread's sandboxed shell) adding `filter.<new>.clean` or a
+// (an Ask thread's shell) adding `filter.<new>.clean` or a
 // `hook.<new>.*` between the listing and the command had git run it as
 // the owner (Daybreak 228, 5 Dec 2026). So in a repository the listing and
 // the command both read a private copy (snapshotGit, below), and only
@@ -165,6 +161,9 @@ export type UntrustedGitOptions = {
   input?: string | Buffer;
   // A caller may tighten the final command's output cap.
   maxOutputBytes?: number;
+  // Stops whichever git is running, with all it started, which makes the call
+  // a failure. It answers once they're gone (execGitStoppable).
+  signal?: AbortSignal;
 };
 
 export const TRUSTED_SCOPES: ReadonlySet<string> = new Set(['system', 'global', 'unknown']); // 'unknown': Apple's own git config
@@ -486,7 +485,9 @@ function gitfileTarget(file: string): string | undefined {
   if (fs.statSync(file).size > 64 * 1024) throw refuse(`the .git file ${file} is too big to be one.`);
   const named = fs.readFileSync(file, 'utf8').slice(8).replace(/[\r\n]+$/, '');
   // Relative to the file's folder as written, as git's read_gitfile joins it.
-  const target = path.isAbsolute(named) ? named : `${file.slice(0, Math.max(file.lastIndexOf('/'), file.lastIndexOf(path.sep)))}${path.sep}${named}`;
+  const dir = file.slice(0, Math.max(file.lastIndexOf('/'), file.lastIndexOf(path.sep)));
+  if (pathNamedIn(dir, named) === undefined) throw refuse(`the .git file ${file} is for a folder on another computer.`);
+  const target = path.isAbsolute(named) ? named : `${dir}${path.sep}${named}`;
   try {
     return fs.realpathSync.native(target); // the OS's, which resolves `..` after a link
   } catch {
@@ -741,8 +742,20 @@ function* checkTransfer(dir: string, sub: string, rest: readonly string[], entri
   };
   const push = sub === 'push';
   let specs: string[];
-  if (sub === 'clone') specs = read.positionals.slice(0, 1);
-  else if (sub === 'fetch' && read.all) specs = yield* remoteNames();
+  if (sub === 'clone') {
+    specs = read.positionals.slice(0, 1);
+    const url = specs[0];
+    if (!url || !read.known) throw refuse("it couldn't determine the clone source.");
+    // --get-url applies the owner's rewrites without contacting the remote.
+    // Clone has no source repository. In particular a folder named
+    // 'origin' must not resolve to the enclosing repo's remote.
+    const cwd = snapshotRoot();
+    const effective = yield { cwd, args: [...LISTING_GIT_CONFIG, 'ls-remote', '--get-url', '--', url], env: { ...env, GIT_CEILING_DIRECTORIES: path.dirname(cwd) }, timeoutMs };
+    const address = effective.stdout.replace(/\r?\n$/, '');
+    if (!effective.ok || !address || /[\r\n]/.test(address)) throw refuse("it couldn't resolve the clone source.");
+    if (localAddress(address) && address !== url) throw refuse('a network clone must stay on HTTPS or SSH and local sources must be named directly. Check your Git URL rewrites.');
+    specs = [address];
+  } else if (sub === 'fetch' && read.all) specs = yield* remoteNames();
   else if (sub === 'fetch' && read.multiple) specs = read.positionals.length ? read.positionals : yield* remoteNames();
   // No repository named: git uses exactly one, the branch's choice
   // (fetch.all is pinned off and remote groups refused, so nothing else can
@@ -798,7 +811,8 @@ function* checkTransfer(dir: string, sub: string, rest: readonly string[], entri
   return repos.length === 0 ? undefined : local ? 'local' : 'network';
 }
 
-function execGit(dir: string, args: readonly string[], env: NodeJS.ProcessEnv, timeoutMs: number, bytes = false, input?: string | Buffer, maxOutputBytes = 64 * 1024 * 1024): Promise<UntrustedGitResult> {
+function execGit(dir: string, args: readonly string[], env: NodeJS.ProcessEnv, timeoutMs: number, bytes = false, input?: string | Buffer, maxOutputBytes = 64 * 1024 * 1024, signal?: AbortSignal): Promise<UntrustedGitResult> {
+  if (signal) return execGitStoppable(dir, args, env, timeoutMs, bytes, input, maxOutputBytes, signal);
   return new Promise((resolve) => {
     const child = execFile(gitProgram(), args as string[], { cwd: dir, env, maxBuffer: Math.min(64 * 1024 * 1024, Math.max(1, maxOutputBytes)), timeout: timeoutMs, killSignal: 'SIGKILL', encoding: 'buffer' }, (err, stdout, stderr) => {
       const e = err as { code?: unknown; signal?: unknown; killed?: unknown } | null;
@@ -812,6 +826,66 @@ function execGit(dir: string, args: readonly string[], env: NodeJS.ProcessEnv, t
     // write's EPIPE mustn't become an uncaught error.
     child.stdin?.on('error', () => {});
     child.stdin?.end(input);
+  });
+}
+
+// execGit for a caller that can stop it: git and all it started (a fetch's
+// upload-pack and index-pack) are killed together, and it only answers once
+// they've gone, so the caller can remove the folder they wrote in. That takes
+// a process group, which execFile can't make. Windows has none, so there only
+// git itself is killed. What's still going a few seconds after that isn't
+// waited for: the caller may be holding something until this answers.
+const KILLED_WAIT_MS = 5_000;
+function execGitStoppable(dir: string, args: readonly string[], env: NodeJS.ProcessEnv, timeoutMs: number, bytes: boolean, input: string | Buffer | undefined, maxOutputBytes: number, signal: AbortSignal): Promise<UntrustedGitResult> {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve({ ok: false, code: -1, stdout: '', stderr: 'stopped before it ran' });
+    const group = process.platform !== 'win32';
+    const child = spawn(gitProgram(), args as string[], { cwd: dir, env, detached: group, stdio: 'pipe' });
+    const max = Math.min(64 * 1024 * 1024, Math.max(1, maxOutputBytes));
+    const out: Buffer[] = [], err: Buffer[] = [];
+    let size = 0, timedOut = false, killed = false, settled = false;
+    let waited: NodeJS.Timeout | undefined;
+    const kill = () => {
+      if (killed) return;
+      killed = true;
+      waited = setTimeout(() => {
+        for (const s of [child.stdin, child.stdout, child.stderr]) s?.destroy();
+        done(-1);
+      }, KILLED_WAIT_MS);
+      try {
+        if (group && child.pid) process.kill(-child.pid, 'SIGKILL');
+        else child.kill('SIGKILL');
+      } catch { /* Gone already. */ }
+    };
+    const take = (into: Buffer[]) => (b: Buffer) => {
+      size += b.length;
+      if (size > max) kill();
+      else into.push(b);
+    };
+    const timer = setTimeout(() => { timedOut = true; kill(); }, timeoutMs);
+    signal.addEventListener('abort', kill, { once: true });
+    const done = (ended: number, why?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(waited);
+      signal.removeEventListener('abort', kill);
+      const stdout = Buffer.concat(out);
+      // One that had ended by itself when it was killed isn't a success either:
+      // its output may be cut short.
+      const code = killed && ended === 0 ? -1 : ended;
+      resolve({ ok: code === 0, code, stdout: stdout.toString('utf8'), stderr: why ?? Buffer.concat(err).toString('utf8'), ...(bytes ? { bytes: stdout } : {}), ...(timedOut ? { timedOut: true as const } : {}) });
+    };
+    // Couldn't start. With no process there may be no close, and with no file
+    // handle left for them, none of its streams either, whatever the types say.
+    child.on('error', (e) => { if (!child.pid) done(1, e.message); });
+    const { stdin, stdout: said, stderr: saidWrong } = child as Partial<typeof child>;
+    said?.on('data', take(out));
+    saidWrong?.on('data', take(err));
+    // Not exit: this is once nothing git started has its output open either.
+    child.on('close', (code) => done(code ?? -1));
+    stdin?.on('error', () => {}); // As in execGit.
+    stdin?.end(input);
   });
 }
 
@@ -868,13 +942,18 @@ const SNAPSHOT_CAP = 16 * 1024 * 1024;
 // list and prune name the main worktree by its git folder; clone and init
 // make a repository rather than use one.
 function snapshotted(sub: string, rest: readonly string[]): boolean {
-  if (process.platform === 'win32') return false; // no Ask/Auto shell sandbox there (adapter.ts, Daybreak 195)
+  // Not on Windows, where it was left out when restricted shells there had
+  // no sandbox (Daybreak 195). On a Mac and Linux it stays now that they
+  // have none either (Mike, 17 Dec 2026): a shell has to reach into the
+  // runner's own folder for the copy, which Auto's rules forbid, rather
+  // than the repo it works in.
+  if (process.platform === 'win32') return false;
   if (['rev-parse', 'config', 'clone', 'init'].includes(sub)) return false;
   return !(sub === 'worktree' && ['list', 'prune'].includes(rest[0] ?? ''));
 }
 // The runner's data dir, as main.ts names it (the one secrets-guard.ts
 // keeps threads from writing); else as config.ts would find it. Never the
-// temp folder, which a thread's sandbox can write.
+// temp folder, which any thread can write.
 // And how it tells one of its secrets (fsutil.ts isRunnerSecret), which
 // this file, also run on its own (format-replay.ts), doesn't import.
 let snapshotHome: string | undefined;
@@ -884,19 +963,34 @@ export function useGitSnapshotHome(home: string, isSecret?: (st: Stats) => boole
   if (isSecret) runnerSecret = isSecret;
 }
 function snapshotRoot(): string {
-  const env = startupEnv();
+  const env = { ...process.env };
   const home = snapshotHome ?? [env.THREADBEAR_HOME, env.THREADBEAR_DATA_DIR].find((h) => h && path.isAbsolute(h)) ?? dataDirFor();
   const root = path.join(home, 'runner', 'git-snapshots');
   try {
     fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   } catch (e) {
-    throw new Error(`Threadbear couldn't make its private folder for git's config (${root}): ${e instanceof Error ? e.message : String(e)}`);
+    throw new Error(`Threadbear couldn't make its private folder for git's config (${root}): ${e instanceof Error ? e.message : String(e)}`, { cause: e });
   }
   return root;
 }
+// Whether this process isn't allowed to make those copies, as in a thread's
+// sandbox, which keeps its shell out of the runner's data dir: then every git
+// above that needs one fails, whatever state the repo is in (tb land,
+// restrictedLand). Only a refusal to write is that: anything else (a full
+// disk, a file in the folder's place) is left for git to fail on and say.
+export function gitCopiesBlocked(): boolean {
+  if (process.platform === 'win32') return false;
+  try {
+    removeSnapshot(fs.mkdtempSync(path.join(snapshotRoot(), 'git-')));
+    return false;
+  } catch (e) {
+    const why = ((e as Error).cause ?? e) as NodeJS.ErrnoException;
+    return ['EPERM', 'EACCES', 'EROFS'].includes(why.code ?? '');
+  }
+}
 // A regular file's bytes, or undefined when there's none (or it isn't one:
 // a fifo would hang git as it would this, and a link isn't followed). Opened
-// without waiting. The copy is somewhere a thread's sandbox may read, so
+// without waiting. The copy is somewhere a thread's shell may read, so
 // never one of the runner's secrets, whatever name it has here (Codex's
 // third review).
 function fileBytes(file: string, own = false, cap = SNAPSHOT_CAP): Buffer | undefined {
@@ -1283,6 +1377,9 @@ const KEEPS: Record<string, readonly string[]> = {
   fetch: ['--recurse-submodules=no'],
   clone: ['--template='],
   ...Object.fromEntries(['status', 'diff', 'diff-tree', 'diff-index', 'diff-files', 'show', 'log'].map((s) => [s, DIFFS])),
+  // It only compares trees, where a submodule is just a commit's id, so
+  // showing one that moved looks inside nothing (land-card.ts).
+  'diff-tree': [...DIFFS, '--ignore-submodules=none'],
 };
 function undoes(sub: string | undefined, arg: string): boolean {
   if ((KEEPS[sub ?? ''] ?? []).includes(arg)) return false;
@@ -1539,11 +1636,9 @@ function* prepare(dir: string, args: readonly string[], opts: UntrustedGitOption
       // switched since the check (git reads HEAD again) or an owner's
       // insteadOf to a local mirror can't make it local, whose server would
       // run without serverCommand (Gemini's third and eighth reviews,
-      // Codex's eighth). Not a clone, whose address is classified before
-      // the owner's url.insteadOf applies and which has no repo config.
-      // And one that may not use the network can't reach anything then
-      // (Gemini's ninth review).
-      if (transport === 'network' && sub !== 'clone') env.GIT_ALLOW_PROTOCOL = opts.network === 'remote' ? 'https:ssh' : 'none';
+      // Codex's eighth). This also holds if the config changes between
+      // ls-remote --get-url and clone.
+      if (transport === 'network') env.GIT_ALLOW_PROTOCOL = opts.network === 'remote' ? 'https:ssh' : 'none';
       config = transport === 'local' ? repoProofConfig(entries.filter((e) => TRUSTED_SCOPES.has(e.scope) || !/^http\./.test(e.key)), 'bundle') : repoProofConfig(entries, opts.network);
     } catch (e) {
       return { result: { ok: false, code: 1, stdout: '', stderr: e instanceof Error ? e.message : String(e) } };
@@ -1574,7 +1669,7 @@ function* prepare(dir: string, args: readonly string[], opts: UntrustedGitOption
 // test can change the repository between check and use. Unset outside
 // node --test. `ran`: after the command itself, before its copy is put away.
 const UNDER_TEST = process.env.NODE_TEST_CONTEXT !== undefined;
-export const gitStepsForTests: { after?: (args: readonly string[]) => void; ran?: () => void } = {};
+export const gitStepsForTests: { after?: (args: readonly string[]) => void; ran?: (args: readonly string[]) => void } = {};
 function stepped(args: readonly string[]): void {
   if (UNDER_TEST) gitStepsForTests.after?.(args);
 }
@@ -1586,7 +1681,7 @@ export async function untrustedGit(dir: string, args: readonly string[], opts: U
   let step = steps.next(), timedOut = false;
   while (!step.done) {
     const s = step.value;
-    const r = await execGit(s.cwd, s.args, s.env, s.timeoutMs, s.bytes, s.input);
+    const r = await execGit(s.cwd, s.args, s.env, s.timeoutMs, s.bytes, s.input, undefined, opts.signal);
     stepped(s.args);
     timedOut ||= !!r.timedOut;
     step = steps.next(r);
@@ -1594,8 +1689,8 @@ export async function untrustedGit(dir: string, args: readonly string[], opts: U
   // A check that timed out says so, whatever the failure it led to.
   if ('result' in step.value) return timedOut && !step.value.result.ok ? { ...step.value.result, timedOut: true } : step.value.result;
   const s = step.value.run;
-  const ran = await execGit(s.cwd, s.args, s.env, s.timeoutMs, s.bytes, s.input, opts.maxOutputBytes);
-  if (UNDER_TEST) gitStepsForTests.ran?.();
+  const ran = await execGit(s.cwd, s.args, s.env, s.timeoutMs, s.bytes, s.input, opts.maxOutputBytes, opts.signal);
+  if (UNDER_TEST) gitStepsForTests.ran?.(s.args);
   return finished(step.value, ran);
 }
 
@@ -1767,14 +1862,35 @@ export async function verifyGitObjects(dir: string, roots: readonly string[] = [
   }
 }
 export function verifyGitObjectsSync(dir: string, roots: readonly string[] = ['HEAD'], history = false, timeoutMs?: number): void {
+  runObjectChecksSync(roots, history, (args, input) =>
+    untrustedGitRunSync(dir, args, { input, bytes: true, ...(timeoutMs ? { timeoutMs } : {}) }));
+}
+
+// GIT_CONFIG_GLOBAL is the literal /dev/null, which git maps to its own empty
+// file on every system: Git for Windows can't open Node's os.devNull
+// (\\.\nul) as a config file ("unable to access '\\.\nul'"), as
+// upstream.ts found before.
+export function createIsolatedGitEnv(home: string): NodeJS.ProcessEnv {
+  return { ...untrustedGitEnv(), HOME: home, XDG_CONFIG_HOME: home, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ATTR_NOSYSTEM: '1', GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1', GIT_GRAFT_FILE: '/dev/null', NoDefaultCurrentDirectoryInExePath: '1' };
+}
+
+// Only for merge-preview's freshly initialised bare repo. It has no checkout
+// config to snapshot in the runner's private folder. Read the same objects
+// as merge-tree, including parent links from commits rather than a cache.
+export function verifyPreviewObjectsSync(bare: string, base: string, release: string): void {
+  if (![base, release].every(id => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(id))) throw new Error('Expected two commit IDs for the preview.');
+  const env = createIsolatedGitEnv(path.dirname(bare));
+  runObjectChecksSync([base, release], true, (args, input) =>
+    execGitSync(bare, ['--git-dir=.', '-c', 'core.commitGraph=false', ...args], env, 300_000, true, input));
+}
+
+function runObjectChecksSync(roots: readonly string[], history: boolean, read: (args: string[], input?: string) => UntrustedGitResult): void {
   const checks = objectChecks(roots, history);
   let step = checks.next();
   while (!step.done) {
     const args = step.value, input = args[0] === 'cat-file' ? args.pop() : undefined;
-    const opts = { input, bytes: true, ...(timeoutMs ? { timeoutMs } : {}) };
-    let r = untrustedGitRunSync(dir, args, opts);
-    if (r.timedOut) r = untrustedGitRunSync(dir, args, opts);
-    step = checks.next(r);
+    const result = read(args, input);
+    step = checks.next(result.timedOut ? read(args, input) : result);
   }
 }
 
@@ -1782,17 +1898,18 @@ export function verifyGitObjectsSync(dir: string, roots: readonly string[] = ['H
 // complete commit/tree path, not just trust cat-file's object filename.
 // `strict`: a path the verified tree lists whose object can't be read throws,
 // rather than reading as absent (a deleted blob mustn't pass for no file).
-export async function verifiedGitBlob(dir: string, spec: string, opts: { strict?: boolean } = {}): Promise<Buffer | undefined> {
+export async function verifiedGitBlob(dir: string, spec: string, opts: { strict?: boolean; signal?: AbortSignal } = {}): Promise<Buffer | undefined> {
   const colon = spec.indexOf(':');
   if (colon < 1) throw new Error('A verified blob needs an object and path.');
   const parts = spec.slice(colon + 1).split('/');
   if (parts.some((p) => !p || p === '.' || p === '..')) throw new Error('Invalid verified blob path.');
-  const resolved = await untrustedGit(dir, ['rev-parse', '--verify', '--end-of-options', spec.slice(0, colon)]);
+  const { signal } = opts;
+  const resolved = await untrustedGit(dir, ['rev-parse', '--verify', '--end-of-options', spec.slice(0, colon)], { signal });
   if (!resolved.ok) return undefined;
   let id = resolved.stdout.trim();
   const read = async (type: string, oid: string): Promise<Buffer | undefined> => {
     if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(oid)) throw new Error('Invalid verified object ID.');
-    const r = await untrustedGit(dir, ['cat-file', type, oid], { bytes: true });
+    const r = await untrustedGit(dir, ['cat-file', type, oid], { bytes: true, signal });
     if (!r.ok || !r.bytes) return undefined;
     const got = digestOf(oid.length === 40 ? 'sha1' : 'sha256', `${type} ${r.bytes.length}\0`, r.bytes);
     if (got !== oid) throw new Error(`The release object ${oid} does not hash to its ID.`);
@@ -1800,7 +1917,7 @@ export async function verifiedGitBlob(dir: string, spec: string, opts: { strict?
   };
   let tree: Buffer | undefined;
   for (let count = 0; count < 16; count++) {
-    const t = await untrustedGit(dir, ['cat-file', '-t', id]);
+    const t = await untrustedGit(dir, ['cat-file', '-t', id], { signal });
     if (!t.ok) return undefined;
     const type = t.stdout.trim(), data = await read(type, id);
     if (!data) return undefined;

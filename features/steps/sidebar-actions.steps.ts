@@ -90,6 +90,11 @@ Then('the row\'s menu offers {string}', function (this: ThreadbearWorld, list: s
   for (const expected of wanted(list)) assert.ok(shown.includes(expected), `${expected} not in: ${shown.join(' | ')}`);
 });
 
+Then('the row\'s menu doesn\'t offer {string}', function (this: ThreadbearWorld, list: string) {
+  const shown = (this.menuTitles ?? []).map((t) => t.replace(/ >$/, ''));
+  for (const unwanted of wanted(list)) assert.ok(!shown.includes(unwanted), `${unwanted} is in: ${shown.join(' | ')}`);
+});
+
 Given('a runner restart is waiting', async function (this: ThreadbearWorld) {
   await this.app.do({ cmd: 'mock', method: 'restartPending', params: {} });
   // The notice has to reach the app; a menu built before it wouldn't know.
@@ -108,6 +113,38 @@ Then('the menu lists {string}', async function (this: ThreadbearWorld, list: str
 
 When('I choose {string} in the menu', async function (this: ThreadbearWorld, title: string) {
   await this.app.do({ cmd: 'menu-popover', click: title });
+});
+
+When('I confirm the suggested time in the calendar', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'return' });
+});
+
+When('I choose the time from the calendar directly in the menu', async function (this: ThreadbearWorld) {
+  const titles = listIn(await this.app.do({ cmd: 'menu-popover' }));
+  // The picker starts three hours ahead. At 3 pm sharp that's the existing evening preset.
+  const custom = titles.find((t) => /^(Today|Tomorrow), /.test(t) && t !== 'Tomorrow, 9 am');
+  const title = custom ?? 'This evening, 6 pm';
+  const menus = okValue(await this.app.do({ cmd: 'menus' }));
+  assert.ok(menus.includes(JSON.stringify(title)), `Missing ${title} from the menu bar`);
+  await this.app.do({ cmd: 'menu-popover', click: title });
+});
+
+Then('{string} and {string} have the same wake time', async function (this: ThreadbearWorld, first: string, second: string) {
+  const wakeTime = async (title: string) => {
+    const result = await this.app.do({ cmd: 'mock', method: 'threadByTitle', params: { title } });
+    return (JSON.parse(okValue(result)) as { thread: { snoozedUntil?: string } }).thread.snoozedUntil;
+  };
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    const a = await wakeTime(first);
+    const b = await wakeTime(second);
+    if (a && b) {
+      assert.equal(a, b);
+      return;
+    }
+    await sleep(120);
+  }
+  assert.fail('Both threads should have a wake time');
 });
 
 When('I choose the inbox button on {string} in the menu', async function (this: ThreadbearWorld, title: string) {
@@ -147,6 +184,10 @@ When('{string} waits on {string}', async function (this: ThreadbearWorld, title:
 
 When('{string} waits for the app update', async function (this: ThreadbearWorld, title: string) {
   await this.app.do({ cmd: 'mock', method: 'waitOn', params: { title, app: true } });
+});
+
+When('{string} waits for its own work {string}', async function (this: ThreadbearWorld, title: string, work: string) {
+  await this.app.do({ cmd: 'mock', method: 'waitOn', params: { title, work } });
 });
 
 // Under Hibernating for its schedule: when that runs, in the time's place

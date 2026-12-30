@@ -7,6 +7,15 @@ use serde_json::Value;
 use std::borrow::Borrow;
 use std::collections::HashMap;
 
+/// `ThreadSummary::waiting_for_work`: "the YouTube upload", and "Checked
+/// every 5 minutes. Carries on by itself once it's over."
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct WaitingForWork {
+    pub what: String,
+    #[serde(default)]
+    pub line: String,
+}
+
 pub struct ThreadList {
     pub rows: Vec<ThreadSummary>,
     complete: bool,
@@ -129,6 +138,9 @@ pub struct ThreadSummary {
     pub pending_reviews: Option<u64>,
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub last_activity_at: String,
+    /// When the turn under way started (`turnStartedAt`).
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub turn_started_at: Option<String>,
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub updated_at: Option<String>,
     #[serde(default, deserialize_with = "crate::wire::field")]
@@ -139,6 +151,10 @@ pub struct ThreadSummary {
     pub snoozed_until_release: Option<bool>,
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub wake_when: Option<Value>,
+    /// Who wrote what just woke it, while "Not it, keep waiting" can put it
+    /// back (`threads.keepWaiting`). Read with `woke_for`.
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub keep_waiting: Option<Value>,
     #[serde(default, deserialize_with = "crate::wire::optional_list")]
     pub waiting_on: Option<Vec<Value>>,
     /// Hibernating until Mike's app restarts onto the build its turn landed
@@ -149,6 +165,11 @@ pub struct ThreadSummary {
     /// waitForRuns): its work isn't over until they have.
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub awaiting_runs: Option<bool>,
+    /// Work it started outside its CLI (an upload) that a schedule it booked
+    /// watches: what, and a line on when that's looked at. Says why it's
+    /// under Running while its wait state is `job` with no background job.
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub waiting_for_work: Option<WaitingForWork>,
     /// Waiting to hear the app restarted onto a build with this commit
     /// (wait_for_app_restart), hibernating or not: the Updates panel lists
     /// it with whether the build on its way has it.
@@ -158,9 +179,6 @@ pub struct ThreadSummary {
     pub woke: Option<Value>,
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub starred_at: Option<String>,
-    /// A coordinator can arrive from another runner without its local registry.
-    #[serde(default, deserialize_with = "crate::wire::field")]
-    pub coordinator_project_id: Option<String>,
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub archived_at: Option<String>,
     /// The quiet inbox archived it (protocol "Inbox guess"): only while
@@ -169,6 +187,10 @@ pub struct ThreadSummary {
     pub quietly_archived: Option<QuietlyArchived>,
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub waiting_for_room: Option<Value>,
+    /// The pool its folder keeps its threads on, as the runner last saw it
+    /// (`new_thread::kept_pool`).
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub kept_pool_id: Option<String>,
     /// Whether a turn that hits its login's limit waits for room and carries
     /// on by itself: on unless Mike turned it off on the limit box, when the
     /// runner sends `false` (and nothing otherwise).
@@ -177,6 +199,9 @@ pub struct ThreadSummary {
     pub carry_on_at_reset: bool,
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub waiting_for_network: Option<Value>,
+    /// A running council's stage bar (council_bar.rs), absent once it ends.
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub council: Option<crate::council_bar::CouncilProgress>,
     /// Kept as it came: the reducer reads its own `BackgroundTask` from these.
     #[serde(default, deserialize_with = "crate::wire::optional_list")]
     pub background: Option<Vec<Value>>,
@@ -218,8 +243,9 @@ pub struct ThreadSummary {
     pub last_seq: u64,
     #[serde(default, deserialize_with = "crate::wire::uint")]
     pub last_seen_seq: u64,
-    /// The rail's panel buttons (`ThreadSummary.panels`) and Patches, as they
-    /// came: the window shell draws a button for each. Kept as they came and
+    /// The rail's panel buttons (`ThreadSummary.panels`), the action chips,
+    /// and `patches` (a repo's setup, its Claude Code settings and the
+    /// built-ins: docs/protocol/trust.md), as they came. Kept as they came and
     /// decoded leniently on demand (highlights.rs), as `background` and
     /// `subagents` are.
     #[serde(default, deserialize_with = "crate::wire::optional_list")]
@@ -228,8 +254,6 @@ pub struct ThreadSummary {
     pub actions: Option<Vec<Value>>,
     #[serde(default, deserialize_with = "crate::wire::optional_list")]
     pub patches: Option<Vec<Value>>,
-    #[serde(default, deserialize_with = "crate::wire::optional_list")]
-    pub hooks: Option<Vec<Value>>,
     /// Moves when a pin, a removal or a brief changes what `threads.highlights`
     /// would answer, without a new event.
     #[serde(default, deserialize_with = "crate::wire::field")]
@@ -258,6 +282,9 @@ pub struct ThreadSummary {
     /// thread (panel_requests.rs).
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub panel_request: Option<crate::panel_requests::PanelRequest>,
+    /// It waits here to start on Cloud, its message in its queue (cloud.rs).
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub cloud_start: Option<crate::cloud::CloudStart>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -290,6 +317,19 @@ pub struct OpenAsk {
     pub reply: Option<String>,
     #[serde(default, deserialize_with = "crate::wire::optional_list")]
     pub links: Option<Vec<Value>>,
+    /// A rule card's change in parts; a one-line preview says its short
+    /// question in place of `action`, which holds the whole rule with
+    /// Markdown's characters escaped.
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub rule: Option<OpenAskRule>,
+}
+
+/// The part of an ask's `rule` a preview needs.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct OpenAskRule {
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub title: String,
 }
 
 /// Puts back the row a failed optimistic change replaced (`before`), but
@@ -344,6 +384,15 @@ pub fn keep_local_marks(new: &mut ThreadSummary, old: Option<&ThreadSummary>) {
 }
 
 impl OpenAsk {
+    /// Its words for a one-line preview: a rule card's short question.
+    pub fn preview_words(&self) -> &str {
+        self.rule
+            .as_ref()
+            .map(|rule| rule.title.as_str())
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or(&self.action)
+    }
+
     /// Where it's to be done, in plain words (`plainWhere`).
     pub fn where_text(&self) -> Option<String> {
         self.place
@@ -542,7 +591,9 @@ impl ThreadSummary {
     /// The runner only sends either while the thread is hibernating.
     pub fn waiting_on_work(&self) -> bool {
         if let Some(s) = self.wait_state() {
-            return !self.is_archived() && matches!(s, "onThreads" | "landing" | "appRestart");
+            return !self.is_archived()
+                && (matches!(s, "onThreads" | "landing" | "appRestart")
+                    || self.own_work().is_some());
         }
         if self.is_archived()
             || (self.snoozed_until.is_none() && self.snoozed_until_restart != Some(true))
@@ -558,6 +609,19 @@ impl ThreadSummary {
                 .any(|w| w.get("done").and_then(Value::as_bool) != Some(true))
             || self.waiting_to_land().is_some()
     }
+    /// Whether its done card has no Archive: the job isn't over while its own
+    /// work is still going.
+    pub fn hides_done_archive(&self) -> bool {
+        self.own_work().is_some()
+    }
+    /// Its own work outside its CLI that it's waiting on, while nothing it
+    /// runs itself is still going (that has its own words).
+    pub fn own_work(&self) -> Option<&WaitingForWork> {
+        let going = self.background.as_ref().is_some_and(|b| !b.is_empty());
+        self.waiting_for_work
+            .as_ref()
+            .filter(|_| self.wait_state() == Some("job") && !going)
+    }
     /// Hibernating until something its own agent is watching for ("when the
     /// landing finishes") while its commits aren't on main yet: waiting to
     /// land, so still working. One Mike hibernated himself isn't. Gives the
@@ -567,8 +631,10 @@ impl ThreadSummary {
             return None;
         }
         let wake = self.wake_when.as_ref()?;
-        // Watching for something to happen, not just a time in its words.
+        // Watching for something to happen, not just a time in its words,
+        // nor waiting for a person (person_wait.rs).
         if wake.get("agent").and_then(Value::as_bool) != Some(true)
+            || wake.get("person").is_some_and(Value::is_string)
             || wake.get("topic").and_then(Value::as_str).is_none()
         {
             return None;
@@ -586,6 +652,16 @@ impl ThreadSummary {
     }
     pub fn snoozed_until_ms(&self) -> Option<i64> {
         self.snoozed_until.as_deref().and_then(parse_ms)
+    }
+    /// The time a snoozed thread wakes by, if it has a real one: the runner's
+    /// 9999-12-31 for a topic or restart isn't one (`WakeWords.time`).
+    pub(crate) fn wake_time(&self) -> Option<i64> {
+        // 200 years from 1970: any real time is well before it.
+        const FAR_OFF: i64 = 200 * 365 * 86_400 * 1000;
+        if self.snoozed_until_restart == Some(true) {
+            return None;
+        }
+        self.snoozed_until_ms().filter(|&until| until < FAR_OFF)
     }
     /// How much an inbox thread wants Mike, lowest first: InboxUrgency, whose
     /// cases are shared with the phone and the website (and tested below).
@@ -620,6 +696,16 @@ impl ThreadSummary {
     pub fn wants_you(&self) -> bool {
         self.urgency() <= 2
     }
+    /// Waits on an answer now: `wants_you`, less one at its login's usage limit
+    /// (it carries on by itself) and one that's put away. With no wait state,
+    /// one read but not answered still counts, as the runner has it.
+    pub fn awaits_answer(&self, now_ms: i64) -> bool {
+        let wants = match self.wait_state() {
+            Some(state) => state != "limit" && self.wants_you(),
+            None => self.wants_you() || self.waiting_on_mike(),
+        };
+        wants && !self.is_archived() && !self.snoozed(now_ms)
+    }
     /// The line under a row's title: its projects, or its folder (`ProjectMark.place`).
     pub fn place(&self) -> String {
         match self.projects.as_deref() {
@@ -643,16 +729,29 @@ impl ThreadSummary {
             .or_else(|| self.created_at.as_deref().and_then(parse_ms))
             .unwrap_or(0)
     }
+    /// When the turn under way started (seconds since 1970), as its runner
+    /// says: what its row and its "Bear with me" line both count from. None
+    /// from a runner that doesn't say, or for a time that can't be right.
+    pub fn turn_start(&self, now_ms: i64) -> Option<f64> {
+        let seconds =
+            |at: &Option<String>| at.as_deref().and_then(parse_ms).map(|ms| ms as f64 / 1000.);
+        crate::juice::turn_start(
+            seconds(&self.turn_started_at)?,
+            now_ms as f64 / 1000.,
+            seconds(&self.created_at),
+        )
+    }
+    /// What a working row's timer counts from. The last activity, which a
+    /// message sent into the turn moves, only when there's no start.
+    pub fn working_since_ms(&self, now_ms: i64) -> i64 {
+        self.turn_start(now_ms)
+            .map_or_else(|| self.activity_ms(), |s| (s * 1000.) as i64)
+    }
     pub fn archived_ms(&self) -> Option<i64> {
         self.archived_at.as_deref().and_then(parse_ms)
     }
     pub fn is_archived(&self) -> bool {
         self.archived_at.is_some()
-    }
-    pub fn is_coordinator(&self) -> bool {
-        self.coordinator_project_id
-            .as_deref()
-            .is_some_and(|id| !id.trim().is_empty())
     }
     pub fn is_starred(&self) -> bool {
         self.starred_at.is_some()
@@ -680,7 +779,7 @@ impl ThreadSummary {
             .filter_map(|v| crate::wire::read(v.clone()))
             .collect()
     }
-    /// The patches that apply to it, read leniently.
+    /// Its `patches`, read leniently.
     pub fn patches(&self) -> Vec<crate::highlights::PatchInfo> {
         self.patches
             .iter()
@@ -688,12 +787,21 @@ impl ThreadSummary {
             .filter_map(|v| crate::wire::read(v.clone()))
             .collect()
     }
-    pub fn hooks(&self) -> Vec<crate::highlights::HookInfo> {
-        self.hooks
+    /// What Setup and hooks lists: its repo's setup for new threads and its
+    /// folder's Claude Code settings, never a built-in.
+    pub fn setup_and_hooks(&self) -> Vec<crate::highlights::PatchInfo> {
+        self.patches()
+            .into_iter()
+            .filter(crate::highlights::PatchInfo::is_setup_or_hooks)
+            .collect()
+    }
+    /// Whether it has anything for Setup and hooks, which is there only then.
+    pub fn has_setup_or_hooks(&self) -> bool {
+        self.patches
             .iter()
             .flatten()
             .filter_map(|v| crate::wire::read(v.clone()))
-            .collect()
+            .any(|p: crate::highlights::PatchInfo| p.is_setup_or_hooks())
     }
     /// A thread on another runner, shown here (`isRemote`).
     pub fn is_remote(&self) -> bool {
@@ -712,24 +820,61 @@ pub struct BackgroundTask {
     pub description: String,
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub finished: bool,
+    /// Absent when the runner can't tell, or says something this app doesn't
+    /// know.
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub state: Option<BackgroundState>,
+}
+
+/// What a job left running is really doing, and since when
+/// (docs/protocol/types.md, `BackgroundState`).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct BackgroundState {
+    pub is: JobIs,
+    since: String,
+}
+
+impl BackgroundState {
+    pub fn since_ms(&self) -> Option<i64> {
+        parse_ms(&self.since)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum JobIs {
+    /// In line for a machine, or to land.
+    Queued,
+    Working,
+    /// Half an hour with no output and nothing computed.
+    Quiet,
 }
 
 /// How the Inbox section is ordered, from the sort menu on its heading
-/// (Swift `InboxOrder`). Newest and oldest ignore urgency.
+/// (Swift `InboxOrder`). Newest and oldest ignore urgency. Priority goes by
+/// each thread's linked task (inbox_priority.rs), and is only offered with
+/// the Tasks page on: without tasks it's Needs you first.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum InboxOrder {
     #[default]
     NeedsYou,
+    Priority,
     Newest,
     Oldest,
 }
 
 impl InboxOrder {
-    pub const ALL: [InboxOrder; 3] = [InboxOrder::NeedsYou, InboxOrder::Newest, InboxOrder::Oldest];
+    pub const ALL: [InboxOrder; 4] = [
+        InboxOrder::NeedsYou,
+        InboxOrder::Priority,
+        InboxOrder::Newest,
+        InboxOrder::Oldest,
+    ];
 
     pub fn title(self) -> &'static str {
         match self {
             InboxOrder::NeedsYou => "Needs you first",
+            InboxOrder::Priority => "Priority first",
             InboxOrder::Newest => "Newest first",
             InboxOrder::Oldest => "Oldest first",
         }
@@ -739,6 +884,7 @@ impl InboxOrder {
     pub fn name(self) -> &'static str {
         match self {
             InboxOrder::NeedsYou => "needsYou",
+            InboxOrder::Priority => "priority",
             InboxOrder::Newest => "newest",
             InboxOrder::Oldest => "oldest",
         }
@@ -752,6 +898,7 @@ impl InboxOrder {
     pub fn symbol(self) -> &'static str {
         match self {
             InboxOrder::NeedsYou => "hand.raised",
+            InboxOrder::Priority => "flag",
             InboxOrder::Newest => "arrow.down",
             InboxOrder::Oldest => "arrow.up",
         }
@@ -946,6 +1093,26 @@ pub fn wakes(schedules: &[crate::highlights::Schedule]) -> HashMap<String, Wake>
     soonest
 }
 
+/// Next Thread That Needs You: the first of `rows` after `current` that waits
+/// on an answer, going round to the top once. `rows` are Starred's and the
+/// Inbox's as the sidebar draws them. None when no other thread is waiting.
+pub fn next_needing_you<'a>(
+    rows: &[&'a ThreadSummary],
+    current: Option<&str>,
+    now_ms: i64,
+) -> Option<&'a str> {
+    let start = rows
+        .iter()
+        .position(|t| Some(t.id.as_str()) == current)
+        .map_or(0, |at| at + 1);
+    let (above, below) = rows.split_at(start);
+    below
+        .iter()
+        .chain(above)
+        .find(|t| Some(t.id.as_str()) != current && t.awaits_answer(now_ms))
+        .map(|t| t.id.as_str())
+}
+
 /// `ThreadSections.needsYouCount`: the threads waiting on Mike, for the Dock
 /// badge, without sorting anything: one in the Inbox, or starred and awake,
 /// that wants him (`wants_you`).
@@ -998,7 +1165,7 @@ pub fn notification_words(t: &ThreadSummary) -> (String, String) {
         .asks
         .as_ref()
         .and_then(|asks| asks.iter().find(|a| a.ticked != Some(true)))
-        .map(|a| crate::sidebar::preview_plain(&a.action))
+        .map(|a| crate::sidebar::preview_plain(a.preview_words()))
     {
         action
     } else if t.preview.is_empty() {
@@ -1048,7 +1215,7 @@ pub fn sections_ordered<'a, T: Borrow<ThreadSummary> + Clone + 'a>(
     order: InboxOrder,
     wakes: &HashMap<String, Wake>,
 ) -> Vec<Section<T>> {
-    sections_with(threads, now_ms, order, wakes, None)
+    sections_with(threads, now_ms, order, wakes, None, &HashMap::new())
 }
 
 /// `sections_ordered` with nested threads (the nestedThreads experiment,
@@ -1061,7 +1228,28 @@ pub fn sections_nested<'a, T: Borrow<ThreadSummary> + Clone + 'a>(
     wakes: &HashMap<String, Wake>,
     nesting: &crate::nested::Nesting,
 ) -> Vec<Section<T>> {
-    sections_with(threads, now_ms, order, wakes, Some(nesting))
+    sections_with(
+        threads,
+        now_ms,
+        order,
+        wakes,
+        Some(nesting),
+        &HashMap::new(),
+    )
+}
+
+/// `sections_ordered` or `sections_nested` with each thread's task tier
+/// (`inbox_priority::tiers`), which Priority first sorts by. A nested group
+/// goes by its most pressing thread's.
+pub fn sections_prioritized<'a, T: Borrow<ThreadSummary> + Clone + 'a>(
+    threads: impl IntoIterator<Item = &'a T>,
+    now_ms: i64,
+    order: InboxOrder,
+    wakes: &HashMap<String, Wake>,
+    nesting: Option<&crate::nested::Nesting>,
+    tiers: &HashMap<String, u8>,
+) -> Vec<Section<T>> {
+    sections_with(threads, now_ms, order, wakes, nesting, tiers)
 }
 
 fn sections_with<'a, T: Borrow<ThreadSummary> + Clone + 'a>(
@@ -1070,6 +1258,7 @@ fn sections_with<'a, T: Borrow<ThreadSummary> + Clone + 'a>(
     order: InboxOrder,
     wakes: &HashMap<String, Wake>,
     nesting: Option<&crate::nested::Nesting>,
+    tiers: &HashMap<String, u8>,
 ) -> Vec<Section<T>> {
     let (mut starred, mut inbox, mut running, mut hibernating, mut archived) =
         (vec![], vec![], vec![], vec![], vec![]);
@@ -1091,17 +1280,31 @@ fn sections_with<'a, T: Borrow<ThreadSummary> + Clone + 'a>(
         };
         section.push(row.clone());
     }
+    let tier_of = |id: &str| {
+        tiers
+            .get(id)
+            .copied()
+            .unwrap_or(crate::inbox_priority::UNRANKED)
+    };
     // A group's row sorts by its most urgent and newest member.
     let keys = |t: &ThreadSummary| match nesting.and_then(|n| n.group(&t.id)) {
         Some(g) => SortKeys {
             urgency: g.urgency,
             activity_ms: g.activity_ms,
             card: g.card,
+            tier: g
+                .children
+                .iter()
+                .map(|id| tier_of(id))
+                .chain([tier_of(&t.id)])
+                .min()
+                .unwrap_or(crate::inbox_priority::UNRANKED),
         },
         None => SortKeys {
             urgency: t.urgency(),
             activity_ms: t.activity_ms(),
             card: t.on_card(),
+            tier: tier_of(&t.id),
         },
     };
     sort_sections(
@@ -1184,7 +1387,12 @@ fn section_of_legacy(
         && t.waiting_for_room.is_none()
         && wakes.contains_key(&t.id)
     {
-        "hibernating"
+        // Its own work that the schedule watches: still going.
+        if t.waiting_for_work.is_some() {
+            "running"
+        } else {
+            "hibernating"
+        }
     } else {
         "inbox"
     }
@@ -1222,6 +1430,8 @@ struct SortKeys {
     urgency: u8,
     activity_ms: i64,
     card: bool,
+    /// Its linked task's tier (inbox_priority.rs), for Priority first.
+    tier: u8,
 }
 
 #[expect(
@@ -1259,6 +1469,17 @@ fn sort_sections<T: Borrow<ThreadSummary>>(
         InboxOrder::NeedsYou => {
             inbox.sort_by_cached_key(|t| (keys(summary(t)).urgency, newest_first(summary(t))))
         }
+        // Pressing tasks first; the rest, low and untasked alike, as Needs
+        // you first has them.
+        InboxOrder::Priority => inbox.sort_by_cached_key(|t| {
+            let k = keys(summary(t));
+            (
+                card_first(summary(t)),
+                k.tier,
+                k.urgency,
+                newest_first(summary(t)),
+            )
+        }),
         InboxOrder::Newest => {
             inbox.sort_by_cached_key(|t| (card_first(summary(t)), newest_first(summary(t))))
         }
@@ -1501,6 +1722,59 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn next_needing_you_goes_down_the_rows_and_round_past_threads_that_can_wait() {
+        let in_state = |n: u32, state: &str| thread(n, json!({ "waitState": state }));
+        let starred = in_state(1, "needsYou");
+        let done = in_state(2, "done");
+        let card = in_state(3, "card");
+        let limit = in_state(4, "limit");
+        let review = in_state(5, "review");
+        let rows = [&starred, &done, &card, &limit, &review];
+        let next = |current: Option<&str>| next_needing_you(&rows, current, 0);
+        assert_eq!(next(None), Some(starred.id.as_str()));
+        assert_eq!(next(Some(&starred.id)), Some(card.id.as_str()));
+        assert_eq!(next(Some(&done.id)), Some(card.id.as_str()));
+        assert_eq!(next(Some(&card.id)), Some(review.id.as_str()));
+        assert_eq!(next(Some(&review.id)), Some(starred.id.as_str()), "round");
+        // Just answered, so it's under Running: from the top.
+        assert_eq!(next(Some("elsewhere")), Some(starred.id.as_str()));
+        // The open one is the only one waiting.
+        assert_eq!(next_needing_you(&[&done, &card], Some(&card.id), 0), None);
+        assert_eq!(next_needing_you(&[&done, &limit], None, 0), None);
+    }
+
+    #[test]
+    fn next_needing_you_leaves_out_threads_put_away_or_with_an_answer_on_its_way() {
+        let asleep = thread(
+            1,
+            json!({ "needsYou": true, "starredAt": "2026-12-01T00:00:00Z", "snoozedUntil": "2038-01-01T00:00:00Z" }),
+        );
+        let answered = as_sending(&thread(2, json!({ "waitState": "needsYou" })));
+        // A runner from before wait states.
+        let old_runner = thread(3, json!({ "needsYou": true }));
+        let rows = [&asleep, &answered, &old_runner];
+        assert_eq!(
+            next_needing_you(&rows, None, 0),
+            Some(old_runner.id.as_str())
+        );
+        assert_eq!(next_needing_you(&rows, Some(&old_runner.id), 0), None);
+    }
+
+    #[test]
+    fn next_needing_you_comes_back_to_a_question_read_but_not_answered() {
+        // Reading it took its `needsYou` off, and there's no wait state: an
+        // older runner's, or a row the app has just changed itself.
+        let asked = |ticked: bool| json!({ "needs": "you", "needsYou": false, "asks": [{ "action": "Which one?", "ticked": ticked }] });
+        let read = thread(1, asked(false));
+        let answered = thread(2, asked(true));
+        assert_eq!(
+            next_needing_you(&[&answered, &read], None, 0),
+            Some(read.id.as_str())
+        );
+        assert_eq!(next_needing_you(&[&answered], None, 0), None);
+    }
+
+    #[test]
     fn grouping_keeps_the_sort_and_puts_no_project_last_unless_it_needs_you() {
         let in_project = |n: u32, id: &str, title: &str| {
             thread(n, json!({ "projects": [{ "id": id, "title": title }] }))
@@ -1615,58 +1889,14 @@ mod tests {
         );
     }
 
+    // An older runner may still mark a thread as a project's coordinator
+    // (retired 16 Dec 2026): the field is ignored and the row is ordinary.
     #[test]
-    fn coordinator_hints_decode_leniently_and_sort_through_ordinary_sections() {
-        for value in [Value::Null, json!(3), json!({}), json!(""), json!("  ")] {
+    fn a_retired_coordinator_field_is_ignored() {
+        for value in [Value::Null, json!(3), json!({}), json!("p_a")] {
             let row = thread(1, json!({"coordinatorProjectId": value}));
-            assert!(!row.is_coordinator());
             assert_eq!(section_of(&row, now(), &HashMap::new()), "inbox");
         }
-        let asking = thread(
-            1,
-            json!({"coordinatorProjectId":"p_a", "waitState":"card", "needs":"you", "lastSeenSeq":10}),
-        );
-        assert!(asking.is_coordinator());
-        assert_eq!(section_of(&asking, now(), &HashMap::new()), "inbox");
-        assert_eq!(needs_you_count([&asking], now()), 1);
-        let sleeping = thread(
-            2,
-            json!({"coordinatorProjectId":"p_b", "waitState":"hibernating"}),
-        );
-        let gone = thread(
-            3,
-            json!({"coordinatorProjectId":"p_c", "archivedAt":"2026-11-06T09:00:00Z"}),
-        );
-        let starred_coord = thread(
-            4,
-            json!({"coordinatorProjectId":"p_s", "waitState":"hibernating", "starredAt":"2026-11-06T09:30:00Z"}),
-        );
-        let rows = [sleeping, gone, asking, starred_coord];
-        let sections = sections(rows.iter(), now());
-        assert_eq!(
-            sections.iter().map(|s| s.key).collect::<Vec<_>>(),
-            ["starred", "inbox", "hibernating", "archived"]
-        );
-        assert_eq!(ids(&sections, "starred"), ["t4"]);
-        assert_eq!(ids(&sections, "inbox"), ["t1"]);
-        assert_eq!(ids(&sections, "hibernating"), ["t2"]);
-        assert_eq!(ids(&sections, "archived"), ["t3"]);
-        let scheduled = thread(
-            5,
-            json!({"coordinatorProjectId":"p_d", "waitState":"scheduled"}),
-        );
-        assert_eq!(
-            section_of(&scheduled, now(), &HashMap::new()),
-            "hibernating"
-        );
-        let legacy_sleeping = thread(
-            6,
-            json!({"coordinatorProjectId":"p_e", "snoozedUntil":"9999-12-31T00:00:00Z"}),
-        );
-        assert_eq!(
-            section_of(&legacy_sleeping, now(), &HashMap::new()),
-            "hibernating"
-        );
     }
 
     fn thread(n: u32, over: Value) -> ThreadSummary {

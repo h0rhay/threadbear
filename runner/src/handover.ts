@@ -19,7 +19,7 @@ import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
 import type { Logger } from './log.ts';
 import { RunnerClient, RpcClientError } from './client.ts';
 import { openCardEvents } from './open-cards.ts';
-import { ErrorCode, RpcError, isPermissionMode } from './protocol.ts';
+import { CARRY_ON_MOVING, ErrorCode, RpcError, isPermissionMode } from './protocol.ts';
 import type { PermissionMode, PersistedEvent, ThreadSummary } from './protocol.ts';
 import type { Notification, Runner } from './runner.ts';
 import { DRAIN_MAX_OLD_MS } from './runner.ts';
@@ -32,7 +32,7 @@ import type { Scheduler } from './schedules.ts';
 import { copyVideoInto, placeVideoPaths } from './media.ts';
 import type { CommandHost } from './sync.ts';
 import type { DrainProjectOp, MembershipChange, Projects } from './projects.ts';
-import type { DrainTaskOp, ProjectTaskStore, TaskControl } from './project-tasks-store.ts';
+import { TASK_WAIT_WHY, type DrainTaskOp, type ProjectTaskStore, type TaskControl } from './project-tasks-store.ts';
 import { processInfo, type Entry } from './proc.ts';
 import { IS_WINDOWS } from './platform.ts';
 import { movingFreezes } from './moves.ts';
@@ -205,6 +205,12 @@ export function outsideElsewhere(peers: { find(threadId: string): ThreadSummary 
   return there ? there.outside?.source : store.load(threadId)?.outside?.source;
 }
 
+// How far a thread an old runner still has reaches beyond itself, by what that
+// runner says of it (Runner.reach).
+export function reachElsewhere(runner: Pick<Runner, 'reach'>, t: Pick<ThreadSummary, 'permissionMode' | 'cwd'> | undefined): PermissionMode | undefined {
+  return t?.permissionMode && runner.reach({ permissionMode: t.permissionMode, cwd: t.cwd });
+}
+
 export async function sendScheduled(runner: Pick<Runner, 'sendScheduled' | 'has'>, peers: Pick<Peers, 'call'>, threadId: string, text: string, scheduleId: string, run?: string, since?: number, preserve?: boolean, ceiling?: PermissionMode, outside?: string): Promise<{ turnId: string }> {
   try {
     return await peers.call(threadId, run ? 'drain.sendScheduledOnce' : 'drain.sendScheduled', { threadId, text, scheduleId, ...(run ? { run, since } : {}), ...(preserve !== undefined ? { preserve } : {}), ...(ceiling !== undefined ? { ceiling } : {}), ...(outside ? { outside } : {}) }) as { turnId: string };
@@ -239,9 +245,8 @@ export async function dropScheduled(runner: Pick<Runner, 'dropScheduled' | 'has'
 
 export type PeerClient = Pick<RunnerClient, 'call' | 'onNotification' | 'waitClosed' | 'close'>;
 
-type ProjectWaitReport = { thread: ThreadSummary; turnId: string; timer: ReturnType<typeof setTimeout> };
 // abandoned: a startup attempt that failed, whose word counts for nothing.
-type Peer = { info: DrainInfo; client: PeerClient; threads: Map<string, ThreadSummary>; projectWaits: Map<string, ProjectWaitReport>; gone: boolean; abandoned?: boolean; processes?: Entry[]; authority?: Record<string, PermissionMode>; registryUnavailable?: boolean; registryRefresh?: Promise<void>; registryAt?: number; registryVerifiedAt?: number };
+type Peer = { info: DrainInfo; client: PeerClient; threads: Map<string, ThreadSummary>; gone: boolean; abandoned?: boolean; processes?: Entry[]; authority?: Record<string, PermissionMode>; registryUnavailable?: boolean; registryRefresh?: Promise<void>; registryAt?: number; registryVerifiedAt?: number };
 
 export type PeersDeps = {
   home: string;
@@ -249,11 +254,15 @@ export type PeersDeps = {
   log: Logger;
   // Where handed-over threads go, and how the peers' notifications reach
   // this runner's clients (and its schedules and restarter).
-  runner: Pick<Runner, 'adopt' | 'publish' | 'waitedOnDeleted'>;
+  // `adopt` answers false when it takes nothing in for now (this runner is
+  // handing over itself): the thread is still on its way.
+  runner: Pick<Runner, 'publish' | 'waitedOnDeleted'> & Partial<Pick<Runner, 'has'>> & { adopt(...a: Parameters<Runner['adopt']>): ReturnType<Runner['adopt']> | false };
+  // A draining runner's connection closed with threads still on it: what it
+  // didn't get to say (an ask_secret answered) is to be looked for on disk.
+  onLost?: () => void;
   // Usage readings from the draining runners' turns (drain.usage).
   usage?: (accountId: string, reading: UsageReading) => void;
   registryKey?: string;
-  projectWaitReport?: (thread: ThreadSummary, turnId: string) => void;
   // Whenever what status() says changes (runner.updates, main.ts).
   onChange?: () => void;
   // Stops the process groups a dead draining runner left.
@@ -278,7 +287,37 @@ export type PeersDeps = {
   killWaitMs?: number;
   sigkillWaitMs?: number;
   retryWaitMs?: number;
+  takeInWaitsMs?: readonly number[];
 };
+
+type Step = [what: string, run: () => unknown];
+
+/**
+ * A thread taken in with all that goes with it (main.ts's `adopt`). Only
+ * failing to load it throws: once it's here, what fails after (its carry-on,
+ * a step of `after`) is logged and the rest goes on.
+ */
+export function takeOver(threadId: string, o: { runner: Pick<Runner, 'has' | 'get'>; log: Logger; before: Step; adopt: () => ThreadSummary | undefined; after: Step[] }): ThreadSummary | undefined {
+  const failed = (what: string, e: unknown) => o.log.error('a step of taking in a thread failed', { threadId, what, error: String((e as Error)?.message ?? e) });
+  const step = ([what, run]: Step) => {
+    try {
+      run();
+    } catch (e) {
+      failed(what, e);
+    }
+  };
+  step(o.before);
+  let t: ThreadSummary | undefined;
+  try {
+    t = o.adopt();
+  } catch (e) {
+    if (!o.runner.has(threadId)) throw e;
+    failed('carry on', e);
+    t = o.runner.get(threadId);
+  }
+  o.after.forEach(step);
+  return t;
+}
 
 // The primary's side: one connection per draining runner.
 // What drain.openCards answered for one thread. A release from the morning
@@ -306,18 +345,28 @@ type Failure = { msg: string; extra: Record<string, unknown> };
 // between attempts.
 const ATTEMPT_MS = 10_000;
 const RETRY_MS = 200;
-const PROJECT_WAIT_REPORT_MS = 5_000;
+// How long after each failed try a thread that couldn't be taken in is tried
+// again: one error that passes (too many files open, say) doesn't cost it till a restart.
+const TAKE_IN_WAITS_MS = [2_000, 10_000, 60_000, 120_000];
 
 export class Peers {
   private deps: PeersDeps;
   private peers = new Map<number, Peer>();
   private registryTimer?: NodeJS.Timeout;
   // Threads of a draining runner that went, between it going and them being
-  // taken in here (lost): not on any runner for those few seconds.
+  // taken in here (lost), or handed over and not taken in yet: not on any
+  // runner for those few seconds, or till a restart if they can't be.
   private arriving = new Set<string>();
+  // Those of them that won't be tried again (takeInOne).
+  private givenUp = new Set<string>();
   private retryTimers = new Set<ReturnType<typeof setTimeout>>();
+  // Threads to be tried again, each from its `due`, by one timer (tryDue).
+  private waiting: { id: string; failed: string; opts?: { crashed: true }; tries: number; due: number }[] = [];
+  private nextTry?: ReturnType<typeof setTimeout>;
+  private trying = false;
   private closing = false;
-  private settlingProjectWaits = true;
+  // The threads it had as it closed (leftBehind).
+  private left = new Set<string>();
   // From connectAll until startAdopting: adoptions waiting for Runner.start,
   // and the threads they're for.
   private deferring?: (() => void)[];
@@ -352,7 +401,7 @@ export class Peers {
     // A thread that comes across meanwhile is taken in only once startup
     // goes ahead (startAdopting, after Runner.start): waiting on one runner
     // may end in giving up, and a turn started here then would die with this
-    // process; and before start, schedule ceilings and coordinators aren't
+    // process; and before start, schedule ceilings aren't
     // set up. It's kept, so start leaves it to adopt.
     this.deferring = [];
     this.cameAcross.clear();
@@ -446,11 +495,11 @@ export class Peers {
       connecting.then((c) => c.close(), () => {});
       return { msg: 'could not reach a draining runner', extra: { pid: info.pid, port: info.port, error: String(e) } };
     }
-    const peer: Peer = { info, client, threads: new Map(), projectWaits: new Map(), gone: false };
+    const peer: Peer = { info, client, threads: new Map(), gone: false };
     // Before any call, so nothing it says in between is missed.
     const unlisten = client.onNotification((method, params) => this.onNotification(peer, method, params));
     try {
-      const hello = await withTimeout(client.call<{ threads: string[]; version?: string; release?: string }>('drain.hello', this.deps.projectWaitReport ? { projectWaitReports: true } : {}), left());
+      const hello = await withTimeout(client.call<{ threads: string[]; version?: string; release?: string }>('drain.hello', {}), left());
       peer.info = { ...info, threads: hello.threads, version: hello.version ?? info.version, release: hello.release ?? info.release };
       const keeps = new Set(hello.threads);
       // Taken as the reply is read (client.ts's `first`), not when this
@@ -475,8 +524,6 @@ export class Peers {
       // A thread it handed over to this attempt is on disk, let go, and
       // the next attempt's hello leaves it out: Runner.start loads it.
       peer.abandoned = true;
-      for (const report of peer.projectWaits.values()) clearTimeout(report.timer);
-      peer.projectWaits.clear();
       unlisten();
       client.close();
       return { msg: 'could not take over from a draining runner', extra: { pid: info.pid, error: String(e) } };
@@ -503,23 +550,19 @@ export class Peers {
       case 'drain.handedOver': {
         const threadId = String(params?.threadId ?? '');
         if (!peer.threads.delete(threadId)) return;
-        this.finishProjectWait(peer, threadId);
         this.deps.log.info('a thread came across from the draining runner', { threadId, pid: peer.info.pid });
         // Loads it from disk; its thread.updated goes out from here.
         if (this.deferring) this.cameAcross.set(threadId, peer);
+        this.arriving.add(threadId);
         this.adoptWhenStarted(() => {
-          if (!peer.abandoned) this.deps.runner.adopt(threadId);
+          if (peer.abandoned) this.arriving.delete(threadId);
+          else this.takeInOne(threadId, 'could not take in a thread a draining runner handed over');
         });
         this.deps.onChange?.();
         return;
       }
       case 'drain.usage':
         if (typeof params?.accountId === 'string' && params.reading) this.deps.usage?.(params.accountId, params.reading);
-        return;
-      case 'drain.projectWait':
-        if (typeof id === 'string' && typeof params.turnId === 'string' && typeof params.waiting === 'boolean') {
-          this.finishProjectWait(peer, id, params.turnId, params.waiting);
-        }
         return;
       case 'thread.updated': {
         if (typeof id !== 'string' || !peer.threads.has(id)) return;
@@ -531,19 +574,10 @@ export class Peers {
       case 'thread.event': {
         const thread = typeof id === 'string' ? peer.threads.get(id) : undefined;
         if (!thread) return;
-        if (params.projectWaitPending === true) {
-          const { event } = params as Extract<Notification, { method: 'thread.event' }>['params'];
-          const turnId = event?.type === 'turn.completed' && event.outcome === 'completed' && event.needs !== 'you' ? event.turnId : undefined;
-          const pending = this.settlingProjectWaits && this.deps.projectWaitReport && typeof turnId === 'string';
-          if (pending) this.keepProjectWait(peer, thread, turnId);
-          this.deps.runner.publish({ method, params: { threadId: thread.id, event }, ...(pending && { projectWaitPending: true }) });
-          return;
-        }
         break;
       }
       case 'thread.deleted':
         if (typeof id !== 'string' || !peer.threads.delete(id)) return;
-        this.finishProjectWait(peer, id);
         // A thread here may be waiting on it (end_turn's waitFor).
         this.deps.runner.waitedOnDeleted(id);
         this.deps.onChange?.();
@@ -557,36 +591,6 @@ export class Peers {
     this.deps.runner.publish({ method, params } as Notification);
   }
 
-  private keepProjectWait(peer: Peer, thread: ThreadSummary, turnId: string): void {
-    if (peer.projectWaits.get(thread.id)?.turnId === turnId) return;
-    this.finishProjectWait(peer, thread.id);
-    const timer = setTimeout(() => this.finishProjectWait(peer, thread.id, turnId), PROJECT_WAIT_REPORT_MS);
-    timer.unref();
-    peer.projectWaits.set(thread.id, { thread, turnId, timer });
-  }
-
-  private finishProjectWait(peer: Peer, threadId: string, turnId?: string, waiting = false): void {
-    const report = peer.projectWaits.get(threadId);
-    if (!report || (turnId !== undefined && turnId !== report.turnId)) return;
-    peer.projectWaits.delete(threadId);
-    clearTimeout(report.timer);
-    if (waiting) return;
-    this.adoptWhenStarted(() => {
-      if (peer.abandoned) return;
-      try {
-        this.deps.projectWaitReport?.(report.thread, report.turnId);
-      } catch (e) {
-        this.deps.log.error('could not report a completed project turn', { threadId, error: String(e) });
-      }
-    });
-  }
-
-  // Keep any unresolved report before this primary shuts down its coordinator.
-  finishProjectWaits(): void {
-    this.settlingProjectWaits = false;
-    for (const peer of this.peers.values()) for (const id of peer.projectWaits.keys()) this.finishProjectWait(peer, id);
-  }
-
   // The connection closed. A runner that has handed everything over exits
   // and leaves nothing to do; one that died with threads still on it left
   // them mid-turn, so they're adopted as after a crash.
@@ -594,11 +598,11 @@ export class Peers {
     if (this.closing || peer.gone) return;
     peer.gone = true;
     const left = [...peer.threads.keys()];
-    for (const id of peer.projectWaits.keys()) this.finishProjectWait(peer, id);
     // Neither its nor here yet until they're taken in below: arriving() says
     // so, or the mirror would take their rows (and messages) for stale.
     for (const id of left) this.arriving.add(id);
     this.peers.delete(peer.info.pid);
+    if (left.length) this.deps.onLost?.();
     this.deps.onChange?.();
     if (left.length === 0) {
       this.deps.log.info('a draining runner finished', { pid: peer.info.pid });
@@ -691,17 +695,69 @@ export class Peers {
     if (finished) this.deps.log.info('a draining runner finished before its last word was read; taking its threads from disk', { pid: peer.info.pid, threads: left });
     else this.deps.log.warn('a draining runner went away with threads on it; taking them as after a crash', { pid: peer.info.pid, threads: left });
     await this.cleanUp(peer.info.pid);
-    // One that can't be taken in stays arriving, so its row isn't taken for stale.
     this.adoptWhenStarted(() => {
-      for (const id of left) {
-        try {
-          this.deps.runner.adopt(id, { crashed: true });
-          this.arriving.delete(id);
-        } catch (e) {
-          this.deps.log.error('could not take in a thread a draining runner left', { threadId: id, error: String((e as Error)?.message ?? e) });
-        }
-      }
+      for (const id of left) this.takeInOne(id, 'could not take in a thread a draining runner left', { crashed: true });
     });
+  }
+
+  // Threads of this runner's own whose records couldn't be read as it
+  // started: on this list till they can be, and recovered as start does.
+  keepArriving(ids: readonly string[]): void {
+    for (const id of ids) {
+      this.arriving.add(id);
+      this.takeInLater(id, "could not take in a thread whose record couldn't be read at start", { crashed: true }, 0);
+    }
+  }
+
+  // One that can't be taken in stays arriving, so its row isn't taken for
+  // stale, nor its text out of the index, and is tried again a few times,
+  // then left till a restart. (One whose folder is gone doesn't throw.)
+  private takeInOne(id: string, failed: string, opts?: { crashed: true }, tries = 0): void {
+    try {
+      if (this.deps.runner.adopt(id, opts) !== false) this.arriving.delete(id);
+    } catch (e) {
+      const extra = { threadId: id, error: String((e as Error)?.message ?? e) };
+      if (this.deps.runner.has?.(id)) {
+        // Here all the same: only something after it failed.
+        this.arriving.delete(id);
+        this.deps.log.error('took in a thread, but not everything after it worked', extra);
+      } else if (this.takeInLater(id, failed, opts, tries)) this.deps.log.warn(`${failed}; trying again`, extra);
+      else {
+        this.givenUp.add(id);
+        this.deps.log.error(failed, extra);
+      }
+    }
+  }
+
+  private takeInLater(id: string, failed: string, opts: { crashed: true } | undefined, tries: number): boolean {
+    const wait = (this.deps.takeInWaitsMs ?? TAKE_IN_WAITS_MS)[tries];
+    if (wait === undefined || this.closing) return false;
+    this.waiting.push({ id, failed, opts, tries: tries + 1, due: Date.now() + wait });
+    this.armTries();
+    return true;
+  }
+
+  private armTries(): void {
+    clearTimeout(this.nextTry);
+    // (One going through them now arms the next when it's done.)
+    if (this.closing || this.trying || !this.waiting.length) return;
+    this.nextTry = setTimeout(() => void this.tryDue(), Math.max(0, Math.min(...this.waiting.map((w) => w.due)) - Date.now()));
+    this.nextTry.unref?.();
+  }
+
+  // Those due, one at a time with a turn for everything else between them:
+  // a disk that can't be read has them all fail, and come due, together.
+  private async tryDue(): Promise<void> {
+    this.trying = true;
+    for (;;) {
+      const i = this.waiting.findIndex((w) => w.due <= Date.now());
+      if (i < 0) break;
+      const [w] = this.waiting.splice(i, 1);
+      this.takeInOne(w!.id, w!.failed, w!.opts, w!.tries);
+      await new Promise((r) => setImmediate(r));
+    }
+    this.trying = false;
+    this.armTries();
   }
 
   private async cleanUp(pid: number): Promise<void> {
@@ -783,6 +839,12 @@ export class Peers {
 
   owns(threadId: string): boolean {
     return Boolean(this.ownerOf(threadId));
+  }
+
+  // Whether a draining runner had this thread when close() let go of them
+  // all: the new primary's to answer for now (THREADBEAR-3K).
+  leftBehind(threadId: string): boolean {
+    return this.left.has(threadId);
   }
 
   // The cards (approvals, questions, secrets) still open on each draining
@@ -873,6 +935,24 @@ export class Peers {
     return this.arriving.has(threadId);
   }
 
+  // Why a thread on that list can't be reached now, for whoever writes to
+  // it: a moment's wait, or, once it's been given up on, a restart.
+  notHereYet(threadId: string): RpcError | undefined {
+    if (!this.arriving.has(threadId)) return undefined;
+    // Shown as it is: the Mac app gives a refused message back with it.
+    if (this.arrivingSoon(threadId)) return new RpcError(ErrorCode.busy, 'The runner is handing over to a new one and this thread is still on its way; try again in a moment.');
+    return new RpcError(ErrorCode.other, "That thread couldn't be opened after an update, so this didn't reach it. Nothing in it is lost: restarting Threadbear's runner tries again.");
+  }
+
+  arrivingSoon(threadId: string): boolean {
+    return this.arriving.has(threadId) && !this.givenUp.has(threadId);
+  }
+
+  // Those given up on till a restart, for tb status.
+  stuckIds(): string[] {
+    return [...this.givenUp].filter((id) => this.arriving.has(id));
+  }
+
   arrivingIds(): string[] {
     return [...this.arriving];
   }
@@ -927,13 +1007,17 @@ export class Peers {
   }
 
   close(): void {
-    this.finishProjectWaits();
     this.closing = true;
     for (const timer of this.retryTimers) clearTimeout(timer);
     this.retryTimers.clear();
+    this.waiting = [];
+    clearTimeout(this.nextTry);
     this.deferring = undefined;
     this.cameAcross.clear();
-    for (const p of this.peers.values()) p.client.close();
+    for (const p of this.peers.values()) {
+      for (const id of p.threads.keys()) this.left.add(id);
+      p.client.close();
+    }
     this.peers.clear();
   }
 }
@@ -1131,12 +1215,20 @@ export class ThreadRouter implements ThreadControl {
     return this.runner.ownWorkRunning(threadId);
   }
 
+  repliesWake(threadId: string): boolean {
+    return this.runner.repliesWake(threadId);
+  }
+
   shellJobs(threadId: string): string[] {
     return this.runner.shellJobs(threadId);
   }
 
   heldAsks(threadId: string): string[] {
     return this.runner.heldAsks(threadId);
+  }
+
+  openPrs(threadId: string): ReturnType<Runner['openPrs']> {
+    return this.runner.openPrs(threadId);
   }
 
   // Always this runner's, for the session it runs itself, as above.
@@ -1196,13 +1288,24 @@ export class ThreadRouter implements ThreadControl {
     return e ? e.call('threads.send', { threadId, text, images, ...own, ...(opts.answers ? { answers: opts.answers } : {}), ...(opts.ceiling ? { ceiling: opts.ceiling } : {}), ...(opts.notOwner ? { notOwner: true } : {}), ...(opts.outside ? { outside: opts.outside } : {}), ...(opts.sender ? { sender: opts.sender } : {}) }) : this.runner.send(threadId, text, images, opts);
   }
 
-  async createReview(threadId: string, input: Parameters<Runner['createReview']>[1]): Promise<ReturnType<Runner['createReview']>> {
+  async getReview(threadId: string, reviewId: string): Promise<ReturnType<Runner['getReview']>> {
     const e = this.away(threadId);
-    return e ? e.call('reviews.create', {threadId, ...input}) : this.runner.createReview(threadId, input);
+    return e ? e.call('reviews.get', {threadId, reviewId}) : this.runner.getReview(threadId, reviewId);
+  }
+
+  async createReview(threadId: string, input: Parameters<Runner['createReview']>[1]): ReturnType<Runner['createDrawnReview']> {
+    const e = this.away(threadId);
+    return e ? e.call('reviews.create', {threadId, ...input}) : this.runner.createDrawnReview(threadId, input);
   }
 
   // Only a thread's own agent makes its buttons, from its CLI on the
   // runner that has the thread, so this never goes elsewhere either.
+  // ask_council (runner/council.ts): the thread's agent is here, so its
+  // council starts here.
+  askCouncil(threadId: string, ask: Parameters<Runner['askCouncil']>[1]): ReturnType<Runner['askCouncil']> {
+    return this.runner.askCouncil(threadId, ask);
+  }
+
   createButton(threadId: string, input: Parameters<Runner['createButton']>[1]): ReturnType<Runner['createButton']> {
     return this.runner.createButton(threadId, input);
   }
@@ -1268,8 +1371,15 @@ export class ThreadRouter implements ThreadControl {
 // directly, and one a draining runner still has over there, as the app's
 // RPCs go (rpc.ts's forward). Without this a command for a thread
 // finishing its turn on the old runner failed with "Thread not found".
-export function phoneCommands(runner: Runner, remote?: Pick<Peers, 'owns' | 'call'>): CommandHost {
+export function phoneCommands(runner: Runner, remote?: Pick<Peers, 'owns' | 'call'> & Partial<Pick<Peers, 'notHereYet'>>): CommandHost {
+  // On no runner for now: said so, never "Thread not found" (sync.ts leaves
+  // one that's only a moment away for later, so this is mostly the rest).
+  const reachable = (threadId: string) => {
+    const e = runner.has(threadId) ? undefined : remote?.notHereYet?.(threadId);
+    if (e) throw e;
+  };
   const at = <T>(threadId: string, method: string, params: Record<string, unknown>, here: () => T): T | Promise<unknown> => {
+    reachable(threadId);
     if (runner.has(threadId) || !remote?.owns(threadId)) return here();
     // Just handed over (-32030): this runner has it by now.
     return remote.call(threadId, method, { threadId, ...params }).catch((e) => {
@@ -1279,6 +1389,7 @@ export function phoneCommands(runner: Runner, remote?: Pick<Peers, 'owns' | 'cal
   };
   return {
     send: (id, text, images, o) => {
+      reachable(id);
       if (runner.has(id) || !remote?.owns(id)) return runner.send(id, text, images, o);
       // Draining peer on this same Mac: copy any phone videos into the shared
       // thread media folder and inline their paths before forwarding threads.send,
@@ -1291,7 +1402,7 @@ export function phoneCommands(runner: Runner, remote?: Pick<Peers, 'owns' | 'cal
         body = placeVideoPaths(text, saved);
         fallbackOpts = { ...o, videos: undefined };
       }
-      return at(id, 'threads.send', { text: body, ...(images.length ? { images } : {}), origin: o.origin, ...(o.answers ? { answers: o.answers } : {}), ...(o.askViews ? { askViews: o.askViews } : {}), ...(o.notOwner ? { notOwner: true } : {}), ...(o.ceiling ? { ceiling: o.ceiling } : {}), ...(o.outside ? { outside: o.outside } : {}) }, () => runner.send(id, body, images, fallbackOpts)) as { turnId: string };
+      return at(id, 'threads.send', { text: body, ...(images.length ? { images } : {}), origin: o.origin, ...(o.wakeReason ? { wakeReason: o.wakeReason } : {}), ...(o.answers ? { answers: o.answers } : {}), ...(o.askViews ? { askViews: o.askViews } : {}), ...(o.notOwner ? { notOwner: true } : {}), ...(o.ceiling ? { ceiling: o.ceiling } : {}), ...(o.outside ? { outside: o.outside } : {}) }, () => runner.send(id, body, images, fallbackOpts)) as { turnId: string };
     },
     confirmRequestStart: (id, approvalId, claim, release) =>
       at(id, 'drain.confirmRequestStart', { approvalId, claim, release }, () => runner.confirmRequestStart(id, approvalId, claim, release)),
@@ -1303,9 +1414,16 @@ export function phoneCommands(runner: Runner, remote?: Pick<Peers, 'owns' | 'cal
     // user's (the sandbox experiment's flag), so an agent's says so.
     update: (p) => at(p.threadId, 'threads.update', { ...p, ...(p.byAgent ? { unconfine: false } : {}) }, () => runner.update(p)),
     hibernateWhen: (p) => at(p.threadId, 'threads.hibernateWhen', { ...p }, () => runner.hibernateWhen(p)),
+    keepWaiting: (id, wake) => at(id, 'threads.keepWaiting', { id: wake }, () => runner.keepWaiting(id, wake)),
     // Up to whatever it has: markSeen keeps it within the thread's events.
-    markSeen: (id) => at(id, 'threads.markSeen', { seq: Number.MAX_SAFE_INTEGER }, () => runner.markSeen(id, runner.get(id).lastSeq)),
+    markSeen: (id, by) => at(id, 'threads.markSeen', { seq: Number.MAX_SAFE_INTEGER }, () => runner.markSeen(id, runner.get(id).lastSeq, by)),
     create: (p) => runner.createAfterModelProbe(p),
+    // A draining runner makes no threads: wait for the thread to move (round-two review).
+    startFollowUp: async (p) => {
+      reachable(p.threadId);
+      if (!runner.has(p.threadId) && remote?.owns(p.threadId)) throw new RpcError(ErrorCode.busy, CARRY_ON_MOVING);
+      return runner.startFollowUp(p);
+    },
     share: (id, p) => at(id, 'threads.share', { ...p }, () => runner.share(id, p)),
     interrupt: (id, opts) => at(id, 'threads.interrupt', opts?.byMike === false ? { byAgent: true } : {}, () => runner.interrupt(id, { byMike: opts?.byMike !== false })),
     pressButton: (id, buttonId) => at(id, 'buttons.press', { buttonId }, () => runner.pressButton(id, buttonId)),
@@ -1450,7 +1568,12 @@ export function projectRouter(
 // What the task tools drive. Tasks belong to the primary too (it follows
 // Convex and owns tasks.json), so once this runner is draining its tools
 // read and change them there (drain.tasks), like projectRouter.
-export function taskRouter(local: ProjectTaskStore, link: () => Link | undefined, opts: { draining: () => boolean }): TaskControl {
+export function taskRouter(local: ProjectTaskStore, link: () => Link | undefined, opts: { draining: () => boolean; ownerSaid?: TaskControl['ownerSaid'] }): TaskControl {
+  // A kept thread's task change made on the new runner can leave a task of
+  // the user's waiting on its done card there, which this runner's frozen
+  // copy never hears of: asked of the new one after each change, and kept
+  // for the end of the turn's archive check (runner.ts taskWaitWhy).
+  const waitsThere = new Map<string, string | undefined>();
   const via = async <K extends DrainTaskOp>(op: K, args: Parameters<ProjectTaskStore[K]>): Promise<ReturnType<ProjectTaskStore[K]>> => {
     const here = () => (local[op] as (...a: unknown[]) => ReturnType<ProjectTaskStore[K]>).apply(local, args);
     const read = op === 'list' || op === 'find';
@@ -1474,10 +1597,38 @@ export function taskRouter(local: ProjectTaskStore, link: () => Link | undefined
   };
   return {
     on: () => local.on(),
+    workspace: () => local.workspace(),
+    activity: (query) => local.activity(query),
     list: (o) => via('list', [o ?? {}]),
     // No such task comes back as null.
     find: async (ref, projectId) => (await via('find', projectId === undefined ? [ref] : [ref, projectId])) ?? undefined,
     create: (p) => via('create', [p]),
-    update: (id, e) => via('update', [id, e]),
+    update: async (id, e) => {
+      const task = await via('update', [id, e]);
+      const threadId = e.addThread;
+      if (threadId && opts.draining() && link()) {
+        try {
+          waitsThere.set(threadId, (await via('waitingWhy', [threadId])) ?? undefined);
+        } catch {
+          // An older new runner, or the link dropped: an agent's done on a
+          // task left open there is one waiting for the user's tick.
+          if (e.state === 'done' && !e.userAsked && task.state !== 'done' && local.workspace()) waitsThere.set(threadId, TASK_WAIT_WHY);
+        }
+      }
+      return task;
+    },
+    waitingWhy: (threadId) => (waitsThere.has(threadId) ? waitsThere.get(threadId) : local.waitingWhy(threadId)),
+    forgetClosingWith: async (threadId, gone = false) => {
+      // Its notes go (shelved or deleted), there as here.
+      if (opts.draining()) waitsThere.set(threadId, undefined);
+      if (!opts.draining()) return local.forgetClosingWith(threadId, gone);
+      try {
+        await via('forgetClosingWith', [threadId, gone]);
+      } catch {
+        // Not reachable, or an older new runner: its Tasks page may go on
+        // showing the mark until the task changes.
+      }
+    },
+    ...(opts.ownerSaid ? { ownerSaid: opts.ownerSaid } : {}),
   };
 }

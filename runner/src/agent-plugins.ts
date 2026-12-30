@@ -1,20 +1,32 @@
 // Agent Plugins v1.0.0 support (https://agent-plugins.org/specification). Loads portable plugin directories (`plugin.json`,
 // `skills/<name>/SKILL.md`, `mcp.json`), validates them strictly per spec, gates
-// MCP servers on explicit user trust of the whole folder (re-asking whenever any
-// file in it changes, or the program a bare command finds on PATH), starts them
-// from a read-only snapshot of what was trusted, and bridges skills + MCP
-// servers into Claude Code, Codex and ACP harnesses.
+// skills and MCP servers on explicit user trust of the whole folder (re-asking
+// whenever any file in it changes, or the program a bare command finds on
+// PATH), links skills to and starts servers from a read-only snapshot of what
+// was trusted, and bridges both into Claude Code, Codex and ACP harnesses.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { linkTargetInside, sameLinkTarget } from './codex-home-share.ts';
 import { expandHome } from './config.ts';
 import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
-import { startupEnv } from './startup-env.ts';
 import type { Logger } from './log.ts';
+import { realpath } from './module-scan.ts';
 import { ErrorCode, RpcError } from './protocol.ts';
+import { LIVE_MIN_MS, PLUGIN_NAMESPACE, PLUGIN_SCHEMA_V1, SCRIPT_RE, afterWhat, commandsOf, every, namesOwnFile, newReach, parsePluginUi, plainNames, portIsRead, shownLine, waitsForStart, whereAdded, type PluginContribution, type PluginReach, type PluginUi } from './plugin-ui.ts';
+import type { AppPanel } from './plugin-app-panels.ts';
+import { listingUrl, type Listing } from './plugin-listing.ts';
+import { readPluginPage, type PluginPage } from './plugin-page.ts';
+import { isInside } from './patches.ts';
+import { pluginRepo, type PluginRepo } from './plugin-repo.ts';
+import type { PluginSignIn } from './plugin-sign-ins.ts';
+import { projectHas, repoOfPlugin, startsIn } from './plugin-projects.ts';
+import { oldPatches, type OldPatches } from './old-patches.ts';
+import { readSuggestions, type Suggestion } from './plugin-suggestions.ts';
+import { isPackageRunner } from './plugin-words.ts';
 
-export const PLUGIN_SCHEMA_V1 = 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json';
+export { PLUGIN_SCHEMA_V1 };
 export const MCP_SCHEMA_V1 = 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json';
 
 const PLUGIN_NAME_RE = /^(?!.*(?:--|\.\.))[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/;
@@ -30,7 +42,7 @@ const ALLOWED_MCP_ROOT_KEYS = new Set(['$schema', 'mcpServers']);
 const ALLOWED_STDIO_KEYS = new Set(['type', 'command', 'args', 'env', 'cwd']);
 const ALLOWED_REMOTE_KEYS = new Set(['type', 'url', 'headers']);
 const RESERVED_ENV_KEYS = new Set(['PLUGIN_ROOT', 'PLUGIN_DATA']);
-const RESERVED_SERVER_NAMES = new Set(['threadbear', 'agent-archive']);
+const RESERVED_SERVER_NAMES = new Set(['threadbear', 'agent-archive', 'threadbear_shared']);
 
 const STDIO_LAUNCHER = path.join(import.meta.dirname, 'agent-plugin-stdio.mjs');
 
@@ -57,20 +69,49 @@ export type LoadedPlugin = {
   valid: boolean;
   rootReal?: string;
   name?: string;
+  /** What our section calls it: its own words, cleaned (shownLine). */
+  title?: string;
   version?: string;
   description?: string;
   skills: PluginSkillSummary[];
   mcpServers: Record<string, RunnerMcpServer>;
   mcpSummaries: PluginMcpSummary[];
-  /** Digest of the whole folder and the programs its servers find on PATH (see pluginTreeDigest). */
-  mcpDigest?: string;
-  /** Why its MCP servers can't be trusted (and so were dropped), if so. */
+  /**
+   * What trusting it binds, when it has skills or MCP servers to trust: the
+   * whole folder and the programs its servers find on PATH (see pluginTreeDigest).
+   */
+  digest?: string;
+  /** Why it can't be trusted (and so its skills and MCP servers were dropped), if so. */
   trustError?: string;
   mcpCommands: string[];
   ignoredExtensions: string[];
+  /** What it adds that you can see, from our own section (plugin-ui.ts). */
+  ui?: PluginUi;
+  /** It holds nothing but that: no skills folder and no mcp.json, used or not. */
+  uiOnly?: boolean;
+  /** What its author says about it, for its page (plugin-page.ts). Never what it's approved by. */
+  page?: PluginPage;
+  /** What's wrong with that, for `tb plugin check`. */
+  pageProblems?: string[];
   warnings: string[];
   errors: string[];
 };
+
+/** A version that ran here, kept to go back to. `files`: what names it in the directory, if it came from there. */
+type StoredVersion = { digest: string; version?: string; at: number; how: 'you' | 'itself' | 'back'; files?: string };
+
+/** Where in the directory a plugin came from, and which version its folder holds (plugin-listing.ts). */
+export type PluginFrom = Pick<Listing, 'repo' | 'repoId' | 'ownerId' | 'path' | 'commit' | 'listedAt'> & { listing: string; files: string };
+
+/**
+ * What you allowed of a plugin that adds things you see (docs/protocol/plugins.md,
+ * "Limited and Full access"). `allowed`: the keys of everything it may reach,
+ * which only ever grows by your click. `projects`: where you've pressed Start,
+ * so its commands may run there by themselves (before 29 Dec 2026, where you'd
+ * picked for it to be on, which said the same). `held`: the folder's version
+ * you went back from, left alone until the folder changes again.
+ */
+type StoredUi = { allowed: string[]; projects: string[]; versions: StoredVersion[]; held?: { digest: string; version?: string }; full?: boolean };
 
 export type StoredPlugin = {
   id: string;
@@ -78,7 +119,49 @@ export type StoredPlugin = {
   enabled: boolean;
   trustedDigest?: string;
   addedAt: number;
+  ui?: StoredUi;
+  /** The digest of a waiting version you said not now to: it still waits, without the dot. */
+  later?: string;
+  /** Someone else's, from the directory: `dir` is a download, and moves as newer ones are fetched. */
+  from?: PluginFrom;
 };
+
+type PluginAdds = { id: string; kind: PluginContribution['kind']; title: string; detail: string; off?: string };
+
+/** A plugin a repo suggests, as looked at: nothing of it has run. */
+export type SuggestedPlugin = {
+  /** The repo that suggests it, or with `own` your home folder. */
+  repo: string;
+  repoName: string;
+  own?: true;
+  /** It's this repo's own, and will be on only there (plugin-projects.ts repoOfPlugin). */
+  only?: string;
+  /** The projects your own line says it's about: no word on where it's on. */
+  for?: string[];
+  path: string;
+  dir: string;
+  why?: string;
+  name: string;
+  title?: string;
+  version?: string;
+  description?: string;
+  access: 'limited' | 'full';
+  fullWhy?: string[];
+  /** What a Full access one starts and tells your agents, as in PluginView. */
+  skills?: { name: string; description: string }[];
+  mcpCommands?: string[];
+  adds: PluginAdds[];
+  reach: PluginReach[];
+  page?: PluginPage;
+  /** Where its folder was cloned from (plugin-repo.ts). Never what it says of itself. */
+  repoAt?: PluginRepo;
+  digest?: string;
+  problem?: string;
+};
+
+/** A plugin's version that may show things now (activeUi). `only`: the one repo it's on in, if it's that repo's own. */
+// `shared`: it's from the directory. `kept`: where the copies are that no command of its may run a file from: everybody's then, else those of any plugin added here, its older versions too.
+export type ActivePluginUi = { id: string; name: string; title: string; dir: string; digest: string; root: string; kept: string[]; shared?: true; ui: PluginUi; scripts: Map<string, string>; only?: string };
 
 export type PluginView = {
   id: string;
@@ -97,11 +180,46 @@ export type PluginView = {
   ignoredExtensions: string[];
   warnings: string[];
   errors: string[];
+  // Only for a plugin with our section (docs/protocol/plugins.md, "Requests").
+  access?: 'limited' | 'full';
+  title?: string;
+  fullWhy?: string[];
+  adds?: PluginAdds[];
+  page?: PluginPage;
+  /** As in SuggestedPlugin. */
+  repoAt?: PluginRepo;
+  uiProblem?: string;
+  reach?: PluginReach[];
+  more?: PluginReach[];
+  /** What the version that's running signs in to. */
+  signIns?: PluginSignIn[];
+  only?: string;
+  /** Always, for an app from before 29 Dec 2026, which asks where. */
+  everywhere?: true;
+  running?: { digest: string; version?: string; at: number };
+  waiting?: { digest: string; version?: string; later?: boolean };
+  held?: { digest: string; version?: string };
+  versions?: (StoredVersion & { running?: boolean; gone?: boolean })[];
+  readProblem?: string;
+  from?: { listing: string; by: string; url: string; withdrawn?: string; blocked?: string; moved?: true };
 };
+
+export type PluginSection = { key: string; plugin: string; digest: string; title: string; icon?: string; everyMs: number; account?: number };
 
 export type PluginsListResponse = {
   enabled: boolean;
   plugins: PluginView[];
+  /** Always, for an app from before 29 Dec 2026, which has no Plugins page without it. */
+  ui: true;
+  /** The sections plugins add to the thread list that are on now (plugin-sections.ts). */
+  sections: PluginSection[];
+  /** The panels they add that are in no thread (plugin-app-panels.ts). */
+  panels?: AppPanel[];
+  /** It can look for a plugin by what you'd like (plugin-finder.ts). */
+  find: true;
+  suggested: SuggestedPlugin[];
+  /** Folders with patch files, which nothing runs any more (old-patches.ts). */
+  oldPatches?: OldPatches[];
 };
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -184,42 +302,25 @@ function parseSkillFrontmatter(text: string): Record<string, string> | null {
 // each link's target, which must stay inside the folder. Trusting copies the
 // folder into a read-only snapshot in the data dir named by that digest, and
 // MCP servers start only from the snapshot, so a file swapped in after the
-// check never runs. The folder and the snapshot are both checked again at each
-// session's start: any change stops the plugin's MCP servers until it's
-// trusted again. Too big a folder, a link out of it or a special file can't be
-// bound, so it can't be trusted either. `.git` and `.DS_Store` aren't copied
-// (nothing can run from what isn't in the snapshot).
+// check never runs. Skills are the same (Daybreak 249): a skill is
+// instructions an agent follows with the thread's access, so a skills-only
+// plugin waits for trust too, and the harnesses' skill folders link to the
+// snapshot's copy, never the plugin folder an agent or contributor may
+// change. The folder and the snapshot are both checked again at each
+// session's start: any change stops the plugin's MCP servers and unlinks its
+// skills until it's trusted again. Too big a folder, a link out of it or a
+// special file can't be bound, so it can't be trusted either. `.git` and
+// `.DS_Store` aren't copied (nothing can run from what isn't in the snapshot).
 const TREE_MAX_ENTRIES = 10_000;
 const TREE_MAX_BYTES = 100 * 1024 * 1024;
+const TREE_LIMIT = { entries: TREE_MAX_ENTRIES, bytes: TREE_MAX_BYTES };
+// One that only adds buttons and panels, which is read again every few
+// seconds, and one that's only suggested, which anybody could have written:
+// reading either mustn't hold the runner up.
+const SMALL_TREE = { entries: 1000, bytes: 10 * 1024 * 1024 };
 const TREE_SKIP_LOWER = new Set(['.git', '.ds_store']);
 // Any case, as macOS and Windows disks find `.GIT` as `.git`.
 const skipped = (name: string) => TREE_SKIP_LOWER.has(name.toLowerCase());
-
-// Commands whose job is fetching code at run time: what they run isn't in the
-// folder and a version pin doesn't fix its dependencies, so a server naming
-// one is refused (bundle the package into the plugin folder instead). Also
-// wrappers that look a program up on PATH again after Threadbear has (`env`,
-// `nice`, `timeout` and the like). A list, so not every way there: what a
-// trusted program does once it runs is the program's own behaviour.
-const PACKAGE_RUNNERS = new Set([
-  'npx', 'npm', 'pnpm', 'pnpx', 'yarn', 'yarnpkg', 'bun', 'bunx', 'deno', 'corepack', 'npm-exec',
-  'uv', 'uvx', 'uv-tool', 'pip', 'pipx', 'poetry', 'pdm', 'hatch', 'rye', 'pixi', 'pkgx', 'conda', 'mamba', 'micromamba',
-  'docker', 'podman', 'nerdctl', 'go', 'cargo', 'gem', 'bundle', 'bundler', 'dotnet', 'dnx',
-  'mise', 'asdf', 'volta', 'nix', 'nix-shell', 'nix-env', 'brew',
-  'env', 'genv', 'nice', 'gnice', 'nohup', 'gnohup', 'timeout', 'gtimeout', 'stdbuf', 'gstdbuf', 'arch', 'caffeinate', 'xargs', 'gxargs',
-  'sudo', 'doas', 'su', 'runuser', 'time', 'gtime', 'command', 'exec', 'coreutils', 'busybox', 'toybox', 'script', 'sandbox-exec', 'setsid', 'flock',
-  'chrt', 'ionice', 'taskset', 'unshare', 'nsenter', 'prlimit', 'setarch', 'linux32', 'linux64', 'chroot', 'systemd-run', 'firejail', 'bwrap',
-]);
-
-function isPackageRunner(command: string): boolean {
-  const base = path
-    .basename(command)
-    .toLowerCase()
-    .replace(/[. ]+$/, '')
-    .replace(/\.(?:exe|cmd|bat|ps1|com|js|cjs|mjs)$/, '')
-    .replace(/-cli$/, '');
-  return PACKAGE_RUNNERS.has(base) || /^pip\d/.test(base);
-}
 
 export type PluginLoadOptions = {
   /** PATH that bare commands are looked up on (defaults to the runner's). */
@@ -227,6 +328,12 @@ export type PluginLoadOptions = {
   /** Loading a snapshot: the folder it was copied from, which no program may start from either. */
   sourceRoot?: string;
   platform?: NodeJS.Platform;
+  /** Hold it to SMALL_TREE, looked at before anything in it is read. */
+  small?: boolean;
+  /** It's a repo's own, on only there (plugin-projects.ts repoOfPlugin), so it can't add to the thread list. */
+  repoOwn?: boolean;
+  /** Handed each file's bytes as they're hashed for the digest. */
+  onFile?: (rel: string, bytes: Buffer) => void;
 };
 
 /** A path that names one place: on Windows one with a drive letter (not `\dir`, on whichever drive is current, nor a `\\host` share). */
@@ -535,7 +642,7 @@ type TreeSink = {
  * The digest of everything in a plugin folder; with `sink`, also hands each
  * entry over as it's read, so a snapshot holds exactly the bytes hashed.
  */
-function pluginTreeDigest(rootReal: string, sink?: TreeSink): { digest: string } | { error: string } {
+function pluginTreeDigest(rootReal: string, sink?: TreeSink, max = TREE_LIMIT): { digest: string } | { error: string } {
   const hash = crypto.createHash('sha256');
   hash.update('agent-plugin-tree/2\0');
   let entries = 0;
@@ -547,7 +654,7 @@ function pluginTreeDigest(rootReal: string, sink?: TreeSink): { digest: string }
       if (skipped(name)) continue;
       const rel = relDir ? `${relDir}/${name}` : name;
       const abs = path.join(absDir, name);
-      if (++entries > TREE_MAX_ENTRIES) return `it has more than ${TREE_MAX_ENTRIES} files`;
+      if (++entries > max.entries) return `it has more than ${max.entries} files`;
       const st = fs.lstatSync(abs, { bigint: true });
       if (st.isSymbolicLink()) {
         let real: string;
@@ -571,8 +678,8 @@ function pluginTreeDigest(rootReal: string, sink?: TreeSink): { digest: string }
         const err = walk(rel);
         if (err) return err;
       } else if (st.isFile()) {
-        const read = readTreeFile(abs, st, TREE_MAX_BYTES - bytes, Boolean(sink));
-        if ('error' in read) return read.error === TOO_BIG ? `it holds more than ${Math.round(TREE_MAX_BYTES / 1024 / 1024)} MB` : `${rel} could not be read (${read.error})`;
+        const read = readTreeFile(abs, st, max.bytes - bytes, Boolean(sink));
+        if ('error' in read) return read.error === TOO_BIG ? `it holds more than ${Math.round(max.bytes / 1024 / 1024)} MB` : `${rel} could not be read (${read.error})`;
         bytes += read.size;
         const exec = (Number(st.mode) & 0o111) !== 0;
         hash.update(`f\0${rel}\0${exec ? 'x' : '-'}\0${read.size}\0${read.sha}\0`);
@@ -592,13 +699,49 @@ function pluginTreeDigest(rootReal: string, sink?: TreeSink): { digest: string }
   return { digest: hash.digest('hex') };
 }
 
-/** The trust digest: the whole folder, plus the program each server finds on PATH. */
-function computeMcpDigest(treeDigest: string, programs: string[]): string {
+// Whether a folder is over SMALL_TREE, by its listing alone.
+function overSmall(rootReal: string): boolean {
+  let entries = 0;
+  let bytes = 0;
+  const walk = (dir: string): boolean => {
+    const d = fs.opendirSync(dir);
+    try {
+      for (let e = d.readSync(); e; e = d.readSync()) {
+        if (skipped(e.name)) continue;
+        const at = path.join(dir, e.name);
+        if (++entries > SMALL_TREE.entries) return true;
+        if (e.isDirectory()) {
+          if (walk(at)) return true;
+        } else if ((bytes += fs.lstatSync(at).size) > SMALL_TREE.bytes) return true;
+      }
+      return false;
+    } finally {
+      d.closeSync();
+    }
+  };
+  return walk(rootReal);
+}
+
+/**
+ * The trust digest: the whole folder, the program each server finds on PATH,
+ * and what the trust card shows of it (`shown`: its name, skills and
+ * servers as parsed). The card's parse and the folder's hash are separate
+ * reads, so a file swapped between them would show one version and trust
+ * another; with what's shown in the digest, the snapshot's own parse must
+ * match the card or trusting it fails (Codex's review of Daybreak 249).
+ */
+function computeTrustDigest(treeDigest: string, programs: string[], shown: unknown): string {
   const hash = crypto.createHash('sha256');
-  hash.update('agent-plugin-trust/2\0');
+  hash.update('agent-plugin-trust/3\0');
   hash.update(treeDigest);
   for (const p of programs) hash.update(`\0program:${p}`);
+  hash.update(`\0shown:${JSON.stringify(shown)}`);
   return hash.digest('hex');
+}
+
+/** A plugin that can't be read, and why. */
+function unreadable(why: string): LoadedPlugin {
+  return { valid: false, skills: [], mcpServers: {}, mcpSummaries: [], mcpCommands: [], ignoredExtensions: [], warnings: [], errors: [why] };
 }
 
 /**
@@ -621,16 +764,7 @@ export function loadAgentPlugin(dir: string, pluginDataDir: string, opts: Plugin
   const mcpCommands: string[] = [];
   const ignoredExtensions: string[] = [];
 
-  const fail = (msg: string): LoadedPlugin => ({
-    valid: false,
-    skills: [],
-    mcpServers: {},
-    mcpSummaries: [],
-    mcpCommands: [],
-    ignoredExtensions: [],
-    warnings,
-    errors: [...errors, msg],
-  });
+  const fail = (msg: string): LoadedPlugin => ({ ...unreadable(msg), warnings, errors: [...errors, msg] });
 
   if (!fs.existsSync(dir)) return fail('Plugin folder does not exist.');
   let rootReal: string;
@@ -640,6 +774,26 @@ export function loadAgentPlugin(dir: string, pluginDataDir: string, opts: Plugin
   } catch (e) {
     return fail(`Could not open plugin folder: ${(e as Error).message}`);
   }
+
+  try {
+    if (opts.small && overSmall(rootReal)) return fail('It has over 1,000 files or 10 MB, too much to look at before you add it. Add its folder yourself.');
+  } catch (e) {
+    return fail(`Could not read the plugin folder: ${(e as Error).message}`);
+  }
+
+  // One that's only suggested gets so much read in all, whatever its links
+  // lead to (a thousand of them to one file) or a file turns into meanwhile.
+  let left = SMALL_TREE.bytes;
+  const readText = (real: string) => {
+    if (!opts.small) {
+      if (fs.statSync(real).size > SMALL_TREE.bytes) throw new Error('is over 10 MB');
+      return fs.readFileSync(real, 'utf8');
+    }
+    if (left <= 0) throw new Error('is more than 10 MB in all');
+    const bytes = readBounded(real, PLUGIN_FILE_MAX);
+    left -= bytes.length;
+    return bytes.toString('utf8');
+  };
 
   // 1. Root plugin.json (§5)
   const manifestPath = path.join(rootReal, 'plugin.json');
@@ -654,7 +808,7 @@ export function loadAgentPlugin(dir: string, pluginDataDir: string, opts: Plugin
 
   let manifest: unknown;
   try {
-    manifest = JSON.parse(fs.readFileSync(manifestReal, 'utf8'));
+    manifest = JSON.parse(readBounded(manifestReal, opts.small ? PLUGIN_FILE_MAX : TREE_LIMIT.bytes).toString('utf8'));
   } catch (e) {
     return fail(`plugin.json is not valid JSON: ${(e as Error).message}`);
   }
@@ -695,10 +849,29 @@ export function loadAgentPlugin(dir: string, pluginDataDir: string, opts: Plugin
       warnings.push('plugin.json: ignored non-object extensions field');
     } else {
       for (const ns of Object.keys(manifest.extensions).sort()) {
-        ignoredExtensions.push(ns);
+        if (ns !== PLUGIN_NAMESPACE) ignoredExtensions.push(ns);
       }
     }
   }
+  const section = isPlainObject(manifest.extensions) && Object.hasOwn(manifest.extensions, PLUGIN_NAMESPACE) ? manifest.extensions[PLUGIN_NAMESPACE] : undefined;
+  const title = isPlainObject(section) ? shownLine(section.title, 60) : undefined;
+  // The very bytes it was read from, for the digest. Never what's made of them:
+  // Threadbear's words for what a plugin reaches change, and a version allowed
+  // before they did is still that version.
+  const uiFrom: [string, string][] = [];
+  const ui =
+    section === undefined
+      ? undefined
+      : parsePluginUi(section, (rel) => {
+          const file = readPluginFile(rootReal, rel);
+          uiFrom.push([rel, 'bytes' in file ? crypto.createHash('sha256').update(file.bytes).digest('hex') : 'unread']);
+          return file;
+        }, opts.repoOwn);
+  const { page, problems: pageProblems } = readPluginPage(section, ui, (rel) => readPluginFile(rootReal, rel), (rel) => (isPluginPath(rel) ? path.join(rootReal, ...rel.split('/')) : undefined));
+  // Whether or not anything in them can be used: a server left out today (its
+  // program isn't installed) could start tomorrow.
+  const has = (name: string) => lookAt(path.join(rootReal, name)) !== 'none';
+  const uiOnly = ui !== undefined && !has('skills') && !has('mcp.json');
 
   // 2. Skills discovery (§6, §7.1): immediate children of skills/ containing SKILL.md
   const skillsEntry = path.join(rootReal, 'skills');
@@ -729,7 +902,7 @@ export function loadAgentPlugin(dir: string, pluginDataDir: string, opts: Plugin
         }
         let fm: Record<string, string> | null;
         try {
-          fm = parseSkillFrontmatter(fs.readFileSync(skillMdReal, 'utf8'));
+          fm = parseSkillFrontmatter(readText(skillMdReal));
         } catch (e) {
           warnings.push(`skills/${child.name}/SKILL.md: could not read (${(e as Error).message}); skipped.`);
           continue;
@@ -750,7 +923,7 @@ export function loadAgentPlugin(dir: string, pluginDataDir: string, opts: Plugin
 
   // 3. MCP servers discovery (§7.2, §9): root mcp.json
   const roots = [rootReal, ...(sourceReal ? [sourceReal] : [])];
-  let mcpDigest: string | undefined;
+  let digest: string | undefined;
   let trustError: string | undefined;
   // The programs outside the folder that servers start: bound into the digest
   // by where PATH finds them, so a program put earlier on PATH afterwards
@@ -764,7 +937,7 @@ export function loadAgentPlugin(dir: string, pluginDataDir: string, opts: Plugin
     } else {
       let mcpDoc: unknown;
       try {
-        mcpDoc = JSON.parse(fs.readFileSync(mcpReal, 'utf8'));
+        mcpDoc = JSON.parse(readText(mcpReal));
       } catch (e) {
         warnings.push(`mcp.json is not valid JSON (${(e as Error).message}); MCP servers were skipped.`);
         mcpDoc = null;
@@ -825,7 +998,7 @@ export function loadAgentPlugin(dir: string, pluginDataDir: string, opts: Plugin
               const resolvedCmd = launch.command;
               const leadArgs = launch.lead;
               // What really starts, when it isn't just the plugin's own file.
-              const program = launch.programs.length > 0 ? [resolvedCmd, ...leadArgs.map((a) => (staysWithin(rootReal, a) ? path.relative(rootReal, a) : a))].join(' ') : undefined;
+              const program = launch.programs.length > 0 ? [resolvedCmd, ...leadArgs.map((a) => (path.isAbsolute(a) && staysWithin(rootReal, a) ? path.relative(rootReal, a) : a))].join(' ') : undefined;
 
               let args: string[] = [];
               if (rawServer.args !== undefined) {
@@ -945,21 +1118,31 @@ export function loadAgentPlugin(dir: string, pluginDataDir: string, opts: Plugin
               warnings.push(`mcp.json: server "${serverName}" has unknown type "${String(type)}"; skipped.`);
             }
           }
-          if (Object.keys(mcpServers).length > 0) {
-            const tree = pluginTreeDigest(rootReal);
-            if ('error' in tree) {
-              // Nothing it can't bind runs: no servers, and nothing to trust.
-              trustError = `This plugin can't be trusted to run MCP servers: ${tree.error}.`;
-              warnings.push(trustError);
-              for (const key of Object.keys(mcpServers)) delete mcpServers[key];
-              mcpSummaries.length = 0;
-              mcpCommands.length = 0;
-            } else {
-              mcpDigest = computeMcpDigest(tree.digest, programs.sort());
-            }
-          }
         }
       }
+    }
+  }
+
+  // 4. What trusting it binds, when it has anything to trust.
+  if (skills.length > 0 || Object.keys(mcpServers).length > 0 || ui) {
+    const { onFile } = opts;
+    const tree = pluginTreeDigest(rootReal, onFile && { dir: () => {}, link: () => {}, file: (rel, bytes) => onFile(rel, bytes) }, uiOnly ? SMALL_TREE : TREE_LIMIT);
+    if ('error' in tree) {
+      // Nothing it can't bind is used: no skills, no servers, nothing to trust.
+      trustError = `This plugin can't be trusted: ${tree.error}.`;
+      warnings.push(trustError);
+      skills.length = 0;
+      for (const key of Object.keys(mcpServers)) delete mcpServers[key];
+      mcpSummaries.length = 0;
+      mcpCommands.length = 0;
+    } else {
+      const version = typeof manifest.version === 'string' ? manifest.version : undefined;
+      const description = typeof manifest.description === 'string' ? manifest.description : undefined;
+      // `limited` too: a skill put in while this was reading would be in the
+      // tree but not in what decided it was Limited, and then the copy, read
+      // again, doesn't match (Codex's review, 22 Dec 2026).
+      const shown = { name, version, description, skills: skills.map((sk) => [sk.name, sk.description]), servers: mcpSummaries, commands: mcpCommands, ...(ui ? { ui: { section, from: uiFrom } } : {}), ...(uiOnly ? { limited: true } : {}) };
+      digest = computeTrustDigest(tree.digest, programs.sort(), shown);
     }
   }
 
@@ -972,13 +1155,56 @@ export function loadAgentPlugin(dir: string, pluginDataDir: string, opts: Plugin
     skills,
     mcpServers,
     mcpSummaries,
-    mcpDigest,
+    digest,
     ...(trustError ? { trustError } : {}),
     mcpCommands,
     ignoredExtensions,
+    ...(ui ? { ui, uiOnly } : {}),
+    ...(title ? { title } : {}),
+    ...(page ? { page } : {}),
+    ...(pageProblems.length ? { pageProblems } : {}),
     warnings,
     errors,
   };
+}
+
+// A file no bigger than `max`, however it changes as it's read.
+function readBounded(real: string, max: number): Buffer {
+  const fd = fs.openSync(real, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) throw new Error("isn't a file");
+    if (st.size > max) throw new Error(`is over ${max / 1024 / 1024} MB`);
+    const bytes = Buffer.alloc(st.size);
+    let got = 0;
+    while (got < bytes.length) {
+      const n = fs.readSync(fd, bytes, got, bytes.length - got, got);
+      if (!n) break;
+      got += n;
+    }
+    return bytes.subarray(0, got);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+// One file of a plugin's by its path in the folder, as plugin-ui.ts reads
+// ui.json and scripts: a plain file under that very name (no link, no other
+// capitals), as which script runs is looked up by name among the files that
+// were hashed (uiRun).
+const PLUGIN_FILE_MAX = 1024 * 1024;
+const isPluginPath = (rel: string): boolean => !path.isAbsolute(rel) && !rel.includes('\\') && !rel.includes('\0') && !rel.split('/').some((p) => !p || p === '.' || p === '..' || skipped(p));
+export function readPluginFile(rootReal: string, rel: string): { bytes: Buffer } | { error: string } {
+  if (!isPluginPath(rel)) return { error: "isn't a path in the plugin" };
+  const real = resolveContained(rootReal, rel, true);
+  if (!real) return { error: "isn't in the plugin" };
+  try {
+    const named = path.relative(fs.realpathSync.native(rootReal), fs.realpathSync.native(real)).split(path.sep).join('/');
+    if (named !== rel) return { error: 'is a link, or is named with other capitals or a "./"' };
+    return { bytes: readBounded(real, PLUGIN_FILE_MAX) };
+  } catch (e) {
+    return { error: `can't be read (${(e as Error).message})` };
+  }
 }
 
 /** Wraps a stdio RunnerMcpServer with our cross-platform cwd helper for harnesses without native cwd support. */
@@ -993,7 +1219,8 @@ export function wrapStdioWithCwd(server: Extract<RunnerMcpServer, { kind: 'stdio
   };
 }
 
-type StoredFile = { plugins: StoredPlugin[] };
+// `everyone`: kept by a Threadbear where plugins add to the app for everyone, not only with the experiment on.
+type StoredFile = { plugins: StoredPlugin[]; everyone?: true };
 type ManagedLinksFile = { links: string[] };
 
 export type AgentPluginsDeps = {
@@ -1008,7 +1235,35 @@ export type AgentPluginsDeps = {
   platform?: NodeJS.Platform;
   /** PATH bare MCP commands are looked up on (defaults to the runner's, as it started). */
   pathEnv?: () => string | undefined;
+  /** The folders whose repos may suggest plugins: your threads' and your projects'. */
+  suggestingFolders?: () => string[];
+  /** What may show, or where, changed: threads read theirs again. */
+  uiChanged?: () => void;
+  /** The panels that are in no thread there are now (plugin-app-panels.ts). */
+  appPanels?: () => AppPanel[];
+  /** A newer runner has taken over: what's saved is that one's to change, so no version goes in by itself here. */
+  handedOver?: () => boolean;
+  /** Whether what plugins add was off here while that was an experiment (until 29 Dec 2026): asked once. */
+  wasOff?: () => boolean;
+  /** What the directory says of plugins that came from it (plugin-directory.ts). */
+  directory?: {
+    /** Why a version is blocked, by what names it there or by whose it is. */
+    blocked(files: string, ownerId: number): string | undefined;
+    standing(from: PluginFrom): { withdrawn?: string; moved?: true };
+  };
+  /** What one that's on signs in to (plugin-sign-ins.ts). */
+  signIns?: (plugin: ActivePluginUi) => PluginSignIn[];
+  /** Changes as you sign in to something of a plugin's, or out of it (plugin-sign-ins.ts). */
+  account?: (plugin: ActivePluginUi) => number | undefined;
+  now?: () => number;
 };
+
+// How long a plugin's folder has to be still before a version in it goes in
+// by itself, so one half saved doesn't.
+const STILL_MS = 2_000;
+const LOOK_MS = 2_000;
+const VERSIONS_KEPT = 10;
+const SUGGESTED_KEPT_MS = 15_000;
 
 function defaultSkillRoots(claudeMainDir?: string, codexMainDir?: string, homeDir = os.homedir()): string[] {
   const roots: string[] = [];
@@ -1023,14 +1278,16 @@ function defaultSkillRoots(claudeMainDir?: string, codexMainDir?: string, homeDi
 
 // A snapshot's folders and files are read-only (so a server can't write into
 // its own PLUGIN_ROOT, Python's __pycache__ included) until it's removed.
-function lockTree(dir: string): void {
+// `top: false` leaves the folder itself writable: macOS 26 refuses to rename a
+// folder that isn't, so the snapshot's own folder is locked after it's moved.
+function lockTree(dir: string, top = true): void {
   for (const name of fs.readdirSync(dir)) {
     const p = path.join(dir, name);
     const st = fs.lstatSync(p);
     if (st.isDirectory()) lockTree(p);
     else if (st.isFile()) fs.chmodSync(p, st.mode & 0o111 ? 0o500 : 0o400);
   }
-  fs.chmodSync(dir, 0o500);
+  if (top) fs.chmodSync(dir, 0o500);
 }
 
 function removeTree(dir: string): void {
@@ -1051,6 +1308,44 @@ function removeTree(dir: string): void {
   fs.rmSync(dir, { recursive: true, force: true });
 }
 
+// Whether `link` is one an older runner made into a plugin folder: its own
+// target (read, not followed through the plugin's links, which the plugin
+// controls) is inside the folder. Older runners linked a skill's real folder,
+// which had to be inside it.
+function linksInto(link: string, pluginDir: string): boolean {
+  // Only names the old installer made (a skill's folder name).
+  if (!SKILL_NAME_RE.test(path.basename(link))) return false;
+  try {
+    const got = fs.readlinkSync(link);
+    return linkTargetInside(link, got, pluginDir) || linkTargetInside(link, got, fs.realpathSync(pluginDir));
+  } catch {
+    return false;
+  }
+}
+
+// Whether a managed link already points at `target`: compared as Codex's
+// home sharing does, as Windows reads a junction back with a \\?\ or \??\
+// prefix and a trailing backslash, so each session's start doesn't unlink and
+// relink every skill.
+function pointsAt(link: string, target: string): boolean {
+  try {
+    return sameLinkTarget(link, fs.readlinkSync(link), target);
+  } catch {
+    return false;
+  }
+}
+
+// What's at `p`, by one look: a link, something else, nothing, or
+// 'unknown' when looking failed for another reason than its not being there.
+function lookAt(p: string): 'link' | 'other' | 'none' | 'unknown' {
+  try {
+    return fs.lstatSync(p).isSymbolicLink() ? 'link' : 'other';
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' || code === 'ENOTDIR' ? 'none' : 'unknown';
+  }
+}
+
 function isSymlink(p: string): boolean {
   try {
     return fs.lstatSync(p).isSymbolicLink();
@@ -1062,36 +1357,81 @@ function isSymlink(p: string): boolean {
 export class AgentPluginsStore {
   private readonly storePath: string;
   private readonly linksPath: string;
+  private readonly hiddenPath: string;
   private readonly dataRoot: string;
   private readonly snapshotRoot: string;
+  /** Where copies of plugins are kept: no command of one from the directory may run a file from there, whoever's it is. */
+  private readonly kept: string[];
   // Snapshots found not to be the bytes trusted (on Windows, where a folder
   // can't be made read-only, a server could write into its own): shown as
   // changed until trusted again, which makes a fresh one.
   private readonly brokenSnapshots = new Set<string>();
   private readonly deps: AgentPluginsDeps;
   private stored: StoredPlugin[];
+  // It's there and couldn't be read, so what's yours isn't known.
+  private lost = false;
+  private everyone = true;
+  // What the disk has of it, to go back to.
+  private saved: string;
   private cache = new Map<string, LoadedPlugin>();
+  // Snapshots' loads for what they show, once checked to be the bytes trusted.
+  // By the version and its folder: two folders can hold the same version, and a repo's own has no section in the thread list.
+  private uiRuns = new Map<string, { run: LoadedPlugin; scripts: Map<string, string> }>();
+  private readonly still = new Map<string, { digest?: string; at: number }>();
+  private lookedAt = -Infinity;
+  // The ones whose folder isn't there now.
+  private readonly away = new Set<string>();
+  private suggestedCache?: { at: number; list: SuggestedPlugin[] };
+  private oldCache?: { at: number; list: OldPatches[] };
+  private readonly readProblems = new Map<string, string>();
 
   constructor(deps: AgentPluginsDeps) {
     this.deps = deps;
     this.storePath = path.join(deps.dataDir, 'agent-plugins.json');
     this.linksPath = path.join(deps.dataDir, 'agent-plugins-links.json');
+    this.hiddenPath = path.join(deps.dataDir, 'hidden-old-patches.json');
     this.dataRoot = path.join(deps.dataDir, 'agent-plugins-data');
     this.snapshotRoot = path.join(deps.dataDir, 'agent-plugins-snapshots');
+    this.kept = [this.snapshotRoot, path.join(deps.dataDir, 'plugin-downloads')];
     this.stored = this.readStore();
+    for (const entry of this.stored) this.forgetPicks(entry);
+    const before = this.everyone;
+    if (!before && deps.wasOff?.()) this.stayOff();
+    this.saved = JSON.stringify(this.stored);
+    if (!before) {
+      try {
+        this.writeStore();
+      } catch (e) {
+        deps.log.warn("agent-plugins: couldn't save that plugins are for everyone now", { error: (e as Error).message });
+      }
+    }
     this.refreshCache();
     this.pruneSnapshots();
   }
 
   private loadOpts(): PluginLoadOptions {
-    return { pathEnv: this.deps.pathEnv ? this.deps.pathEnv() : pathOf(startupEnv(), this.deps.platform), ...(this.deps.platform ? { platform: this.deps.platform } : {}) };
+    return { pathEnv: this.deps.pathEnv ? this.deps.pathEnv() : pathOf({ ...process.env }, this.deps.platform), ...(this.deps.platform ? { platform: this.deps.platform } : {}) };
   }
 
-  private load(dir: string, id: string, sourceRoot?: string): LoadedPlugin {
-    return loadAgentPlugin(dir, this.pluginDataDir(id), { ...this.loadOpts(), ...(sourceRoot ? { sourceRoot } : {}) });
+  private load(dir: string, id: string, sourceRoot?: string, onFile?: PluginLoadOptions['onFile']): LoadedPlugin {
+    return loadAgentPlugin(dir, this.pluginDataDir(id), { ...this.loadOpts(), repoOwn: this.repoOf(sourceRoot ?? dir) !== undefined, ...(sourceRoot ? { sourceRoot } : {}), ...(onFile ? { onFile } : {}) });
   }
 
-  /** The read-only copy a trusted plugin's MCP servers start from. */
+  // The repo whose own the plugin in `dir` is. Never for a copy of ours, wherever our folder is.
+  private repoOf(dir: string): string | undefined {
+    return this.kept.some((k) => isInside(realpath(dir), realpath(k))) ? undefined : repoOfPlugin(dir, this.deps.homeDir ?? os.homedir());
+  }
+
+  // Whatever's in the folder, the runner starts: one it can't load is only that.
+  private loadOrSay(dir: string, id: string, sourceRoot?: string, onFile?: PluginLoadOptions['onFile']): LoadedPlugin {
+    try {
+      return this.load(dir, id, sourceRoot, onFile);
+    } catch (e) {
+      return unreadable(`Could not read the plugin folder: ${(e as Error).message}`);
+    }
+  }
+
+  /** The read-only copy a trusted plugin's MCP servers start from and its skills are linked to. */
   snapshotDir(digest: string): string {
     return path.join(this.snapshotRoot, digest);
   }
@@ -1115,28 +1455,37 @@ export class AgentPluginsStore {
         },
         link: (rel, target, isDir) => fs.symlinkSync(platform === 'win32' ? target.split('/').join('\\') : target, at(rel), platform === 'win32' ? (isDir ? 'dir' : 'file') : undefined),
       });
-      if ('error' in tree) throw new RpcError(ErrorCode.badParams, `This plugin can't be trusted to run MCP servers: ${tree.error}.`);
+      if ('error' in tree) throw new RpcError(ErrorCode.badParams, `This plugin can't be trusted: ${tree.error}.`);
       const copy = this.load(tmp, id, rootReal);
-      if (!copy.valid || copy.mcpDigest !== expected) {
+      if (!copy.valid || copy.digest !== expected) {
         throw new RpcError(ErrorCode.badParams, 'The plugin folder changed while it was being trusted. Reload and look again.');
       }
       const dest = this.snapshotDir(expected);
       this.brokenSnapshots.delete(expected);
       if (fs.existsSync(dest)) {
         const existing = this.load(dest, id, rootReal);
-        if (existing.valid && existing.mcpDigest === expected) {
+        if (existing.valid && existing.digest === expected) {
           lockTree(dest);
           removeTree(tmp);
           return expected;
         }
         removeTree(dest);
       }
-      // Read-only before it's in place, so it's never there writable.
-      lockTree(tmp);
-      // macOS refuses to rename a read-only folder: only the top one opens, for the move.
-      fs.chmodSync(tmp, 0o700);
+      // Everything inside is read-only before it's in place; the folder itself
+      // straight after the move.
+      lockTree(tmp, false);
       fs.renameSync(tmp, dest);
-      fs.chmodSync(dest, 0o500);
+      try {
+        fs.chmodSync(dest, 0o500);
+      } catch (error) {
+        // The outer cleanup only knows about tmp, which has already moved.
+        try {
+          removeTree(dest);
+        } catch (cleanupError) {
+          this.deps.log.warn('agent-plugins: could not remove an unfinished snapshot', { error: (cleanupError as Error).message });
+        }
+        throw error;
+      }
       return expected;
     } catch (e) {
       if (fs.existsSync(tmp)) removeTree(tmp);
@@ -1152,7 +1501,7 @@ export class AgentPluginsStore {
     } catch {
       return;
     }
-    const keep = new Set(this.stored.map((p) => p.trustedDigest).filter((d): d is string => Boolean(d)));
+    const keep = new Set(this.stored.flatMap((p) => [p.trustedDigest, ...(p.ui?.versions.map((v) => v.digest) ?? [])]).filter((d): d is string => Boolean(d)));
     for (const name of names) {
       if (keep.has(name)) continue;
       try {
@@ -1165,7 +1514,11 @@ export class AgentPluginsStore {
 
   private readStore(): StoredPlugin[] {
     const raw = readJsonSync<StoredFile>(this.storePath);
-    if (!raw || !Array.isArray(raw.plugins)) return [];
+    if (!raw || !Array.isArray(raw.plugins)) {
+      this.lost = fs.existsSync(this.storePath);
+      return [];
+    }
+    this.everyone = raw.everyone === true;
     return raw.plugins.filter(
       (p): p is StoredPlugin =>
         isPlainObject(p) &&
@@ -1174,12 +1527,46 @@ export class AgentPluginsStore {
         typeof p.dir === 'string' &&
         p.dir.length > 0 &&
         typeof p.enabled === 'boolean',
-    );
+    ).flatMap(({ from, ...p }) => readShared({ ...p, ...(p.ui === undefined ? {} : { ui: readStoredUi(p.ui) }) }, from));
   }
 
+  // What the disk won't keep isn't so here either: else a click that said it
+  // failed would count until the next start.
   private writeStore(): void {
-    fs.mkdirSync(this.deps.dataDir, { recursive: true });
-    atomicWriteFileSync(this.storePath, `${JSON.stringify({ plugins: this.stored }, null, 2)}\n`);
+    const text = JSON.stringify(this.stored);
+    try {
+      fs.mkdirSync(this.deps.dataDir, { recursive: true });
+      atomicWriteFileSync(this.storePath, `${JSON.stringify({ everyone: true, plugins: this.stored } satisfies StoredFile, null, 2)}\n`);
+    } catch (e) {
+      this.stored = JSON.parse(this.saved) as StoredPlugin[];
+      throw e;
+    }
+    this.saved = text;
+  }
+
+  // With the experiment off nothing a plugin adds showed or ran, whatever its own
+  // switch said, so taking the experiment out mustn't be what starts it. One with
+  // skills or servers keeps those, and waits for you to allow the rest.
+  private stayOff(): void {
+    for (const entry of this.stored) {
+      if (entry.ui?.full) delete entry.ui;
+      else if (entry.ui) entry.enabled = false;
+    }
+  }
+
+  /** Once a newer runner has taken over, that's the one you switch a plugin off on: this one goes by what it saved. */
+  follow(): void {
+    if (!this.deps.handedOver?.()) return;
+    const was = this.lost;
+    const now = this.readStore();
+    const unread = this.lost;
+    this.lost = was;
+    const text = JSON.stringify(now);
+    if (unread || text === this.saved) return;
+    this.stored = now;
+    this.saved = text;
+    this.refreshCache();
+    this.deps.uiChanged?.();
   }
 
   private pluginDataDir(id: string): string {
@@ -1189,23 +1576,26 @@ export class AgentPluginsStore {
   private refreshCache(): void {
     this.cache.clear();
     for (const entry of this.stored) {
-      this.cache.set(entry.id, this.load(entry.dir, entry.id));
+      this.cache.set(entry.id, this.loadOrSay(entry.dir, entry.id));
       // A snapshot no longer the bytes trusted shows as changed from the start,
       // not only once a session finds it.
       const digest = entry.trustedDigest;
-      if (digest && fs.existsSync(this.snapshotDir(digest)) && this.load(this.snapshotDir(digest), entry.id, entry.dir).mcpDigest !== digest) this.brokenSnapshots.add(digest);
+      if (digest && fs.existsSync(this.snapshotDir(digest)) && this.loadOrSay(this.snapshotDir(digest), entry.id, entry.dir).digest !== digest) this.brokenSnapshots.add(digest);
     }
   }
 
   private trustStateOf(entry: StoredPlugin, loaded: LoadedPlugin): PluginTrustState {
-    if (!loaded.valid || !loaded.mcpDigest) return 'not-needed';
+    if (!loaded.valid || !loaded.digest) return 'not-needed';
     if (!entry.trustedDigest) return 'untrusted';
+    // Approved by what it reaches: a version within that is trusted already,
+    // whether or not it's gone in yet.
+    if (loaded.uiOnly && entry.ui && !entry.ui.full && this.fits(entry.ui, loaded)) return 'trusted';
     // Trusted before snapshots (or its snapshot gone): trust it again to make one.
-    return entry.trustedDigest === loaded.mcpDigest && !this.brokenSnapshots.has(entry.trustedDigest) && fs.existsSync(this.snapshotDir(entry.trustedDigest)) ? 'trusted' : 'changed';
+    return entry.trustedDigest === loaded.digest && !this.brokenSnapshots.has(entry.trustedDigest) && fs.existsSync(this.snapshotDir(entry.trustedDigest)) ? 'trusted' : 'changed';
   }
 
   private viewOf(entry: StoredPlugin): PluginView {
-    const loaded = this.cache.get(entry.id) ?? this.load(entry.dir, entry.id);
+    const loaded = this.cache.get(entry.id) ?? this.loadOrSay(entry.dir, entry.id);
     return {
       id: entry.id,
       dir: entry.dir,
@@ -1215,25 +1605,629 @@ export class AgentPluginsStore {
       enabled: entry.enabled,
       valid: loaded.valid,
       trustState: this.trustStateOf(entry, loaded),
-      ...(loaded.mcpDigest ? { digest: loaded.mcpDigest } : {}),
+      ...(loaded.digest ? { digest: loaded.digest } : {}),
       mcpCommands: loaded.mcpCommands,
       skills: loaded.skills.map((s) => ({ name: s.name, description: s.description })),
       mcpServers: loaded.mcpSummaries,
       ignoredExtensions: loaded.ignoredExtensions,
       warnings: loaded.warnings,
       errors: loaded.errors,
+      ...this.uiViewOf(entry, loaded),
     };
   }
 
   list(): PluginsListResponse {
+    const old = this.oldPatches();
     return {
       // Always true since the experiment became standard (5 Dec 2026); kept for tolerance.
       enabled: true,
       plugins: this.stored.map((e) => this.viewOf(e)),
+      ui: true,
+      find: true,
+      suggested: this.suggested(),
+      sections: this.sections(),
+      ...(this.deps.appPanels ? { panels: this.deps.appPanels() } : {}),
+      ...(old.length ? { oldPatches: old } : {}),
     };
   }
 
-  add(rawDir: string): { plugin: PluginView; list: PluginsListResponse } {
+  // ---- What plugins add that you can see (docs/protocol/plugins.md) ----
+
+  private now(): number {
+    return this.deps.now?.() ?? Date.now();
+  }
+
+  // Whether `loaded` may run as things stand: it reaches nothing you haven't allowed.
+  private fits(ui: StoredUi, loaded: LoadedPlugin): boolean {
+    return Boolean(loaded.valid && loaded.ui && !loaded.ui.problem && !newReach(loaded.ui, ui.allowed).length);
+  }
+
+  // Why a newer version of a Limited plugin isn't used: it can't be read, or
+  // something you have wouldn't work in it (it needs a newer Threadbear, say).
+  // The one allowed carries on.
+  private unusable(entry: StoredPlugin, loaded: LoadedPlugin): string | undefined {
+    if (!loaded.uiOnly || !loaded.ui || loaded.ui.problem) return loaded.ui?.problem;
+    if (!entry.ui || !entry.trustedDigest || loaded.digest === entry.trustedDigest) return undefined;
+    const works = new Set((this.uiRun(entry)?.run.ui?.contributions ?? []).filter((c) => !c.off).map((c) => c.id));
+    const lost = loaded.ui.contributions.find((c) => c.off && works.has(c.id));
+    return lost && `“${lost.title}” wouldn't work in it. ${lost.off}`;
+  }
+
+  private uiViewOf(entry: StoredPlugin, loaded: LoadedPlugin): Partial<PluginView> {
+    // Without our section, only why it's Full access: `access` says it has one.
+    if (!loaded.ui && !entry.ui) return loaded.skills.length || loaded.mcpSummaries.length ? { fullWhy: fullWhy(loaded) } : {};
+    const ui = loaded.ui;
+    const mine = entry.ui;
+    const running = mine && entry.trustedDigest ? mine.versions.find((v) => v.digest === entry.trustedDigest) : undefined;
+    const differs = loaded.valid && loaded.digest !== undefined && loaded.digest !== entry.trustedDigest;
+    const held = mine?.held && mine.held.digest === loaded.digest ? mine.held : undefined;
+    // Trusted for its skills or servers before 29 Dec 2026 with the experiment
+    // these were then off: what it adds to threads is still to be allowed.
+    const unseen = !mine && ui !== undefined && entry.trustedDigest !== undefined;
+    const more = unseen ? ui.reach : mine && ui ? newReach(ui, mine.allowed) : [];
+    // Trusted as it is then too, so what it adds wasn't seen.
+    const half = !differs && more.length > 0;
+    // A newer version that can't be used at all has nothing to say yes to: the
+    // one allowed carries on, and `uiProblem` says why the newer one didn't.
+    const uiProblem = this.unusable(entry, loaded);
+    const broken = loaded.uiOnly && uiProblem !== undefined;
+    const waits = !broken && (unseen || (mine && !held && (half || (differs && (!loaded.uiOnly || mine.full || !this.fits(mine, loaded))))));
+    const readProblem = this.readProblem(entry.id);
+    const version = loaded.version ? { version: loaded.version } : {};
+    const repoAt = entry.from ? undefined : pluginRepo(entry.dir);
+    const only = this.onlyIn(entry);
+    const from = entry.from && { listing: entry.from.listing, by: entry.from.repo.split('/')[0]!, url: listingUrl(entry.from), ...this.deps.directory?.standing(entry.from) };
+    const blocked = this.blocked(entry);
+    const on = this.activeOf(entry);
+    const signIns = on && this.deps.signIns?.(on);
+    // A folder that can't be read now says nothing of the version you have.
+    const limited = loaded.valid ? loaded.uiOnly : mine !== undefined && !mine.full;
+    return {
+      access: limited ? 'limited' : 'full',
+      ...(loaded.title ? { title: loaded.title } : {}),
+      ...(limited ? {} : { fullWhy: fullWhy(loaded) }),
+      adds: ui ? addsOf(ui) : [],
+      ...(loaded.page ? { page: loaded.page } : {}),
+      ...(repoAt ? { repoAt } : {}),
+      ...(uiProblem ? { uiProblem } : {}),
+      reach: ui?.reach ?? [],
+      ...(more.length ? { more } : {}),
+      ...(signIns?.length ? { signIns } : {}),
+      ...(only ? { only } : {}),
+      everywhere: true,
+      ...(running ? { running: { digest: running.digest, ...(running.version ? { version: running.version } : {}), at: running.at } } : {}),
+      ...(waits && loaded.digest ? { waiting: { digest: loaded.digest, ...version, ...(entry.later === loaded.digest ? { later: true } : {}) } } : {}),
+      ...(held ? { held } : {}),
+      versions: (mine?.versions ?? []).map((v) => ({
+        ...v,
+        ...(v === running ? { running: true } : {}),
+        ...(mine?.full || !fs.existsSync(this.snapshotDir(v.digest)) ? { gone: true } : {}),
+      })),
+      ...(readProblem ? { readProblem } : {}),
+      ...(from ? { from: { ...from, ...(blocked ? { blocked } : {}) } } : {}),
+    };
+  }
+
+  /** Why the version you have is blocked, if the directory it came from says so. */
+  private blocked(entry: StoredPlugin): string | undefined {
+    const files = entry.trustedDigest ? entry.ui?.versions.find((v) => v.digest === entry.trustedDigest)?.files : entry.from?.files;
+    return files === undefined ? undefined : this.versionBlocked(entry, files);
+  }
+
+  private versionBlocked(entry: StoredPlugin, files: string): string | undefined {
+    return entry.from && this.deps.directory?.blocked(files, entry.from.ownerId);
+  }
+
+  /** The last read of one thing it adds, for the page: that it failed and where to see why, never in a script's own words, as an agent can have this list. */
+  noteRead(id: string, problem: string | undefined, contribution: string): void {
+    const of = `${id}/${contribution}`;
+    if (this.readProblems.get(of) === problem) return;
+    if (problem) this.readProblems.set(of, problem);
+    else this.readProblems.delete(of);
+    this.deps.publish?.(this.list());
+  }
+
+  private readProblem(id: string): string | undefined {
+    return [...this.readProblems].find(([k]) => k.startsWith(`${id}/`))?.[1];
+  }
+
+  private forgetReads(id: string): void {
+    for (const k of this.readProblems.keys()) if (k.startsWith(`${id}/`)) this.readProblems.delete(k);
+  }
+
+  /** The plugins the repos of your threads and projects suggest, and your own, without the ones added. Reads only. */
+  private suggested(): SuggestedPlugin[] {
+    const now = this.now();
+    if (!this.suggestedCache || now - this.suggestedCache.at >= SUGGESTED_KEPT_MS) {
+      const list: SuggestedPlugin[] = [];
+      for (const s of readSuggestions(this.deps.suggestingFolders?.() ?? [], this.deps.homeDir)) {
+        try {
+          list.push(this.describe(s));
+        } catch {
+          // Changed under the read: it's back the next time they're looked at.
+        }
+      }
+      this.suggestedCache = { at: now, list };
+    }
+    const added = new Set(this.stored.map((p) => p.dir));
+    return this.suggestedCache.list.filter((s) => !added.has(s.dir));
+  }
+
+  /** The folders with patch files left in them, without the ones you've hidden. Names only. */
+  oldPatches(): OldPatches[] {
+    const now = this.now();
+    if (!this.oldCache || now - this.oldCache.at >= SUGGESTED_KEPT_MS) {
+      const list = oldPatches(this.deps.suggestingFolders?.() ?? [], this.deps.homeDir, new Set(this.hiddenOldPatches()));
+      this.oldCache = { at: now, list };
+    }
+    return this.oldCache.list;
+  }
+
+  private hiddenOldPatches(): string[] {
+    const raw = readJsonSync<{ folders?: unknown }>(this.hiddenPath);
+    return Array.isArray(raw?.folders) ? raw.folders.filter((f): f is string => typeof f === 'string') : [];
+  }
+
+  /** The user has seen a folder's old patches and doesn't want to be told again. */
+  hideOldPatches(repo: string): void {
+    const hidden = this.hiddenOldPatches();
+    if (hidden.includes(repo)) return;
+    if (!this.oldPatches().some((o) => o.repo === repo)) throw new RpcError(ErrorCode.badParams, 'There are no old patches there now.');
+    atomicWriteFileSync(this.hiddenPath, JSON.stringify({ folders: [...hidden, repo] }));
+    this.oldCache = undefined;
+    this.deps.publish?.(this.list());
+  }
+
+  /** What a plugin you haven't added holds, read from its folder. None of it runs. */
+  describe(s: Suggestion, shared = false): SuggestedPlugin {
+    const only = shared ? undefined : this.repoOf(s.dir);
+    const loaded = loadAgentPlugin(s.dir, path.join(this.dataRoot, '_probe'), { ...this.loadOpts(), small: true, repoOwn: only !== undefined });
+    const ui = loaded.ui;
+    const repoAt = shared ? undefined : pluginRepo(s.dir);
+    const problem = loaded.errors[0] ?? loaded.trustError ?? ui?.problem ?? this.ownFileProblem(loaded, s.dir, shared) ?? (shared ? notShareable(loaded) : undefined);
+    return {
+      ...s,
+      name: loaded.name ?? path.basename(s.dir),
+      ...(loaded.title ? { title: loaded.title } : {}),
+      ...(loaded.version ? { version: loaded.version } : {}),
+      ...(loaded.description ? { description: loaded.description } : {}),
+      access: loaded.uiOnly ? 'limited' : 'full',
+      ...(loaded.uiOnly ? {} : { fullWhy: fullWhy(loaded), skills: loaded.skills.map((k) => ({ name: k.name, description: k.description })), mcpCommands: loaded.mcpCommands }),
+      adds: ui ? addsOf(ui) : [],
+      reach: ui?.reach ?? [],
+      ...(only ? { only } : {}),
+      ...(loaded.page ? { page: loaded.page } : {}),
+      ...(repoAt ? { repoAt } : {}),
+      ...(loaded.digest ? { digest: loaded.digest } : {}),
+      ...(problem ? { problem } : {}),
+    };
+  }
+
+  // A command naming a file of the plugin's own: approving its words wouldn't
+  // cover what the file says. Looked at from the repo the plugin is in here,
+  // and from the folder it would run in just before it does (plugin-panels.ts).
+  private ownFileProblem(loaded: LoadedPlugin, dir: string, shared: boolean): string | undefined {
+    for (const words of loaded.ui ? commandsOf(loaded.ui) : []) {
+      const own = namesOwnFile(words, whereAdded(dir), [dir, ...(shared ? this.kept : [])]);
+      if (own) return `It runs ${own}, one of its own files, which isn't supported yet.`;
+    }
+    return undefined;
+  }
+
+  // The version allowed, from its snapshot, with its scripts: the very bytes
+  // that were hashed to check it's the one allowed, kept in memory, so what
+  // runs is what was checked whatever happens to the copy.
+  private uiRun(entry: StoredPlugin): { run: LoadedPlugin; scripts: Map<string, string> } | undefined {
+    const digest = entry.trustedDigest;
+    if (!digest) return undefined;
+    const which = `${digest} ${entry.dir}`;
+    const known = this.uiRuns.get(which);
+    if (known) return known;
+    const dir = this.snapshotDir(digest);
+    const files = new Map<string, Buffer>();
+    // As they're hashed; a plugin's scripts are never over PLUGIN_FILE_MAX.
+    const run = this.loadOrSay(dir, entry.id, entry.dir, (rel, bytes) => bytes.length <= PLUGIN_FILE_MAX && SCRIPT_RE.test(rel) && files.set(rel, bytes));
+    const scripts = new Map<string, string>();
+    for (const c of run.ui?.contributions ?? []) {
+      const bytes = c.read && !c.off ? files.get(c.read.script) : undefined;
+      if (bytes) scripts.set(c.read!.script, bytes.toString('utf8'));
+    }
+    if (!run.valid || run.digest !== digest) {
+      this.deps.log.warn('agent-plugins: a kept version no longer matches what was allowed, so nothing of it shows', { id: entry.id });
+      return undefined;
+    }
+    if (this.uiRuns.size > 200) this.uiRuns.clear();
+    const kept = { run, scripts };
+    this.uiRuns.set(which, kept);
+    return kept;
+  }
+
+  /**
+   * Every plugin that may show things now: turned on, at the version you
+   * allowed (never the folder), within what you allowed, while its folder is
+   * still there.
+   */
+  activeUi(): ActivePluginUi[] {
+    this.look();
+    return this.onNow();
+  }
+
+  // The same, without looking whether a folder has changed: list() asks for
+  // what's on, and a look can end in a list.
+  private onNow(): ActivePluginUi[] {
+    return this.stored.flatMap((entry) => this.activeOf(entry) ?? []);
+  }
+
+  private activeOf(entry: StoredPlugin): ActivePluginUi | undefined {
+    if (!entry.enabled || !entry.ui || !entry.trustedDigest || this.blocked(entry) || !this.folderThere(entry)) return undefined;
+    const kept = this.uiRun(entry);
+    if (!kept?.run.ui || !this.fits(entry.ui, kept.run)) return undefined;
+    const only = this.onlyIn(entry);
+    return { id: entry.id, name: kept.run.name ?? entry.id, title: kept.run.title ?? kept.run.name ?? entry.id, dir: entry.dir, digest: entry.trustedDigest, root: this.snapshotDir(entry.trustedDigest), ...(entry.from ? { shared: true as const, kept: this.kept } : { kept: [this.snapshotRoot] }), ui: kept.run.ui, scripts: kept.scripts, ...(only ? { only } : {}) };
+  }
+
+  /** The one with this id, if it's on now. */
+  activeById(id: string): ActivePluginUi | undefined {
+    const entry = this.stored.find((p) => p.id === id);
+    return entry && this.activeOf(entry);
+  }
+
+  /** Whether what you signed in to for it is kept: while it's yours, on or off, and until its version is blocked. */
+  keepsSignIns(id: string): boolean {
+    // With no telling which are yours, none is gone.
+    if (this.lost) return true;
+    const entry = this.stored.find((p) => p.id === id);
+    if (!entry || this.blocked(entry)) return false;
+    // A version with nothing of ours in it has nothing to sign in to.
+    const run = entry.ui && this.uiRun(entry)?.run;
+    return !run?.valid || run.ui !== undefined;
+  }
+
+  /** Something the list says of a plugin changed, that isn't kept here. */
+  tell(): void {
+    this.deps.publish?.(this.list());
+  }
+
+  // What's in the thread list, or beside every thread: on when its plugin is,
+  // as it's no thread's. A repo's own plugin is on only there, so it has none
+  // (its `off` says so too: loadAgentPlugin's `repoOwn`).
+  private onEverywhere(is: (c: PluginContribution) => boolean): { key: string; plugin: ActivePluginUi; c: PluginContribution }[] {
+    const platform = this.deps.platform ?? process.platform;
+    return this.onNow().filter((plugin) => !plugin.only).flatMap((plugin) =>
+      plugin.ui.contributions.filter((c) => is(c) && !c.off && (!c.platform || c.platform.includes(platform))).map((c) => ({ key: `plugin.${plugin.id}.${c.id}`, plugin, c })),
+    );
+  }
+
+  private onSections(): { key: string; plugin: ActivePluginUi; c: PluginContribution }[] {
+    return this.onEverywhere((c) => c.kind === 'section');
+  }
+
+  /** The panels in no thread that are on now, wherever each works (plugin-app-panels.ts). Asked again before each thing of one runs. */
+  appPanels(): { key: string; plugin: ActivePluginUi; c: PluginContribution }[] {
+    return this.onEverywhere((c) => c.app === true);
+  }
+
+  private sections(): PluginSection[] {
+    return this.onSections().map(({ key, plugin, c }) => {
+      const account = this.deps.account?.(plugin);
+      return { key, plugin: plugin.id, digest: plugin.digest, title: c.title, ...(c.icon ? { icon: c.icon } : {}), everyMs: c.read!.cacheMs, ...(account === undefined ? {} : { account }) };
+    });
+  }
+
+  /** The section with this key, if it's on now: asked again before each thing of it runs. */
+  activeSection(key: string): { plugin: ActivePluginUi; c: PluginContribution } | undefined {
+    return this.onSections().find((s) => s.key === key);
+  }
+
+  /** Whether it's among yours, on or off. */
+  isAdded(id: string): boolean {
+    return this.stored.some((p) => p.id === id);
+  }
+
+  // A plugin whose folder was deleted, or whose repo took it out, stops: the
+  // copy kept is what runs, not a reason to run. It's as you left it if the
+  // folder comes back (a branch from before the repo had it). By its
+  // plugin.json, as git leaves a folder that has a file it never knew.
+  private folderThere(entry: StoredPlugin): boolean {
+    return fs.existsSync(path.join(entry.dir, 'plugin.json'));
+  }
+
+  // Before 29 Dec 2026 `projects` was where it was on, not where Start was
+  // pressed. Only for one that's on and runs something by itself was that a
+  // yes to running things there, whatever a later version does.
+  private forgetPicks(entry: StoredPlugin): void {
+    if (!entry.ui?.projects.length) return;
+    const ui = entry.enabled ? this.uiRun(entry)?.run.ui : undefined;
+    if (!ui || !waitsForStart(ui, this.deps.platform ?? process.platform)) entry.ui.projects = [];
+  }
+
+  // The one repo it's on in, for one that's a repo's own. Never one from the directory.
+  private onlyIn(entry: StoredPlugin): string | undefined {
+    return entry.from ? undefined : this.repoOf(entry.dir);
+  }
+
+  // It's on at `digest`, wherever that is.
+  private onAt(id: string, digest: string): (StoredPlugin & { ui: StoredUi }) | undefined {
+    const entry = this.stored.find((p) => p.id === id);
+    const on = entry?.enabled && entry.ui && entry.trustedDigest === digest && !this.blocked(entry) && this.folderThere(entry);
+    return on ? (entry as StoredPlugin & { ui: StoredUi }) : undefined;
+  }
+
+  /** Whether `id` is still on at `digest` in `cwd`, for the moment before something of it runs. */
+  stillOn(id: string, digest: string, cwd: string): boolean {
+    const entry = this.onAt(id, digest);
+    const only = entry && this.onlyIn(entry);
+    return entry !== undefined && (!only || projectHas([only], cwd));
+  }
+
+  /**
+   * Whether you've pressed Start for it in the project `cwd` is in, so its
+   * commands may run there by themselves. That very project: outside a repo
+   * nothing says what's in a folder of folders is yours, as a download may not be.
+   */
+  startedIn(id: string, cwd: string): boolean {
+    const project = this.projectOf(cwd);
+    return project !== undefined && (this.stored.find((p) => p.id === id)?.ui?.projects.includes(project) ?? false);
+  }
+
+  /** Whether there's a Start to press in `cwd`: not in your home folder, which has every project in it. */
+  canStartIn(cwd: string): boolean {
+    return this.projectOf(cwd) !== undefined;
+  }
+
+  /** The project `cwd` is in, as a Start pressed there would be for it. */
+  projectOf(cwd: string): string | undefined {
+    return startsIn(cwd, this.deps.homeDir ?? os.homedir());
+  }
+
+  /** Your press of Start in `cwd`. False when it isn't on there any more. */
+  startIn(id: string, digest: string, cwd: string): boolean {
+    // The new runner has the list now: this one's is from before, and would put back what you've turned off since.
+    if (this.deps.handedOver?.()) throw new RpcError(ErrorCode.busy, "Threadbear is updating, so it didn't start. Press it again once this turn has finished.");
+    const project = startsIn(cwd, this.deps.homeDir ?? os.homedir());
+    const entry = this.onAt(id, digest);
+    if (!entry || !project || !this.stillOn(id, digest, cwd)) return false;
+    if (this.startedIn(id, cwd)) return true;
+    entry.ui.projects = [...entry.ui.projects, project];
+    this.writeStore();
+    // Its worktrees' threads have a Start less too.
+    this.deps.uiChanged?.();
+    return true;
+  }
+
+  // Lets a Limited plugin's newer version in by itself, when it reaches
+  // nothing you haven't allowed and its folder has been still a moment.
+  private look(): void {
+    const now = this.now();
+    if (now - this.lookedAt < LOOK_MS || this.deps.handedOver?.()) return;
+    this.lookedAt = now;
+    let changed = false;
+    let went = false;
+    let moved = false;
+    for (const entry of this.stored) {
+      const there = this.folderThere(entry);
+      if (there === this.away.has(entry.id)) {
+        if (there) this.away.delete(entry.id);
+        else this.away.add(entry.id);
+        moved ||= entry.enabled && entry.ui !== undefined;
+      }
+      // A Full access one never goes in by itself, and can be big: it's read
+      // when a session starts or you reload, as ever.
+      if (!entry.ui || !entry.enabled || entry.ui.full) continue;
+      const before = this.cache.get(entry.id)?.digest;
+      let loaded: LoadedPlugin;
+      try {
+        loaded = this.load(entry.dir, entry.id);
+      } catch {
+        // Its folder changed under the read: the next look sees it whole.
+        this.still.delete(entry.id);
+        continue;
+      }
+      this.cache.set(entry.id, loaded);
+      if (loaded.digest !== before) changed = true;
+      const seen = this.still.get(entry.id);
+      if (!seen || seen.digest !== loaded.digest) {
+        this.still.set(entry.id, { digest: loaded.digest, at: now });
+        continue;
+      }
+      if (now - seen.at < STILL_MS || !loaded.digest || loaded.digest === entry.trustedDigest || loaded.digest === entry.ui.held?.digest) continue;
+      if (!loaded.uiOnly || !loaded.rootReal || !this.fits(entry.ui, loaded) || this.unusable(entry, loaded) || this.ownFileProblem(loaded, entry.dir, entry.from !== undefined)) continue;
+      if (this.wasBlocked(entry) || (entry.from && notShareable(loaded))) continue;
+      try {
+        // As the user's click does: a copy, checked to be what was just read.
+        this.goTo(entry, this.snapshot(loaded.rootReal, entry.id, loaded.digest), loaded.version, 'itself', entry.from?.files);
+        delete entry.ui.held;
+        went = true;
+      } catch (e) {
+        this.still.delete(entry.id);
+        this.deps.log.warn("agent-plugins: a newer version didn't go in", { id: entry.id, error: (e as Error).message });
+      }
+    }
+    if (went) {
+      try {
+        this.saveUi();
+      } catch (e) {
+        this.still.clear();
+        this.deps.log.warn("agent-plugins: couldn't save that a newer version went in, so it didn't", { error: (e as Error).message });
+      }
+    } else if (changed || moved) this.deps.publish?.(this.list());
+    // Threads hear of one that's gone or back, with nothing else to tell them.
+    if (moved && !went) this.deps.uiChanged?.();
+  }
+
+  private goTo(entry: StoredPlugin, digest: string, version: string | undefined, how: StoredVersion['how'], files: string | undefined): void {
+    entry.trustedDigest = digest;
+    // Not now was to a version put off while the one before this ran.
+    delete entry.later;
+    const ui = entry.ui!;
+    ui.versions = [{ digest, ...(version ? { version } : {}), at: this.now(), how, ...(files ? { files } : {}) }, ...ui.versions.filter((v) => v.digest !== digest)].slice(0, VERSIONS_KEPT);
+    this.forgetReads(entry.id);
+  }
+
+  private saveUi(): PluginsListResponse {
+    this.writeStore();
+    this.pruneSnapshots();
+    const list = this.list();
+    this.deps.publish?.(list);
+    this.deps.uiChanged?.();
+    return list;
+  }
+
+  private mustGetUi(id: string): StoredPlugin & { ui: StoredUi } {
+    const entry = this.stored.find((p) => p.id === id);
+    if (!entry) throw new RpcError(ErrorCode.badParams, `Unknown plugin "${id}".`);
+    if (!entry.ui) throw new RpcError(ErrorCode.badParams, 'Turn this plugin on first.');
+    return entry as StoredPlugin & { ui: StoredUi };
+  }
+
+  // Records your click on a version that adds things you see. `copy` is that
+  // version's snapshot, so what's allowed is what the bytes kept ask for.
+  private allowUi(entry: StoredPlugin, copy: LoadedPlugin, seen: string[] | undefined): void {
+    if (!copy.ui) return;
+    const problem = copy.ui.problem ?? this.ownFileProblem(copy, entry.dir, entry.from !== undefined);
+    if (problem && copy.uiOnly) throw new RpcError(ErrorCode.badParams, problem);
+    const had = entry.ui;
+    if (seen && newReach(copy.ui, had?.allowed ?? []).some((r) => !seen.includes(r.key))) {
+      throw new RpcError(ErrorCode.badParams, 'It wants to do things that were not on the screen. Look at it in Plugins, on the left bar.');
+    }
+    entry.ui = {
+      allowed: [...new Set([...(had?.allowed ?? []), ...copy.ui.reach.map((r) => r.key)])],
+      projects: entry.enabled ? (had?.projects ?? []) : [],
+      versions: had?.versions ?? [],
+      ...(copy.uiOnly ? {} : { full: true }),
+    };
+  }
+
+  /**
+   * Not now, to the version that's waiting: it stays there to be allowed, and
+   * stops asking. The next one asks again. Nothing is allowed or turned off.
+   */
+  later(id: string, digest: string): PluginsListResponse {
+    const entry = this.stored.find((p) => p.id === id);
+    if (!entry) throw new RpcError(ErrorCode.badParams, `Unknown plugin "${id}".`);
+    if (this.viewOf(entry).waiting?.digest !== digest) throw new RpcError(ErrorCode.badParams, 'The plugin changed since it was shown. Look at it again.');
+    entry.later = digest;
+    return this.saveUi();
+  }
+
+  /** Runs an earlier version until the folder changes again. */
+  goBack(id: string, digest: string): PluginsListResponse {
+    const entry = this.mustGetUi(id);
+    const to = entry.ui.versions.find((v) => v.digest === digest);
+    if (entry.ui.full) throw new RpcError(ErrorCode.badParams, "A Full access plugin can't go back to an earlier version yet.");
+    const copy = to && fs.existsSync(this.snapshotDir(digest)) ? this.load(this.snapshotDir(digest), entry.id, entry.dir) : undefined;
+    if (!to || !copy?.ui || copy.digest !== digest || !copy.uiOnly) throw new RpcError(ErrorCode.badParams, "That version isn't kept any more.");
+    if (!this.fits(entry.ui, copy)) throw new RpcError(ErrorCode.badParams, "That version does more than you've allowed.");
+    this.refuseBlocked(to.files === undefined ? undefined : this.versionBlocked(entry, to.files));
+    const now = this.load(entry.dir, entry.id);
+    this.cache.set(entry.id, now);
+    this.goTo(entry, digest, to.version, 'back', to.files);
+    if (now.digest && now.digest !== digest) entry.ui.held = { digest: now.digest, ...(now.version ? { version: now.version } : {}) };
+    else delete entry.ui.held;
+    return this.saveUi();
+  }
+
+  /**
+   * Adds a plugin a repo suggests, or one of your own. A Limited one is allowed
+   * as it was shown, and on. A Full access one is only added, off: trusting it
+   * is a click of its own, on the page that says what it starts.
+   */
+  addSuggested(dir: string, digest: string, repo: string, seen?: string[]): PluginsListResponse {
+    this.suggestedCache = undefined;
+    const found = this.suggested().find((s) => s.dir === dir && s.repo === repo);
+    if (!found) throw new RpcError(ErrorCode.badParams, "That repo doesn't suggest this plugin now. Look again.");
+    if (found.problem) throw new RpcError(ErrorCode.badParams, found.problem);
+    if (found.digest !== digest) throw new RpcError(ErrorCode.badParams, 'The plugin changed since it was shown. Look at it again.');
+    const { plugin, list } = this.add(dir);
+    if (found.access === 'full') return list;
+    try {
+      return this.trust(plugin.id, true, digest, seen);
+    } catch (e) {
+      this.remove(plugin.id);
+      throw e;
+    }
+  }
+
+  private refuseBlocked(why: string | undefined): void {
+    if (why) throw new RpcError(ErrorCode.badParams, `That version is blocked: ${why}`);
+  }
+
+  // Whether any version you've had of anything of its author's is blocked:
+  // then nothing of theirs goes in by itself again, whichever you went back to.
+  private wasBlocked(entry: StoredPlugin): boolean {
+    const theirs = this.stored.filter((e) => e.from && e.from.ownerId === entry.from?.ownerId);
+    return theirs.some((e) => [e.from?.files, ...(e.ui?.versions ?? []).map((v) => v.files)].some((files) => files !== undefined && this.versionBlocked(e, files) !== undefined));
+  }
+
+  /** The plugins you've added from the directory, and which version each one's folder holds. */
+  fromDirectory(): { id: string; from: PluginFrom; blocked: boolean }[] {
+    return this.stored.flatMap((e) => (e.from ? [{ id: e.id, from: e.from, blocked: this.wasBlocked(e) }] : []));
+  }
+
+  /** What one from the directory holds, read from its own files, and why it can't come from there if it can't. */
+  describeListed(dir: string): SuggestedPlugin {
+    return this.describe({ repo: '', repoName: '', path: '', dir }, true);
+  }
+
+  /** Adds one from the directory, as it was looked at in `dir`, allows it and turns it on: one press (addSuggested). */
+  addListed(dir: string, from: PluginFrom, digest: string, seen: string[]): PluginsListResponse {
+    if (this.stored.some((p) => p.from?.listing === from.listing)) throw new RpcError(ErrorCode.badParams, "You've added this one already.");
+    this.refuseBlocked(this.deps.directory?.blocked(from.files, from.ownerId));
+    const found = this.describeListed(dir);
+    if (found.problem) throw new RpcError(ErrorCode.badParams, found.problem);
+    if (found.digest !== digest) throw new RpcError(ErrorCode.badParams, 'The plugin changed since it was shown. Look at it again.');
+    const { plugin } = this.add(dir, from);
+    try {
+      return this.trust(plugin.id, true, digest, seen);
+    } catch (e) {
+      this.remove(plugin.id);
+      throw e;
+    }
+  }
+
+  /**
+   * A newer version of one from the directory, fetched into `dir`: from here
+   * it's as if its folder had changed, so it goes in by itself or waits for you
+   * by the same rules (look). What you have runs from its own copy meanwhile.
+   */
+  offer(id: string, dir: string, from: PluginFrom): void {
+    const entry = this.stored.find((p) => p.id === id);
+    if (!entry?.from || entry.from.listing !== from.listing || entry.from.repoId !== from.repoId || entry.from.ownerId !== from.ownerId) return;
+    const loaded = this.loadOrSay(dir, id);
+    // It has come to hold more than one from there may.
+    if (!loaded.valid || notShareable(loaded)) return;
+    entry.dir = dir;
+    entry.from = from;
+    this.cache.set(id, loaded);
+    this.still.delete(id);
+    this.writeStore();
+    this.deps.publish?.(this.list());
+  }
+
+  /**
+   * The directory has been asked, and says something else of the ones you have
+   * if `changed`. A blocked one is turned off, so it stays off whatever becomes
+   * of the list, and in an older Threadbear that knows nothing of it. Looked
+   * for every time, as a full disk may not have kept it the last.
+   */
+  heard(changed: boolean): void {
+    const stopped = this.stored.filter((entry) => entry.enabled && this.blocked(entry));
+    if (!stopped.length && !changed) return;
+    for (const entry of stopped) {
+      entry.enabled = false;
+      if (entry.ui) entry.ui.projects = [];
+    }
+    try {
+      if (stopped.length) this.writeStore();
+    } catch (e) {
+      // It's stopped even so (activeUi asks the directory too), until a restart.
+      this.deps.log.warn("agent-plugins: couldn't save that a blocked plugin is off", { error: (e as Error).message });
+    }
+    this.deps.publish?.(this.list());
+    this.deps.uiChanged?.();
+  }
+
+  add(rawDir: string, from?: PluginFrom): { plugin: PluginView; list: PluginsListResponse } {
     const expanded = path.resolve(expandHome(rawDir.trim()));
     if (!fs.existsSync(expanded) || !fs.statSync(expanded).isDirectory()) {
       throw new RpcError(ErrorCode.badParams, 'Choose an existing plugin folder.');
@@ -1263,13 +2257,14 @@ export class AgentPluginsStore {
     }
 
     const loaded = this.load(realDir, id);
-    const needsTrust = Boolean(loaded.mcpDigest);
+    const needsTrust = Boolean(loaded.digest);
     const entry: StoredPlugin = {
       id,
       dir: realDir,
-      // Skills-only plugins can turn on right away; MCP plugins wait for explicit user trust.
+      // A plugin with skills or MCP servers waits for explicit user trust (Daybreak 249: skills too).
       enabled: !needsTrust,
       addedAt: Date.now(),
+      ...(from ? { from } : {}),
     };
     this.stored.push(entry);
     this.cache.set(id, loaded);
@@ -1283,13 +2278,16 @@ export class AgentPluginsStore {
   remove(id: string): PluginsListResponse {
     const idx = this.stored.findIndex((p) => p.id === id);
     if (idx === -1) throw new RpcError(ErrorCode.badParams, `Unknown plugin "${id}".`);
-    this.stored.splice(idx, 1);
-    this.cache.delete(id);
+    const [gone] = this.stored.splice(idx, 1);
     this.writeStore();
+    this.cache.delete(id);
     this.pruneSnapshots();
-    this.syncSkills();
+    this.syncSkills(undefined, gone.enabled ? [gone] : []);
+    this.still.delete(id);
+    this.forgetReads(id);
     const list = this.list();
     this.deps.publish?.(list);
+    if (gone.ui) this.deps.uiChanged?.();
     return list;
   }
 
@@ -1302,16 +2300,26 @@ export class AgentPluginsStore {
       if (!loaded.valid) {
         throw new RpcError(ErrorCode.badParams, loaded.errors[0] ?? 'This plugin is not valid and cannot be enabled.');
       }
+      const blocked = this.blocked(entry);
+      if (blocked) throw new RpcError(ErrorCode.badParams, `It's blocked: ${blocked}`);
       const trust = this.trustStateOf(entry, loaded);
-      if (trust === 'untrusted' || trust === 'changed') {
-        throw new RpcError(ErrorCode.badParams, 'Trust this plugin before turning it on because it runs MCP servers.');
+      // A Limited one with a newer version waiting still has the one allowed.
+      const has = entry.ui && !entry.ui.full && entry.trustedDigest;
+      if (!has && (trust === 'untrusted' || trust === 'changed')) {
+        throw new RpcError(ErrorCode.badParams, 'Trust this plugin before turning it on: its skills and MCP servers are used only as you trusted them.');
       }
     }
+    const wasOn = entry.enabled;
     entry.enabled = enabled;
+    // Turned off, it's forgotten where it was started: on again, nothing of it
+    // runs by itself till you say. Going on too, as one from before that kept them.
+    if (enabled !== wasOn && entry.ui) entry.ui.projects = [];
     this.writeStore();
-    this.syncSkills();
+    // Turned off: its old links are swept this once too, as it's no longer enabled.
+    this.syncSkills(undefined, wasOn && !enabled ? [entry] : []);
     const list = this.list();
     this.deps.publish?.(list);
+    if (entry.ui) this.deps.uiChanged?.();
     return list;
   }
 
@@ -1319,7 +2327,7 @@ export class AgentPluginsStore {
    * `shown`: the digest of the plugin as the user saw it (PluginView.digest);
    * if the folder has changed since, nothing is trusted.
    */
-  trust(id: string, enable = true, shown?: string): PluginsListResponse {
+  trust(id: string, enable = true, shown?: string, seen?: string[]): PluginsListResponse {
     const entry = this.stored.find((p) => p.id === id);
     if (!entry) throw new RpcError(ErrorCode.badParams, `Unknown plugin "${id}".`);
     const loaded = this.load(entry.dir, entry.id);
@@ -1328,22 +2336,47 @@ export class AgentPluginsStore {
       throw new RpcError(ErrorCode.badParams, loaded.errors[0] ?? 'This plugin is not valid and cannot be trusted.');
     }
     if (loaded.trustError) throw new RpcError(ErrorCode.badParams, loaded.trustError);
-    if (shown !== undefined && shown !== loaded.mcpDigest) {
+    const not = entry.from && notShareable(loaded);
+    if (not) throw new RpcError(ErrorCode.badParams, not);
+    this.refuseBlocked(this.blocked(entry) ?? (entry.from && this.versionBlocked(entry, entry.from.files)));
+    // What it reaches was on the screen the click came from, so which version that was isn't optional.
+    if (shown === undefined) throw new RpcError(ErrorCode.badParams, 'Say which version was shown (digest).');
+    if (shown !== loaded.digest) {
       const list = this.list();
       this.deps.publish?.(list);
       throw new RpcError(ErrorCode.badParams, 'The plugin changed since it was shown. Look at it again, then trust it.');
     }
-    if (loaded.mcpDigest && loaded.rootReal) entry.trustedDigest = this.snapshot(loaded.rootReal, entry.id, loaded.mcpDigest);
+    if (loaded.digest && loaded.rootReal) {
+      const digest = this.snapshot(loaded.rootReal, entry.id, loaded.digest);
+      if (loaded.ui) {
+        try {
+          this.allowUi(entry, this.load(this.snapshotDir(digest), entry.id, entry.dir), seen);
+        } catch (e) {
+          this.pruneSnapshots();
+          throw e;
+        }
+      } else if (entry.ui) {
+        // Only skills or servers now: nothing about what it could reach before
+        // lets a version of it in (Codex's review, 22 Dec 2026).
+        entry.ui.full = true;
+      }
+      entry.trustedDigest = digest;
+      delete entry.later;
+      if (entry.ui) this.goTo(entry, digest, loaded.version, 'you', entry.from?.files);
+    }
     if (enable) entry.enabled = true;
     this.writeStore();
     this.pruneSnapshots();
     this.syncSkills();
     const list = this.list();
     this.deps.publish?.(list);
+    if (entry.ui) this.deps.uiChanged?.();
     return list;
   }
 
   reload(): PluginsListResponse {
+    this.suggestedCache = undefined;
+    this.oldCache = undefined;
     this.refreshCache();
     this.syncSkills();
     const list = this.list();
@@ -1352,11 +2385,35 @@ export class AgentPluginsStore {
   }
 
   /**
-   * Synchronizes managed skill symlinks into Claude, Codex and OpenCode skill folders.
-   * Only symlinks recorded in agent-plugins-links.json are ever removed; user-owned
-   * skills are never overwritten or deleted.
+   * The snapshot a trusted plugin's skills and MCP servers come from, read
+   * again and checked to be the bytes trusted; undefined if the plugin isn't
+   * trusted as it is now, or its snapshot was changed.
    */
-  syncSkills(): void {
+  private verifiedRun(entry: StoredPlugin): LoadedPlugin | undefined {
+    const loaded = this.cache.get(entry.id);
+    // A Limited plugin has no skills or servers to run.
+    if (!loaded?.valid || loaded.uiOnly || !entry.trustedDigest || this.trustStateOf(entry, loaded) !== 'trusted') return undefined;
+    const run = this.load(this.snapshotDir(entry.trustedDigest), entry.id, entry.dir);
+    if (!run.valid || run.digest !== entry.trustedDigest) {
+      this.brokenSnapshots.add(entry.trustedDigest);
+      this.deps.log.warn('agent-plugins: snapshot no longer matches what was trusted; its skills and MCP servers are off', { id: entry.id });
+      return undefined;
+    }
+    return run;
+  }
+
+  /**
+   * Synchronizes managed skill symlinks into Claude, Codex and OpenCode skill
+   * folders: each enabled, trusted plugin's skills, linked to its verified
+   * snapshot (never the plugin folder, which can change after trust). Only
+   * symlinks recorded in agent-plugins-links.json are ever removed, and links
+   * straight into an enabled plugin's folder (an older Threadbear's, below);
+   * user-owned skills are never overwritten or deleted. `runs`: the snapshots
+   * freshen just checked, so they aren't read twice. `gone`: a plugin that
+   * was enabled and was just removed or turned off, whose old links are
+   * swept this once too.
+   */
+  syncSkills(runs?: Map<string, LoadedPlugin>, gone: StoredPlugin[] = []): void {
     const prev = readJsonSync<ManagedLinksFile>(this.linksPath)?.links ?? [];
     const desired = new Map<string, string>(); // linkPath -> targetSkillDir
 
@@ -1366,13 +2423,10 @@ export class AgentPluginsStore {
 
     for (const entry of this.stored) {
       if (!entry.enabled) continue;
-      const loaded = this.cache.get(entry.id);
-      if (!loaded || !loaded.valid) continue;
       // If anything trust binds changed since, keep the plugin halted until re-trusted.
-      const trust = this.trustStateOf(entry, loaded);
-      if (trust === 'untrusted' || trust === 'changed') continue;
-
-      for (const skill of loaded.skills) {
+      const run = runs ? runs.get(entry.id) : this.verifiedRun(entry);
+      if (!run) continue;
+      for (const skill of run.skills) {
         for (const root of roots) {
           const linkPath = path.join(root, skill.name);
           if (!desired.has(linkPath)) desired.set(linkPath, skill.dir);
@@ -1380,32 +2434,59 @@ export class AgentPluginsStore {
       }
     }
 
-    const prevSet = new Set(prev);
-    // Remove stale managed symlinks first
-    for (const oldLink of prev) {
-      const wantTarget = desired.get(oldLink);
-      if (wantTarget) {
-        try {
-          if (isSymlink(oldLink) && fs.readlinkSync(oldLink) === wantTarget) continue;
-        } catch {
-          // recreate below
-        }
+    // A link an older runner made straight into a plugin folder is
+    // Threadbear's too, even if its ledger never got it (a crash between the
+    // two): it's live to whatever the folder says next, so it goes (Codex's
+    // review of Daybreak 249). Older runners linked only enabled plugins, so
+    // a folder added just to look at it leaves the user's own links alone.
+    const legacy: string[] = [];
+    const swept = [...this.stored.filter((entry) => entry.enabled), ...gone];
+    for (const root of swept.length > 0 ? roots : []) {
+      let names: string[];
+      try {
+        names = fs.readdirSync(root);
+      } catch {
+        continue;
       }
-      if (isSymlink(oldLink)) {
-        try {
-          fs.unlinkSync(oldLink);
-        } catch (e) {
-          this.deps.log.warn('agent-plugins: failed removing stale skill link', { link: oldLink, error: (e as Error).message });
-        }
+      for (const name of names) {
+        const link = path.join(root, name);
+        // One in `desired` too: the loop below keeps it only if it's already the snapshot's.
+        if (prev.includes(link) || !isSymlink(link)) continue;
+        const into = swept.find((entry) => linksInto(link, entry.dir));
+        if (!into) continue;
+        this.deps.log.warn('agent-plugins: removing a skill link straight into a plugin folder (from an older Threadbear)', { link, id: into.id });
+        legacy.push(link);
       }
     }
 
-    const activeLinks: string[] = [];
+    const prevSet = new Set(prev);
+    // Remove stale managed symlinks first. One that can't be removed stays
+    // in the ledger, so the next sync tries again.
+    const stuck: string[] = [];
+    for (const oldLink of [...prev, ...legacy]) {
+      const at = lookAt(oldLink);
+      // Can't be looked at just now (a permission, a lock): kept, to try again.
+      if (at === 'unknown') {
+        stuck.push(oldLink);
+        continue;
+      }
+      if (at !== 'link') continue;
+      const wantTarget = desired.get(oldLink);
+      if (wantTarget && pointsAt(oldLink, wantTarget)) continue;
+      try {
+        fs.unlinkSync(oldLink);
+      } catch (e) {
+        stuck.push(oldLink);
+        this.deps.log.warn('agent-plugins: failed removing stale skill link', { link: oldLink, error: (e as Error).message });
+      }
+    }
+
+    const activeLinks: string[] = [...stuck];
     const platform = this.deps.platform ?? process.platform;
     for (const [linkPath, targetDir] of desired.entries()) {
       if (isSymlink(linkPath)) {
         try {
-          if (fs.readlinkSync(linkPath) === targetDir) {
+          if (pointsAt(linkPath, targetDir)) {
             activeLinks.push(linkPath);
             continue;
           }
@@ -1431,34 +2512,62 @@ export class AgentPluginsStore {
       }
     }
 
+    const ledger = [...new Set(activeLinks)].sort();
+    // Each session's start comes here: write only when the links changed.
+    if (ledger.length === prev.length && ledger.every((l, i) => l === prev[i]) && fs.existsSync(this.linksPath)) return;
     fs.mkdirSync(this.deps.dataDir, { recursive: true });
-    atomicWriteFileSync(this.linksPath, `${JSON.stringify({ links: activeLinks.sort() }, null, 2)}\n`);
+    atomicWriteFileSync(this.linksPath, `${JSON.stringify({ links: ledger }, null, 2)}\n`);
+  }
+
+  /**
+   * Each session's start, before its harness runs: re-reads every enabled
+   * plugin's folder (and where PATH finds its programs) and its snapshot,
+   * and relinks skills from that, so a plugin changed since it was trusted
+   * has its skills unlinked (and its MCP servers held back by mcpServers)
+   * until it's trusted again. Returns the verified snapshots by plugin id.
+   */
+  private freshen(): Map<string, LoadedPlugin> {
+    const runs = new Map<string, LoadedPlugin>();
+    let changed = false;
+    for (const entry of this.stored) {
+      if (!entry.enabled) continue;
+      const before = this.cache.get(entry.id);
+      const wasTrusted = before ? this.trustStateOf(entry, before) : undefined;
+      this.cache.set(entry.id, this.loadOrSay(entry.dir, entry.id));
+      const run = this.verifiedRun(entry);
+      if (run) runs.set(entry.id, run);
+      if (this.trustStateOf(entry, this.cache.get(entry.id)!) !== wasTrusted || before?.digest !== this.cache.get(entry.id)?.digest) changed = true;
+    }
+    this.syncSkills(runs);
+    // An open Settings > Plugins shows it changed at once, not on the next Reload.
+    if (changed) this.deps.publish?.(this.list());
+    return runs;
+  }
+
+  /**
+   * Every added plugin's folder, as the disk has it: what an agent writes
+   * there is what a later session's skills say and its MCP servers run once
+   * the owner trusts it again, so outside Full access such a write always
+   * asks (writeRunsAsCode, Daybreak 249).
+   */
+  sourceDirs(): string[] {
+    return this.stored.map((p) => p.dir);
   }
 
   /**
    * Returns active, trusted MCP servers for new agent sessions, started from
    * each plugin's snapshot. Re-reads the plugin folder (and where PATH finds
    * its programs) first, so a change since it was trusted stops its servers
-   * before any start (fail closed), and checks the snapshot is still the
-   * trusted bytes.
+   * and unlinks its skills before any start (fail closed), and checks the
+   * snapshot is still the trusted bytes.
    */
   mcpServers(): Record<string, RunnerMcpServer> {
     const out: Record<string, RunnerMcpServer> = {};
+    const runs = this.freshen();
     for (const entry of this.stored) {
-      if (!entry.enabled) continue;
+      const run = runs.get(entry.id);
+      if (!run) continue;
       const dataDir = this.pluginDataDir(entry.id);
-      const loaded = this.load(entry.dir, entry.id);
-      this.cache.set(entry.id, loaded);
-      if (!loaded.valid) continue;
-      const trust = this.trustStateOf(entry, loaded);
-      if (trust !== 'trusted' || !entry.trustedDigest) continue;
-      const run = this.load(this.snapshotDir(entry.trustedDigest), entry.id, entry.dir);
-      if (!run.valid || run.mcpDigest !== entry.trustedDigest) {
-        this.brokenSnapshots.add(entry.trustedDigest);
-        this.deps.log.warn('agent-plugins: snapshot no longer matches what was trusted; MCP servers not started', { id: entry.id });
-        continue;
-      }
-
       for (const [rawName, server] of Object.entries(run.mcpServers)) {
         let key = rawName;
         if (RESERVED_SERVER_NAMES.has(key) || key in out) {
@@ -1480,14 +2589,97 @@ export class AgentPluginsStore {
   }
 }
 
+// How a contribution comes to do anything, beside its title. Commands and
+// addresses are whole in the list of what it reaches.
+function detailOf(c: PluginContribution): string {
+  const does = whatItDoes(c);
+  const names = plainNames(c.files ?? []);
+  const where = c.app ? `, beside every thread${names ? `, for the project with ${names}` : ''}` : names ? `, in projects with ${names}` : '';
+  return does && `${does}${where}`;
+}
+
+function whatItDoes(c: PluginContribution): string {
+  if (c.kind === 'afterTurn') return c.run ? `runs ${afterWhat(c)}` : '';
+  if (c.kind === 'section') return c.read ? `${c.commands ? 'runs a command' : 'reads'} by itself every ${every(c.read.cacheMs)}, in no project` : '';
+  const often = c.read?.live ? `at most every ${every(Math.max(LIVE_MIN_MS, c.read.cacheMs))}` : undefined;
+  let does = '';
+  if (c.server) return 'shows a page from this computer, with a button that starts and stops it';
+  if (c.url !== undefined && portIsRead(c.url)) return `shows a page from this computer, and looks for it ${often ?? 'as it opens'}`;
+  if (c.url !== undefined) does = `${c.kind === 'panel' ? 'shows' : 'opens'} ${new URL(c.url).host}`;
+  else if (c.prompt !== undefined) does = 'sends a message';
+  else if (c.run) does = 'runs a command';
+  else if (c.read) return often ? `reads by itself, ${often}` : "reads while it's open";
+  if (!often) return does;
+  return c.kind === 'button' ? `${does}, and checks whether to show ${often}` : `${does}, and counts ${often}`;
+}
+
+export function addsOf(ui: PluginUi): PluginAdds[] {
+  return ui.contributions.map((c) => ({
+    id: c.id,
+    kind: c.kind,
+    title: c.title,
+    detail: detailOf(c),
+    ...(c.off ? { off: c.off } : {}),
+  }));
+}
+
+function fullWhy(loaded: LoadedPlugin): string[] {
+  const why: string[] = [];
+  if (loaded.mcpCommands.length) why.push('It runs a program of its own as you, for your agents to use.');
+  if (loaded.skills.length) why.push("It gives your agents instructions, which they follow with your threads' access.");
+  if (!why.length) why.push('It has skills or MCP servers in it, even if none can be used now.');
+  return why;
+}
+
+/** Why one with this in it can't come from the directory, whatever its listing said. */
+function notShareable(loaded: LoadedPlugin): string | undefined {
+  return loaded.uiOnly ? undefined : "It needs Full access, which one from other people can't have yet.";
+}
+
+// One from the directory, as it was saved. No block could be known to be about
+// a version that doesn't say which it is (an older Threadbear let it in, or
+// went back to it), so that isn't one you have: if it was running, it's off
+// until you allow it again. One that doesn't say whose it is isn't either:
+// it can be added again, and never passes for a folder of yours.
+function readShared(p: Omit<StoredPlugin, 'from'>, from: unknown): StoredPlugin[] {
+  if (from === undefined) return [p];
+  if (!isPluginFrom(from)) return [];
+  const versions = (p.ui?.versions ?? []).filter((v) => typeof v.files === 'string' && VERSION_RE.test(v.files));
+  const kept: StoredPlugin = { ...p, from, ...(p.ui ? { ui: { ...p.ui, versions } } : {}) };
+  if (!kept.trustedDigest || versions.some((v) => v.digest === kept.trustedDigest)) return [kept];
+  delete kept.trustedDigest;
+  return [{ ...kept, enabled: false }];
+}
+
+const VERSION_RE = /^[0-9a-f]{64}$/;
+function isPluginFrom(v: unknown): v is PluginFrom {
+  return isPlainObject(v) && ['listing', 'repo', 'path', 'commit'].every((k) => typeof v[k] === 'string') && ['repoId', 'ownerId', 'listedAt'].every((k) => Number.isSafeInteger(v[k])) && typeof v.files === 'string' && VERSION_RE.test(v.files);
+}
+
+// What's saved, read as it might have been left: anything odd allows nothing.
+function readStoredUi(v: unknown): StoredUi {
+  const strings = (x: unknown) => (Array.isArray(x) ? x.filter((s): s is string => typeof s === 'string') : []);
+  if (!isPlainObject(v)) return { allowed: [], projects: [], versions: [] };
+  const versions = Array.isArray(v.versions) ? v.versions.filter((x): x is StoredVersion => isPlainObject(x) && typeof x.digest === 'string' && /^[0-9a-f]{64}$/.test(x.digest) && typeof x.at === 'number') : [];
+  const held = isPlainObject(v.held) && typeof v.held.digest === 'string' ? { held: { digest: v.held.digest, ...(typeof v.held.version === 'string' ? { version: v.held.version } : {}) } } : {};
+  return { allowed: strings(v.allowed), projects: strings(v.projects), versions, ...held, ...(v.full === true ? { full: true } : {}) };
+}
+
+/** The list as an agent may have it. Which folders of yours have old patches is no thread's business either. */
+export function withoutPanels({ panels: _, oldPatches: _o, ...list }: PluginsListResponse): PluginsListResponse {
+  return list;
+}
+
 export function agentPluginMethods(store: AgentPluginsStore): Record<string, (p: Record<string, unknown>) => unknown> {
   const needStr = (p: Record<string, unknown>, key: string): string => {
     const v = p[key];
     if (typeof v !== 'string' || !v.trim()) throw new RpcError(ErrorCode.badParams, `${key} is required`);
     return v;
   };
+  const seenIn = (p: Record<string, unknown>) => (Array.isArray(p.reach) ? p.reach.filter((k): k is string => typeof k === 'string') : []);
   return {
-    'plugins.list': () => store.list(),
+    // `byThread`: a thread's agent asked (rpc-gate.ts). What a panel says of itself can be anybody's words, so that's not for it.
+    'plugins.list': (p) => (typeof p.byThread === 'string' ? withoutPanels(store.list()) : store.list()),
     'plugins.add': (p) => store.add(needStr(p, 'dir')),
     'plugins.remove': (p) => store.remove(needStr(p, 'id')),
     'plugins.setEnabled': (p) => {
@@ -1498,8 +2690,19 @@ export function agentPluginMethods(store: AgentPluginsStore): Record<string, (p:
     'plugins.trust': (p) => {
       const id = needStr(p, 'id');
       const enable = typeof p.enable === 'boolean' ? p.enable : true;
-      return store.trust(id, enable, typeof p.digest === 'string' ? p.digest : undefined);
+      return store.trust(id, enable, typeof p.digest === 'string' ? p.digest : undefined, seenIn(p));
     },
+    'plugins.addSuggested': (p) => store.addSuggested(needStr(p, 'dir'), needStr(p, 'digest'), needStr(p, 'repo'), seenIn(p)),
+    // An app from before 29 Dec 2026 picks projects for it.
+    'plugins.setProjects': () => {
+      throw new RpcError(ErrorCode.badParams, 'A plugin is on wherever it works now, so there are no projects to pick. Update Threadbear.');
+    },
+    'plugins.goBack': (p) => store.goBack(needStr(p, 'id'), needStr(p, 'digest')),
+    'plugins.later': (p) => store.later(needStr(p, 'id'), needStr(p, 'digest')),
     'plugins.reload': () => store.reload(),
+    'plugins.hideOldPatches': (p) => {
+      store.hideOldPatches(needStr(p, 'repo'));
+      return {};
+    },
   };
 }

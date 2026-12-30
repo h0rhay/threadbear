@@ -1,6 +1,6 @@
-// What the review board asks of the backend, as one small interface so a
+// What a design review asks of the backend, as one small interface so a
 // fixture can stand in for Convex (web/review-fixture.html, for checking the
-// board with no runner). The real one runs phone:designReviews and
+// pages with no runner). The real one runs phone:designReviews and
 // phone:respondReview as commands the thread's runner answers, follows them
 // with phone:command, and follows the stills with phone:reviewImages
 // (docs/protocol/events.md, "Reviews on the phone").
@@ -32,10 +32,11 @@ function timedOutNote(taken: boolean): string {
   return taken ? 'The Mac has this but hasn’t said how it went yet.' : 'The Mac hasn’t picked this up. It may be asleep or offline; it runs when the Mac is back.';
 }
 
-type Outcome = { kind: 'done'; result?: unknown } | { kind: 'failed'; note: string } | { kind: 'timedOut'; taken: boolean };
+export type Outcome = { kind: 'done'; result?: unknown } | { kind: 'failed'; note: string } | { kind: 'timedOut'; taken: boolean };
 
-// Follows one command until its runner says how it went, or COMMAND_SLOW_MS.
-function outcome(client: ConvexReactClient, token: string, commandId: Id<'commands'>): Promise<Outcome> {
+// Follows one command until its runner says how it went, or `waitMs`
+// (view-parse.ts follows one for a minute).
+export function followCommand(client: ConvexReactClient, token: string, commandId: Id<'commands'>, waitMs = COMMAND_SLOW_MS): Promise<Outcome> {
   const watch = client.watchQuery(api.phone.command, { token, commandId });
   return new Promise((resolve) => {
     let taken = false;
@@ -61,7 +62,7 @@ function outcome(client: ConvexReactClient, token: string, commandId: Id<'comman
       else if (r.state === 'failed') finish({ kind: 'failed', note: r.note ?? 'The Mac couldn’t do it.' });
     };
     const stop = watch.onUpdate(check);
-    const timer = setTimeout(() => finish({ kind: 'timedOut', taken }), COMMAND_SLOW_MS);
+    const timer = setTimeout(() => finish({ kind: 'timedOut', taken }), waitMs);
     check();
   });
 }
@@ -70,7 +71,7 @@ export function convexReviews(client: ConvexReactClient, token: string, threadId
   return {
     async load(reviewId) {
       const id = await client.mutation(api.phone.designReviews, { token, threadId, ...(reviewId ? { reviewId } : {}) });
-      const o = await outcome(client, token, id);
+      const o = await followCommand(client, token, id);
       if (o.kind === 'timedOut') throw new Error(timedOutNote(o.taken));
       if (o.kind === 'failed') throw new Error(o.note);
       const parsed = parseReviewResult(o.result);
@@ -112,7 +113,7 @@ export function convexReviews(client: ConvexReactClient, token: string, threadId
         // Cut-outs' ids are file storage ids, as phone:imageUploadUrl gave them.
         draft: draft as FunctionArgs<typeof api.phone.respondReview>['draft'],
       });
-      const o = await outcome(client, token, id);
+      const o = await followCommand(client, token, id);
       if (o.kind === 'timedOut') return { waiting: timedOutNote(o.taken) };
       if (o.kind === 'failed') throw new Error(o.note);
       return 'done';

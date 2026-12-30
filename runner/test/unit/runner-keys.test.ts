@@ -57,6 +57,13 @@ function setup(remoteJson: unknown = { sync: { url: URL_, runnerId: 'cb921b2447e
       if (fn === 'sync:auditRemove') return 1;
       if (fn === 'sync:listRunnerKeys') return { keys: [], rotating };
       if (fn === 'sync:setRunnerLogins') return (args.logins as unknown[]).length;
+      if (fn === 'sync:setRunnerMemoryAccess') return args.access;
+      if (fn === 'sync:storedFiles' || fn === 'sync:setStoredLimit') {
+        const MB = 1024 * 1024;
+        const limit = (args.limit as number | null | undefined) ?? 150 * MB;
+        return { limit, isDefault: !args.limit, min: 10 * MB, max: 1024 * 1024 * MB, runners: [{ runnerId: 'cb921b2447ea', name: 'mac-mini\u001b[2J', held: 149.5 * MB, ...(args.limit ? {} : { full: true }) }, { runnerId: 'c10udc10udc1', name: 'cloud', held: 0 }] };
+      }
+      if (fn === 'sync:listRunnerMemoryAccess') return [{ runnerId: 'cb921b2447ea', name: 'mac-mini\u001b[2J', access: 'on' }, { runnerId: 'c10udc10udc1', name: 'cloud', access: 'unset' }, { runnerId: 'de5kde5kde5k', name: 'desk', access: 'off' }];
       if (fn === 'sync:runnerLogins') return [{ runnerId: 'cb921b2447ea', name: 'mac-mini\u001b[2J', live: true, shared: [{ provider: 'claude', email: 'alex@example.com' }], claimed: [{ provider: 'claude', email: 'alex@example.com' }, { provider: 'claude', email: 'guess@\u001b]0;x' }] }];
       return [];
     },
@@ -686,4 +693,50 @@ test("a Mac whose runner.json is JSON but not an object gets nothing written ove
     assert.deepEqual(minted(s), []);
     assert.match(s.printed.join('\n'), /not an object/);
   }
+});
+
+test('tb runner pictures says how full each other computer is, and sets how much each may keep', async () => {
+  const s = setup();
+  assert.equal(await runnerKeysCommand(s.cfg, ['pictures'], {}, s.deps), 0);
+  assert.deepEqual(s.calls.at(-1), { fn: 'sync:storedFiles', args: { key: 'owner-key' } });
+  const out = s.printed.join('\n');
+  assert.match(out, /may keep 150 MB of pictures.*\(the default\)/);
+  assert.match(out, /mac-mini \[2J \(cb921b2447ea\): 150 MB, 100%, full: its new pictures wait for room\n/);
+  assert.match(out, /cloud \(c10udc10udc1\): 0 KB, 0%\n/);
+  assert.ok(!out.includes('\u001b'));
+  for (const [word, limit] of [['1G', 1024 ** 3], ['500m', 500 * 1024 ** 2], ['default', null]] as const) {
+    assert.equal(await runnerKeysCommand(s.cfg, ['pictures', word], {}, s.deps), 0);
+    assert.deepEqual(s.calls.at(-1), { fn: 'sync:setStoredLimit', args: { key: 'owner-key', limit } });
+  }
+  const before = s.calls.length;
+  assert.equal(await runnerKeysCommand(s.cfg, ['pictures', 'lots'], {}, s.deps), 1);
+  assert.equal(await runnerKeysCommand(s.cfg, ['pictures', '1G', 'more'], {}, s.deps), 1);
+  assert.equal(s.calls.length, before);
+});
+
+// 16 Dec 2026: which runners get this Mac's memory is its word, set here or
+// in Settings > Runners. Never chosen gets nothing; `off` also removes the
+// copy a runner has, which is how one that was never chosen is cleared.
+test("tb runner memory lists each keyed runner's switch and sets one on or off", async () => {
+  const s = setup();
+  assert.equal(await runnerKeysCommand(s.cfg, ['memory', 'cb921b2447ea', 'on'], {}, s.deps), 0);
+  assert.deepEqual(s.calls.at(-1), { fn: 'sync:setRunnerMemoryAccess', args: { key: 'owner-key', runnerId: 'cb921b2447ea', access: 'on' } });
+  assert.match(s.printed.at(-1)!, /gets this Mac's memory now/);
+  assert.equal(await runnerKeysCommand(s.cfg, ['memory', 'c10udc10udc1', 'off'], {}, s.deps), 0);
+  assert.deepEqual(s.calls.at(-1)?.args, { key: 'owner-key', runnerId: 'c10udc10udc1', access: 'off' });
+  assert.match(s.printed.at(-1)!, /removes the copy it has/);
+  // Neither on nor off, no word, or not a runner id: refused before asking.
+  const before = s.calls.length;
+  assert.equal(await runnerKeysCommand(s.cfg, ['memory', 'cb921b2447ea'], {}, s.deps), 1);
+  assert.equal(await runnerKeysCommand(s.cfg, ['memory', 'cb921b2447ea', 'unset'], {}, s.deps), 1);
+  assert.equal(await runnerKeysCommand(s.cfg, ['memory', 'any', 'on'], {}, s.deps), 1);
+  assert.equal(await runnerKeysCommand(s.cfg, ['memory', s.cfg.sync.runnerId, 'on'], {}, s.deps), 1);
+  assert.equal(s.calls.length, before);
+  s.printed.length = 0;
+  assert.equal(await runnerKeysCommand(s.cfg, ['memory'], {}, s.deps), 0);
+  const out = s.printed.join('\n');
+  assert.match(out, /cb921b2447ea {2}mac-mini.* {2}on\n/);
+  assert.match(out, /c10udc10udc1 {2}cloud {2}not chosen \(gets nothing/);
+  assert.match(out, /de5kde5kde5k {2}desk {2}off\n/);
+  assert.equal(out.includes('\u001b'), false, 'what that Mac wrote prints with no escapes');
 });

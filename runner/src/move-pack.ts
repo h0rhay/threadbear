@@ -43,19 +43,11 @@ export function archive(entries: PackEntry[]): Buffer {
   return zlib.gzipSync(Buffer.concat([MAGIC, len, json, ...entries.map((e) => e.data)]));
 }
 
-// How big an archive of these entries is before it's gzipped: what
-// unarchive's maxUnpacked is held to.
-export function unpackedSize(entries: PackEntry[]): number {
-  const header = Buffer.byteLength(JSON.stringify(entries.map((e) => ({ path: e.path, size: e.data.length, ...(e.mode !== undefined ? { mode: e.mode & 0o777 } : {}) }))));
-  return MAGIC.length + 4 + header + entries.reduce((n, e) => n + e.data.length, 0);
-}
-
-// `maxUnpacked`: a box's save is held to less than a move (box-save.ts).
-export function unarchive(packed: Buffer, opts: { maxUnpacked?: number } = {}): PackEntry[] {
+export function unarchive(packed: Buffer): PackEntry[] {
   const fail = (why: string) => new Error(`The moved thread's bundle is damaged (${why}).`);
   let raw: Buffer;
   try {
-    raw = zlib.gunzipSync(packed, { maxOutputLength: opts.maxUnpacked ?? MAX_UNPACKED_BYTES });
+    raw = zlib.gunzipSync(packed, { maxOutputLength: MAX_UNPACKED_BYTES });
   } catch {
     throw fail('not a gzip, or too big');
   }
@@ -279,38 +271,6 @@ export function readTree(dir: string, prefix: string, skip: string[] = []): Pack
 }
 
 /**
- * What readTree(dir, prefix, skip) would read, without reading it: how
- * many files, their bytes, and the header bytes their entries take (an
- * entry's JSON is its path and about 40 more). From lstat alone, so a
- * caller can refuse a tree too big before it allocates any of it.
- */
-export function treeStats(dir: string, prefix: string, skip: string[] = []): { files: number; bytes: number; header: number } {
-  const out = { files: 0, bytes: 0, header: 0 };
-  const walk = (abs: string, rel: string, top: boolean) => {
-    let names: fs.Dirent[];
-    try {
-      names = fs.readdirSync(abs, { withFileTypes: true });
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return;
-      throw e;
-    }
-    for (const d of names) {
-      if (top && skip.includes(d.name)) continue;
-      const a = path.join(abs, d.name);
-      const r = rel ? `${rel}/${d.name}` : d.name;
-      if (d.isDirectory()) walk(a, r, false);
-      else if (d.isFile()) {
-        out.files++;
-        out.bytes += fs.lstatSync(a).size;
-        out.header += Buffer.byteLength(`${prefix}/${r}`) + 40;
-      }
-    }
-  };
-  walk(dir, '', true);
-  return out;
-}
-
-/**
  * Writes the entries under `prefix` into `dir`, the prefix taken off.
  * Never writes through a symlink or outside `dir`; an existing file is
  * replaced. Returns how many it wrote.
@@ -344,7 +304,7 @@ export function writeTree(entries: PackEntry[], prefix: string, dir: string): nu
 }
 
 /** Write staging without blocking every other thread for the entire move. */
-export async function writeTreeAsync(entries: PackEntry[], prefix: string, dir: string): Promise<number> {
+export async function writeTreeAsync(entries: PackEntry[], prefix: string, dir: string, onCreated?: (file: string, kind: 'file' | 'dir') => void): Promise<number> {
   const budget = checkEntries(entries);
   const root = path.resolve(dir);
   await fs.promises.mkdir(root, { recursive: true, mode: 0o700 });
@@ -362,8 +322,10 @@ export async function writeTreeAsync(entries: PackEntry[], prefix: string, dir: 
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
         throw error;
       });
-      if (!st) await fs.promises.mkdir(at, { mode: 0o700 });
-      else if (!st.isDirectory()) throw new Error('A moved folder is not a folder.');
+      if (!st) {
+        await fs.promises.mkdir(at, { mode: 0o700 });
+        onCreated?.(at, 'dir');
+      } else if (!st.isDirectory()) throw new Error('A moved folder is not a folder.');
     }
     const dest = path.join(root, ...rel.split('/'));
     const before = await fs.promises.lstat(dest).catch((error: unknown) => {
@@ -371,8 +333,12 @@ export async function writeTreeAsync(entries: PackEntry[], prefix: string, dir: 
       throw error;
     });
     if (before && !before.isFile()) throw new Error('A moved file is not a plain file.');
-    const handle = await fs.promises.open(dest, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW ?? 0), (e.mode ?? 0o600) & 0o777);
+    // Shared destinations must never replace an existing file. Record only
+    // what we created, so cancellation leaves other sessions alone.
+    const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | (onCreated ? fs.constants.O_EXCL : fs.constants.O_TRUNC) | (fs.constants.O_NOFOLLOW ?? 0);
+    const handle = await fs.promises.open(dest, flags, (e.mode ?? 0o600) & 0o777);
     try {
+      onCreated?.(dest, 'file');
       if (!(await handle.stat()).isFile()) throw new Error('A moved file is not a file.');
       await handle.writeFile(e.data);
     } finally { await handle.close(); }

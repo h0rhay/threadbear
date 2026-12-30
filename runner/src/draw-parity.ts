@@ -25,6 +25,7 @@ export type DrawRow = { what: string; ios: Drawn; android: Drawn; web: Drawn; si
 
 /** Where each family's kinds are read from, and its heading in the doc. */
 export const FAMILIES: Record<string, string> = {
+  task: 'Task activity inside a thread (Tasks experiment)',
   row: 'Transcript rows and cards (RowKind, reducer/row.rs)',
   origin: "Who sent a message, when it isn't the user (reducer/row.rs)",
   message: "A message's fields (TextFields, reducer/event.rs)",
@@ -39,9 +40,13 @@ export const FAMILIES: Record<string, string> = {
 };
 
 const NOT_YET = { no: 'Not drawn yet.' };
+const RULE_AS_WORDS = { no: "Not drawn yet: the ask's own words say the same change, whole, as one sentence." };
 const CURRENT_ASK_CARD = { no: 'These clients show the current mirrored card. The Mac uses this field to keep the card in place on a background wake.' };
+const PLUGIN_SECTION = { no: "Plugins are the desktop app's alone so far, and a section's rows never leave the computer that read them." };
 
 export const DRAWN: Record<string, DrawRow> = {
+  'task.receipt': { what: 'A task a reply names or changed, as a pill', ios: NOT_YET, android: NOT_YET, web: NOT_YET },
+  'task.tasks': { what: 'Open tasks in the current thread', ios: NOT_YET, android: NOT_YET, web: NOT_YET },
   'row.user': { what: "The user's message", ios: 'yes', android: 'yes', web: 'yes', sign: { android: 'UserBubble' } },
   'row.assistant': { what: "The agent's reply", ios: 'yes', android: 'yes', web: 'yes', sign: { android: 'MessageView' } },
   'row.reasoning': { what: 'Thinking', ios: NOT_YET, android: NOT_YET, web: 'yes' },
@@ -53,7 +58,7 @@ export const DRAWN: Record<string, DrawRow> = {
   'row.review': { what: 'Design review card', ios: 'yes', android: 'yes', web: 'yes', sign: { ios: 'DesignReviewsView', android: 'DesignReviewsDialog', web: 'ReviewBoard' } },
   'row.plan': { what: 'Plan checklist (plan.updated)', ios: NOT_YET, android: NOT_YET, web: NOT_YET },
   'row.footer': { what: 'Turn footer ("Worked for 3m")', ios: NOT_YET, android: NOT_YET, web: 'yes', sign: { web: 'meta' } },
-  'row.note': { what: 'System note', ios: 'yes', android: 'yes', web: 'yes', sign: { ios: 'LoginNoteView', android: 'LoginNoteView', web: 'isNote' } },
+  'row.note': { what: 'System note', ios: 'yes', android: 'yes', web: 'yes', sign: { ios: 'NoteRow', android: 'LoginNoteView', web: 'isNote' } },
   'row.error': { what: "A failed turn's error", ios: 'yes', android: 'yes', web: 'yes' },
   'row.secret': { what: 'Secret request card', ios: 'yes', android: 'yes', web: 'yes', sign: { ios: 'SecretCard', android: 'SecretCard' } },
   'row.asks': { what: 'Card of asks under a finished turn', ios: 'yes', android: 'yes', web: 'yes', sign: { ios: 'AsksCard', android: 'AsksCard' } },
@@ -62,6 +67,7 @@ export const DRAWN: Record<string, DrawRow> = {
   'row.background': { what: 'Background jobs still going', ios: 'yes', android: 'yes', web: NOT_YET, sign: { ios: 'working', android: 'working' } },
   'row.gap': { what: '"6 min later" divider before a woken turn', ios: 'yes', android: 'yes', web: 'yes', sign: { ios: 'wokeBy', android: 'wokeBy', web: 'gapLabel' } },
   'row.planCard': { what: 'Plan first card, waiting for approval', ios: 'yes', android: 'yes', web: 'yes', sign: { ios: 'PlanCard', android: 'PlanCard', web: 'PlanCard' } },
+  'row.councilBar': { what: "A running council's bears behind the message box, and its stages with Finish now and Stop in the box", ios: 'yes', android: 'yes', web: 'yes', sign: { ios: 'CouncilBarView', android: 'CouncilBar', web: 'CouncilStageBar' } },
   'row.labReview': { what: "Another lab's review of the turn", ios: 'yes', android: 'yes', web: 'yes', sign: { ios: 'ReviewRow', android: 'ReviewRow', web: 'ReviewRow' } },
   'origin.phone': { what: 'Mark on a message sent from the phone', ios: 'yes', android: 'yes', web: { no: 'The website sends as the phone, so the mark would be on the user\'s own messages.' }, sign: { ios: 'PhoneMark', android: 'PhoneMark' } },
   'origin.runner': { what: "The runner's own message, as a quiet line", ios: 'yes', android: 'yes', web: 'yes', sign: { ios: 'originText' } },
@@ -70,6 +76,7 @@ export const DRAWN: Record<string, DrawRow> = {
   'message.origin': { what: "Who sent a message (see the origin rows)", ios: 'yes', android: 'yes', web: 'yes' },
   'message.wakeReason': { what: "Why the runner sent its message, on the divider before the turn it started", ios: 'yes', android: 'yes', web: 'yes' },
   'message.answers': { what: "The user's answers to a card, each under its question", ios: 'yes', android: NOT_YET, web: NOT_YET },
+  'message.reply': { what: 'The email or message that woke a thread, as whoever sent it wrote it', ios: 'yes', android: 'yes', web: 'yes', sign: { ios: 'WokenByRow', android: 'WokenByRow', web: 'WokenByRow' } },
   'message.editOf': { what: 'An edited message', ios: NOT_YET, android: NOT_YET, web: NOT_YET },
   'message.reviewId': { what: "The user's answer to a design review", ios: 'yes', android: 'yes', web: NOT_YET, sign: { ios: 'ReviewAnswer', android: 'ReviewAnswer' } },
   'message.reviewResponse': { what: "A design review answer's picks and notes", ios: 'yes', android: 'yes', web: NOT_YET, sign: { ios: 'ReviewAnswer', android: 'ReviewLines' } },
@@ -79,9 +86,10 @@ export const DRAWN: Record<string, DrawRow> = {
   'message.final': { what: "One reply's reply", ios: NOT_YET, android: NOT_YET, web: NOT_YET },
   'message.part': { what: 'Queued CLI part boundary on a reply', ios: NOT_YET, android: NOT_YET, web: NOT_YET },
   'ask.action': { what: 'The ask itself', ios: 'yes', android: 'yes', web: 'yes', sign: { ios: 'paragraph', android: 'paragraph' } },
-  'ask.taskId': { what: 'The decision task for an open coordinator ask', ios: CURRENT_ASK_CARD, android: CURRENT_ASK_CARD, web: CURRENT_ASK_CARD },
+  'ask.taskId': { what: 'The task an ask was for, in a transcript from before project coordinators were removed', ios: CURRENT_ASK_CARD, android: CURRENT_ASK_CARD, web: CURRENT_ASK_CARD },
   'ask.options': { what: 'Answers to pick from', ios: 'yes', android: 'yes', web: 'yes', sign: { android: 'choices' } },
   'ask.optionNotes': { what: 'What each answer does', ios: 'yes', android: 'yes', web: 'yes' },
+  'ask.rule': { what: "A rule card's change in a block of its own (the old rule struck through, the new one under it)", ios: RULE_AS_WORDS, android: RULE_AS_WORDS, web: RULE_AS_WORDS },
   'ask.suggested': { what: 'The suggested answer', ios: 'yes', android: 'yes', web: 'yes', sign: { android: 'suggestedIndex' } },
   'ask.where': { what: 'Where to do it', ios: { no: 'The runner leaves where out of what the backend sends, as the ask\'s paragraph already says it.' }, android: { no: 'The runner leaves where out of what the backend sends, as the ask\'s paragraph already says it.' }, web: { no: 'The runner leaves where out of what the backend sends, as the ask\'s paragraph already says it.' } },
   'ask.reply': { what: 'The reply it wants back', ios: 'yes', android: 'yes', web: 'yes' },
@@ -96,7 +104,7 @@ export const DRAWN: Record<string, DrawRow> = {
   'turn.errorKind': { what: 'Fix for a known failure (usage limit, context, sign-in, network)', ios: NOT_YET, android: 'yes', web: NOT_YET, sign: { android: 'waitingForNetwork' } },
   'turn.needs': { what: 'Needs you or done', ios: 'yes', android: 'yes', web: 'yes', sign: { android: 'waitingOnMike' } },
   'turn.asks': { what: 'Needs-you card', ios: 'yes', android: 'yes', web: 'yes', sign: { android: 'asksSeq' } },
-  'turn.carriedAsks': { what: 'Keep an unchanged coordinator card open across a background wake', ios: CURRENT_ASK_CARD, android: CURRENT_ASK_CARD, web: CURRENT_ASK_CARD },
+  'turn.carriedAsks': { what: 'A card kept open across a background wake, in a transcript from before project coordinators were removed', ios: CURRENT_ASK_CARD, android: CURRENT_ASK_CARD, web: CURRENT_ASK_CARD },
   'turn.next': { what: "Done card's follow-ups", ios: 'yes', android: 'yes', web: 'yes', sign: { ios: 'nextPicks', android: 'sendFollowUps', web: 'followUpMessage' } },
   'turn.nextPick': { what: "Done card's pick-one follow-up mode", ios: 'yes', android: 'yes', web: 'yes' },
   'turn.nextSuggested': { what: "Done card's recommended follow-up", ios: 'yes', android: 'yes', web: 'yes' },
@@ -107,6 +115,7 @@ export const DRAWN: Record<string, DrawRow> = {
   'section.running': { what: 'Running section', ios: 'yes', android: 'yes', web: 'yes', sign: { android: 'RUNNING' } },
   'section.hibernating': { what: 'Hibernating section', ios: 'yes', android: 'yes', web: 'yes', sign: { android: 'HIBERNATING' } },
   'section.archived': { what: 'Archived section', ios: 'yes', android: 'yes', web: 'yes', sign: { android: 'ARCHIVED' } },
+  'section.plugin': { what: "A section a plugin adds, with rows of its own", ios: PLUGIN_SECTION, android: PLUGIN_SECTION, web: PLUGIN_SECTION },
   'status.Time': { what: 'Last activity time', ios: 'yes', android: 'yes', web: 'yes', sign: { ios: 'RelativeTime', android: 'RelativeTime', web: 'lastActivityMs' } },
   'status.Working': { what: 'Working spinner and timer', ios: 'yes', android: 'yes', web: 'yes', sign: { ios: 'workingLabel', android: 'workingLabel', web: 'busy' } },
   'status.Background': { what: 'Background work and what runs', ios: 'yes', android: 'yes', web: NOT_YET, sign: { ios: 'working', android: 'doing' } },

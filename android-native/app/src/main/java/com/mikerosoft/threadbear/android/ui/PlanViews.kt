@@ -39,6 +39,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -53,10 +54,11 @@ val LocalOpenPlan = staticCompositionLocalOf<(PhoneMessage) -> Unit> { {} }
 /**
  * A Plan first plan in the transcript (backend API 72): its title and first
  * lines, opening the whole plan. The phone gets the plan in full only from
- * this row, as the card it waits on carries one line.
+ * this row, as the card it waits on carries one line. `status` is where it
+ * is (Plans.status): waiting, approved or sent back.
  */
 @Composable
-fun PlanCard(message: PhoneMessage) {
+fun PlanCard(message: PhoneMessage, status: String?) {
     val open = LocalOpenPlan.current
     val colors = MaterialTheme.colorScheme
     val inline = rememberInline(message.seq)
@@ -69,15 +71,14 @@ fun PlanCard(message: PhoneMessage) {
             Icon(Line.Clipboard, null, Modifier.size(14.dp), tint = colors.onSurfaceVariant)
             Spacer(Modifier.width(6.dp))
             Text("Plan", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
-            // What became of it, as the Mac marks it.
-            Plans.decisionLabel(message.planDecision)?.let {
+            status?.let {
                 Spacer(Modifier.weight(1f))
                 Text(it, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
             }
         }
-        Text(Plans.title(message.text), style = MaterialTheme.typography.titleMedium)
+        SaidText(AnnotatedString(Plans.title(message.text)), style = MaterialTheme.typography.titleMedium)
         val preview = remember(message.text) { Plans.preview(Plans.body(message.text)) }
-        if (preview.isNotEmpty()) Text(inline.parse(preview), style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant,
+        if (preview.isNotEmpty()) SaidText(inline.parse(preview), style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant,
             maxLines = 6, overflow = TextOverflow.Ellipsis)
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Read the plan", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = LocalSignals.current.accent)

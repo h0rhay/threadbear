@@ -2,9 +2,12 @@
 // and the working line (HeaderRowCell, GroupRowCell, WorkingRowCell and
 // BackgroundRowCell in Cells.swift).
 use super::metrics::*;
-use super::parts::{fields_text, icon, mono_block, mono_text, stats_text, DIGIT_WIDTH};
+use super::parts::{
+    fields_text, icon, mono_block, mono_marked, mono_text, stats_text, DIGIT_WIDTH,
+};
 use super::row_wrap;
 use crate::style::{self, size};
+use crate::thread::found::FoundWords;
 use crate::thread::ThreadPane;
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon};
@@ -208,7 +211,10 @@ impl ThreadPane {
                 .text_size(px(size::WORK))
                 .line_height(px(21.))
                 .text_color(style::quiet_text(cx))
-                .child(SelectableText::new(("think-body", ix), item.text.clone()))
+                .child(
+                    SelectableText::new(("think-body", ix), item.text.clone())
+                        .highlights(self.found_marks(&row.id, &item.text, cx)),
+                )
         });
         row_wrap(row, v_flex().child(line).children(body))
     }
@@ -295,7 +301,9 @@ impl ThreadPane {
             if !diffs.is_empty() {
                 col = col.child(self.diff_box(ix, row, &diffs, tool.root.as_deref(), cx));
             } else {
-                col = col.child(tool_body_box(ix, tool, self.summary.is_remote(), cx));
+                let found = self.found_in_tool(&row.id);
+                let remote = self.summary.is_remote();
+                col = col.child(tool_body_box(ix, tool, remote, found.as_ref(), cx));
             }
         }
         row_wrap(row, col)
@@ -447,9 +455,23 @@ impl ThreadPane {
         // An old transcript's turn, over by now (`shows_old_turn`): no
         // count and a still paw, till it's caught up.
         let old = self.shows_old_turn();
-        let started_at = started_at.filter(|_| !old).and_then(|s| {
-            threadbear_core::juice::turn_start(s, crate::now_ms() as f64 / 1000., created)
-        });
+        // The runner's own word for it first, which the sidebar's row counts
+        // from too, so the two agree (22 Dec 2026). A sub-agent's pane has
+        // its parent's summary, so it goes by its own.
+        let said = self
+            .subagent_id
+            .is_none()
+            .then(|| self.summary.turn_start(crate::now_ms()))
+            .flatten();
+        let started_at = said
+            .or_else(|| {
+                threadbear_core::juice::turn_start(
+                    started_at?,
+                    crate::now_ms() as f64 / 1000.,
+                    created,
+                )
+            })
+            .filter(|_| !old);
         self.ensure_ticking(started_at.is_some(), cx);
         let quiet = style::quiet_text(cx);
         let text = match started_at {
@@ -587,81 +609,38 @@ impl ThreadPane {
             )
             .into_any_element()
     }
-
-    /// `GapRowCell`: a thin rule across the column with the wait in the middle.
-    pub(crate) fn gap_row(
-        &mut self,
-        row: &Row,
-        gap: &TurnGap,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let (hairline, faint) = (style::hairline(cx), style::faint_text(cx));
-        // A short rule stays each side however long the words (Swift's
-        // `width - 48 * 2 - space * 2`).
-        let rule = || div().flex_1().min_w(px(48.)).h(px(1.)).bg(hairline);
-        let tip_text = gap_tip(gap);
-        // One line, cut short with "…", as Swift's label is. Left to wrap,
-        // a long command (or one with a commit message in it) grew the words
-        // past the row's fixed height and drew them over the replies either
-        // side, as the list only gives the row its 34 points.
-        let label = div()
-            .id("gap-label")
-            .relative()
-            .min_w_0()
-            .truncate()
-            .text_size(px(size::SMALL))
-            .text_color(faint)
-            .tip(&tip_text)
-            .child(gap.label_line());
-        #[cfg(feature = "automation")]
-        let label = label.child(self.measure_gap_label(&row.id));
-        #[cfg(not(feature = "automation"))]
-        let _ = row;
-        let line = h_flex()
-            .h(px(GAP_HEIGHT))
-            .items_center()
-            .gap(px(12.))
-            .child(rule())
-            .child(label)
-            .child(rule());
-        h_flex()
-            .w_full()
-            .px(px(crate::style::SIDE_INSET))
-            .justify_center()
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .max_w(px(crate::style::MAX_CONTENT_WIDTH))
-                    .child(line),
-            )
-            .into_any_element()
-    }
 }
 
 #[cfg(feature = "automation")]
+use std::rc::Rc;
+
+#[cfg(feature = "automation")]
 impl ThreadPane {
-    /// Where the gap's words were drawn, for `dump`'s `label`: the row's
-    /// height is fixed, so words that outgrow it spill over the rows either
-    /// side, and only their own bounds show that.
-    fn measure_gap_label(&self, row_id: &str) -> impl IntoElement {
+    /// Where the gap's words were drawn, for `dump`'s `label`: words that
+    /// outgrow the row spill over the rows either side, and only their own
+    /// bounds show that.
+    pub(crate) fn gap_probe(&self, row_id: &str) -> Rc<dyn Fn() -> AnyElement> {
         let (store, id) = (self.rows.gap_labels.clone(), row_id.to_owned());
-        canvas(
-            move |bounds, _, _| {
-                store.borrow_mut().insert(id.clone(), bounds);
-            },
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
+        Rc::new(move || {
+            let (store, id) = (store.clone(), id.clone());
+            canvas(
+                move |bounds, _, _| {
+                    store.borrow_mut().insert(id.clone(), bounds);
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .into_any_element()
+        })
     }
 }
 
 /// `GapRowCell.tip`: everything that finished, when the line only had room
 /// for the first.
-fn gap_tip(gap: &TurnGap) -> String {
+pub(crate) fn gap_tip(gap: &TurnGap) -> String {
     let names: Vec<String> = gap
         .woke_by
         .iter()
@@ -691,7 +670,13 @@ fn gap_tip(gap: &TurnGap) -> String {
 }
 
 /// `toolBody` in its code box.
-fn tool_body_box(ix: usize, tool: &ToolItem, remote: bool, cx: &App) -> Div {
+fn tool_body_box(
+    ix: usize,
+    tool: &ToolItem,
+    remote: bool,
+    found: Option<&FoundWords>,
+    cx: &App,
+) -> Div {
     div()
         .ml(px(TITLE_INDENT))
         .mt(px(2.))
@@ -701,12 +686,19 @@ fn tool_body_box(ix: usize, tool: &ToolItem, remote: bool, cx: &App) -> Div {
         .bg(style::code_background(cx))
         .border_1()
         .border_color(style::card_border(cx))
-        .child(tool_body(ix, tool, remote, cx))
+        .child(tool_body(ix, tool, remote, found, cx))
 }
 
 /// What an expanded tool shows: a command and its output, a file with line
 /// numbers, a search and its matches, or the input as fields.
-fn tool_body(ix: usize, tool: &ToolItem, remote: bool, cx: &App) -> AnyElement {
+/// `found`: the words of the search that opened the thread at it.
+fn tool_body(
+    ix: usize,
+    tool: &ToolItem,
+    remote: bool,
+    found: Option<&FoundWords>,
+    cx: &App,
+) -> AnyElement {
     let (label, quiet, faint, failed) = (
         style::label_text(cx),
         style::quiet_text(cx),
@@ -739,9 +731,9 @@ fn tool_body(ix: usize, tool: &ToolItem, remote: bool, cx: &App) -> AnyElement {
                 h_flex()
                     .items_start()
                     .child(mono_text(("dollar", ix), "$ ", faint, cx).flex_none())
-                    .child(mono_text(("cmd", ix), shown, label, cx).flex_1()),
+                    .child(mono_marked(("cmd", ix), shown, label, found, cx).flex_1()),
             );
-            if let Some(block) = output_block(ix, tool, &output, cx) {
+            if let Some(block) = output_block(ix, tool, &output, found, cx) {
                 has_output = true;
                 col = col.child(block);
             }
@@ -749,7 +741,7 @@ fn tool_body(ix: usize, tool: &ToolItem, remote: bool, cx: &App) -> AnyElement {
         Detail::File { lines, .. } => {
             if !lines.is_empty() {
                 has_output = true;
-                col = col.child(numbered(ix, &lines, cx));
+                col = col.child(numbered(ix, &lines, found, cx));
             }
         }
         Detail::Search {
@@ -765,7 +757,7 @@ fn tool_body(ix: usize, tool: &ToolItem, remote: bool, cx: &App) -> AnyElement {
                         d.child(mono_text(("scope", ix), format!("  in {scope}"), faint, cx))
                     }),
             );
-            if let Some(block) = output_block(ix, tool, &output, cx) {
+            if let Some(block) = output_block(ix, tool, &output, found, cx) {
                 has_output = true;
                 col = col.child(block);
             }
@@ -774,7 +766,7 @@ fn tool_body(ix: usize, tool: &ToolItem, remote: bool, cx: &App) -> AnyElement {
             if !fields.is_empty() {
                 col = col.child(fields_text(ix, &fields, cx));
             }
-            if let Some(block) = output_block(ix, tool, &output, cx) {
+            if let Some(block) = output_block(ix, tool, &output, found, cx) {
                 has_output = true;
                 col = col.child(block);
             }
@@ -836,33 +828,49 @@ fn tool_body(ix: usize, tool: &ToolItem, remote: bool, cx: &App) -> AnyElement {
 /// One run of output lines, in order. A failed tool's output is ordinary text
 /// except the lines that say what went wrong: in red the whole of it read as
 /// removed code and was the loudest thing in the window.
-fn output_block(ix: usize, tool: &ToolItem, text: &str, cx: &App) -> Option<Div> {
+/// The first line with the words a search `found` stands on its own, washed.
+fn output_block(
+    ix: usize,
+    tool: &ToolItem,
+    text: &str,
+    found: Option<&FoundWords>,
+    cx: &App,
+) -> Option<Div> {
     if text.is_empty() {
         return None;
     }
     let (quiet, failed) = (style::quiet_text(cx), style::failed_text(cx));
-    let mut runs: Vec<(Vec<&str>, bool)> = vec![];
-    for line in text.split('\n') {
+    let first = found.and_then(|f| f.first_line(text));
+    let mut runs: Vec<(Vec<&str>, bool, bool)> = vec![];
+    for (n, line) in text.split('\n').enumerate() {
         let is_error = tool.failed() && ToolPresentation::is_error_line(line);
+        let is_first = first == Some(n);
         match runs.last_mut() {
-            Some((lines, err)) if *err == is_error => lines.push(line),
-            _ => runs.push((vec![line], is_error)),
+            Some((lines, err, washed)) if *err == is_error && !*washed && !is_first => {
+                lines.push(line);
+            }
+            _ => runs.push((vec![line], is_error, is_first)),
         }
     }
     let mut block = v_flex().mt(px(8.));
-    for (i, (lines, err)) in runs.into_iter().enumerate() {
-        block = block.child(mono_text(
+    for (i, (lines, err, washed)) in runs.into_iter().enumerate() {
+        let words = mono_marked(
             ("output", ix * 100 + i),
             lines.join("\n"),
             if err { failed } else { quiet },
+            found,
             cx,
-        ));
+        );
+        block = match found.filter(|_| washed) {
+            Some(found) => block.child(found.wash_line(words)),
+            None => block.child(words),
+        };
     }
     Some(block)
 }
 
 /// `numbered`: file lines with their numbers right-aligned in a gutter.
-fn numbered(ix: usize, lines: &[NumberedLine], cx: &App) -> Div {
+fn numbered(ix: usize, lines: &[NumberedLine], found: Option<&FoundWords>, cx: &App) -> Div {
     let digits = lines
         .iter()
         .filter_map(|l| l.number)
@@ -872,31 +880,39 @@ fn numbered(ix: usize, lines: &[NumberedLine], cx: &App) -> Div {
         .max(3);
     let gutter = digits as f32 * DIGIT_WIDTH + 2.;
     let (faint, quiet) = (style::faint_text(cx), style::quiet_text(cx));
+    let first = found.and_then(|f| {
+        lines
+            .iter()
+            .position(|line| f.first_line(&line.text).is_some())
+    });
     let mut col = v_flex();
     for (i, line) in lines.iter().enumerate() {
         let number = line.number.map(|n| n.to_string()).unwrap_or_default();
-        col = col.child(
-            h_flex()
-                .items_start()
-                .gap(px(14.))
-                .child(
-                    mono_block(("linenum", ix * 10000 + i), cx)
-                        .flex_none()
-                        .w(px(gutter))
-                        .text_right()
-                        .text_color(faint)
-                        .child(number),
+        let line = h_flex()
+            .items_start()
+            .gap(px(14.))
+            .child(
+                mono_block(("linenum", ix * 10000 + i), cx)
+                    .flex_none()
+                    .w(px(gutter))
+                    .text_right()
+                    .text_color(faint)
+                    .child(number),
+            )
+            .child(
+                mono_marked(
+                    ("line", ix * 10000 + i),
+                    line.text.replace('\t', "    "),
+                    quiet,
+                    found,
+                    cx,
                 )
-                .child(
-                    mono_text(
-                        ("line", ix * 10000 + i),
-                        line.text.replace('\t', "    "),
-                        quiet,
-                        cx,
-                    )
-                    .flex_1(),
-                ),
-        );
+                .flex_1(),
+            );
+        col = match found.filter(|_| first == Some(i)) {
+            Some(found) => col.child(found.wash_line(line)),
+            None => col.child(line),
+        };
     }
     col
 }

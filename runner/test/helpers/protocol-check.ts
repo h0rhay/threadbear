@@ -8,7 +8,7 @@ type Obj = Record<string, any>;
 
 const TOOL_KINDS = ['command', 'read', 'edit', 'write', 'search', 'web', 'mcp', 'task', 'todo', 'image', 'other'];
 const STATUSES = ['idle', 'starting', 'running', 'waiting', 'error', 'stopped'];
-const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
 const PROVIDERS = ['claude', 'codex'];
 const ERROR_KINDS = ['usageLimit', 'contextWindow', 'auth'];
 const WINDOW_KINDS = ['five_hour', 'weekly', 'weekly_model', 'daily', 'monthly', 'allowance', 'other'];
@@ -188,11 +188,23 @@ export function checkSummary(t: Obj): string[] {
   if (t.quietlyArchived !== undefined && (!isIso(t.quietlyArchived?.at) || !isStr(t.quietlyArchived?.why) || t.archivedAt === undefined || Object.keys(t.quietlyArchived).some((k) => !['at', 'why'].includes(k)))) problems.push('quietlyArchived');
   if (t.archiveVerdict !== undefined && (!['worked', 'didntWork', 'notNeeded', 'didntNeedToSee', 'gladISaw', 'notSure'].includes(t.archiveVerdict as string) || t.archivedAt === undefined)) problems.push('archiveVerdict');
   if (t.poolId !== undefined && (!isStr(t.poolId) || !t.poolId)) problems.push('poolId');
+  if (t.keptPoolId !== undefined && (!isStr(t.keptPoolId) || !t.keptPoolId)) problems.push('keptPoolId');
   if (t.carryOnAtReset !== undefined && t.carryOnAtReset !== false) problems.push('carryOnAtReset');
   if (t.waitingForRoom !== undefined) {
     const w = t.waitingForRoom;
     const ok = w && typeof w === 'object' && isIso(w.until) && (w.accountId === undefined || isStr(w.accountId)) && Object.keys(w).every((k) => ['until', 'accountId'].includes(k));
     if (!ok) problems.push('waitingForRoom');
+  }
+  if (t.council !== undefined) {
+    const c = t.council;
+    const ok = c && typeof c === 'object' && ['alone', 'measuring', 'attacks', 'chair'].includes(c.stage) && isIso(c.startedAt) && (c.round === undefined || Number.isInteger(c.round)) && (c.finishing === undefined || c.finishing === true) && (c.canFinish === undefined || c.canFinish === true)
+      && Array.isArray(c.models) && c.models.every((m: { name?: unknown; status?: unknown; active?: unknown; out?: unknown }) => isStr(m.name) && isStr(m.status) && (m.active === undefined || m.active === true) && (m.out === undefined || m.out === true))
+      && Object.keys(c).every((k) => ['stage', 'startedAt', 'round', 'finishing', 'canFinish', 'models'].includes(k));
+    if (!ok) problems.push('council');
+  }
+  if (t.cloudStart !== undefined) {
+    const c = t.cloudStart;
+    if (!(c && ['setup', 'starting', 'github', 'codex', 'failed'].includes(c.step) && Object.keys(c).every((k) => ['step', 'message', 'repo', 'login', 'other', 'signIn'].includes(k)))) problems.push('cloudStart');
   }
   if (t.waitingForNetwork !== undefined) {
     const w = t.waitingForNetwork;
@@ -203,8 +215,12 @@ export function checkSummary(t: Obj): string[] {
   if (t.wakeWhen !== undefined) {
     const w = t.wakeWhen;
     const ok = w && typeof w === 'object' && isStr(w.said) && isStr(t.snoozedUntil) && (w.topic === undefined || isStr(w.topic)) && (w.pending === undefined || w.pending === true) &&
-      (w.agent === undefined || w.agent === true) && Object.keys(w).every((k) => ['said', 'topic', 'pending', 'agent'].includes(k));
+      (w.agent === undefined || w.agent === true) && (w.watched === undefined || w.watched === true) && (w.person === undefined || (isStr(w.person) && w.person.trim() !== '')) && Object.keys(w).every((k) => ['said', 'topic', 'person', 'watched', 'pending', 'agent'].includes(k));
     if (!ok) problems.push('wakeWhen');
+  }
+  if (t.keepWaiting !== undefined) {
+    const k = t.keepWaiting;
+    if (!(k && isStr(k.id) && k.id !== '' && isStr(k.from) && k.from.trim() !== '' && (k.app === undefined || isStr(k.app)) && t.snoozedUntil === undefined && t.archivedAt === undefined && Object.keys(k).every((x) => ['id', 'from', 'app'].includes(x)))) problems.push('keepWaiting');
   }
   if (t.waitingOn !== undefined) {
     const w = t.waitingOn;
@@ -307,8 +323,8 @@ export function checkSummary(t: Obj): string[] {
   }
   if (t.share !== undefined) {
     const s = t.share;
-    const ok = s && ['off', 'link'].includes(s.access) && isStr(s.slug) && isIso(s.updatedAt) &&
-      Object.keys(s).every((k) => ['access', 'slug', 'updatedAt'].includes(k));
+    const ok = s && ['off', 'link'].includes(s.access) && isStr(s.slug) && isIso(s.updatedAt) && typeof s.pictures === 'boolean' &&
+      Object.keys(s).every((k) => ['access', 'slug', 'updatedAt', 'pictures'].includes(k));
     if (!ok) problems.push('share');
   }
   if (t.looseEnds !== undefined) {
@@ -316,14 +332,15 @@ export function checkSummary(t: Obj): string[] {
     const ok = l && Number.isInteger(l.seq) && isIso(l.at) && Array.isArray(l.ends) &&
       l.ends.every((e: any) => ['unlanded', 'uncommitted', 'unpushed', 'unmerged', 'thread', 'running', 'scheduled'].includes(e.kind) && isStr(e.text) &&
         (e.threadId === undefined || isStr(e.threadId)) && (e.at === undefined || isIso(e.at)) &&
-        Object.keys(e).every((k) => ['kind', 'text', 'threadId', 'at'].includes(k))) &&
+        ['url', 'label', 'after'].every((k) => e[k] === undefined || isStr(e[k])) &&
+        Object.keys(e).every((k) => ['kind', 'text', 'threadId', 'at', 'url', 'label', 'after'].includes(k))) &&
       Object.keys(l).every((k) => ['seq', 'ends', 'at'].includes(k));
     if (!ok) problems.push('looseEnds');
   }
   const allowed = new Set([
     'id', 'title', 'cwd', 'accountId', 'provider', 'model', 'permissionMode', 'status', 'live', 'needsYou', 'createdAt', 'updatedAt',
-    'lastActivityAt', 'snoozedUntil', 'snoozedUntilRestart', 'snoozedUntilRelease', 'waitState', 'archivedAt', 'archivedBy', 'archiveVerdict', 'quietlyArchived', 'starredAt', 'preview', 'lastSeq', 'lastSeenSeq', 'nativeSessionId', 'contextTokens', 'costUsd',
-    'poolId', 'waitingForRoom', 'carryOnAtReset', 'waitingForNetwork', 'wakeWhen', 'waitingOn', 'awaitingAppRestart', 'awaitingRuns',
+    'lastActivityAt', 'turnStartedAt', 'snoozedUntil', 'snoozedUntilRestart', 'snoozedUntilRelease', 'waitState', 'archivedAt', 'archivedBy', 'archiveVerdict', 'quietlyArchived', 'starredAt', 'preview', 'lastSeq', 'lastSeenSeq', 'nativeSessionId', 'contextTokens', 'costUsd',
+    'poolId', 'keptPoolId', 'waitingForRoom', 'carryOnAtReset', 'waitingForNetwork', 'cloudStart', 'council', 'wakeWhen', 'keepWaiting', 'waitingOn', 'awaitingAppRestart', 'awaitingRuns', 'waitingForWork',
     'effort', 'modelInUse', 'effortInUse', 'contextWindow', 'panels', 'actions', 'hooks', 'patches', 'background', 'subagents', 'projects', 'worktree',
     'needs', 'asks', 'asksSeq', 'highlightsAt', 'panelRequest', 'share', 'startedBy', 'asked', 'keywords', 'looseEnds',
   ]);
@@ -364,7 +381,8 @@ function checkUsage(u: Obj): string[] {
     }
   }
   if (!isIso(u.readAt)) problems.push('usage.readAt');
-  if (u.source !== 'tokenStats' && u.source !== 'live') problems.push('usage.source');
+  if (u.source !== 'tokenStats' && u.source !== 'live' && u.source !== 'shared') problems.push('usage.source');
+  if (u.spendLimitUntil !== undefined && !isIso(u.spendLimitUntil)) problems.push('usage.spendLimitUntil');
   for (const k of ['stale', 'blocked']) if (u[k] !== undefined && typeof u[k] !== 'boolean') problems.push(`usage.${k}`);
   if (u.notice !== undefined && !isStr(u.notice)) problems.push('usage.notice');
   return problems;
@@ -417,7 +435,7 @@ export function checkPanel(p: Obj): string[] {
   if (p.kind === 'url' && !isStr(p.url)) problems.push('url (required for kind url)');
   for (const k of ['url', 'note', 'projectId', 'icon', 'iconFile', 'summary']) if (p[k] !== undefined && !isStr(p[k])) problems.push(k);
   if (p.badge !== undefined && !(Number.isInteger(p.badge) && p.badge > 0)) problems.push('badge');
-  if (p.convex !== undefined && !(isStr(p.convex?.deployment) && isStr(p.convex?.deploymentUrl) && Object.keys(p.convex).length === 2)) problems.push('convex');
+  if (p.convex !== undefined && !(isStr(p.convex?.deployment) && isStr(p.convex?.deploymentUrl) && Object.keys(p.convex).every((k) => ['deployment', 'deploymentUrl', 'team', 'project'].includes(k) && isStr(p.convex[k])))) problems.push('convex');
   const allowed = new Set(['id', 'title', 'kind', 'url', 'icon', 'iconFile', 'patch', 'projectId', 'note', 'badge', 'summary', 'convex', 'from']);
   for (const k of Object.keys(p)) if (!allowed.has(k)) problems.push(`unexpected field ${k}`);
   return problems;

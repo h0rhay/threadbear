@@ -167,7 +167,7 @@ test("while untrusted, settings Claude ignores from a repo don't come back as fl
   assert.deepEqual(claudeSettingsWithoutCommands(dir), {});
 });
 
-test('trust is per folder in the patch trust file, a worktree counts as its main checkout, and a pull asks again', () => {
+test('trust is per folder in the Threadbear file, a worktree counts as its main checkout, and a pull asks again', () => {
   const root = tmpDir();
   const main = path.join(root, 'app');
   fs.mkdirSync(main);
@@ -591,7 +591,7 @@ test('runner: an Ask thread holds back a repo that only allows tools, shows what
   assert.equal(h.adapter.last.opts.untrustedProjectSettings, undefined);
 });
 
-test("runner: settings that can't be checked say why in Patches, with nothing to trust", async () => {
+test("runner: settings that can't be checked say why in Setup and hooks, with nothing to trust", async () => {
   const root = tmpDir();
   const project = path.join(root, 'cloned');
   settingsIn(project, { hooks: { SessionStart: [{ hooks: [{ type: 'command', command: 'npx some-tool' }] }] } });
@@ -1345,7 +1345,7 @@ test('every change to what the look read makes the next look a fresh one, which 
       const link = path.join(home, 'code', 'parent-claude');
       fs.renameSync(link, `${link}.away`);
       fs.symlinkSync(path.join(home, 'nowhere'), link);
-      fs.rmSync(link);
+      fs.unlinkSync(link);
       fs.renameSync(`${link}.away`, link);
     },
     'HEAD moved': (dir) => git(dir, 'checkout', '-qb', 'other'),
@@ -1411,7 +1411,7 @@ test("a look ahead isn't kept when it can't vouch for later: something to ask ab
     fs.symlinkSync(home, path.join(dir, 'vendor', 'out'));
     notKept(dir, home, /isn't in git's listing/);
     // Ignored folders with no skill or link in them are fine.
-    fs.rmSync(path.join(dir, 'vendor', 'out'));
+    fs.unlinkSync(path.join(dir, 'vendor', 'out'));
     fs.mkdirSync(path.join(dir, 'vendor', 'pkg'));
     const ok = lookAhead(dir, home, BOTH);
     assert.ok(ok.ahead, ok.why ?? "");
@@ -1583,7 +1583,7 @@ test('a folder reached through a link looks afresh once the link leads elsewhere
   // Same names on the other side, but other folders.
   const other = path.join(home, 'other');
   fs.cpSync(path.join(home, 'code'), other, { recursive: true, verbatimSymlinks: true });
-  fs.rmSync(via);
+  fs.unlinkSync(via);
   fs.symlinkSync(other, via);
   assert.equal(lookAgain(linked, home, BOTH, ahead).reused, false);
   assert.ok(fs.existsSync(dir));
@@ -1697,7 +1697,7 @@ test('a non-git container folder with nested repos or many folders skips project
   assert.equal(claudeCommands(wtHolder, root)?.silent, true);
 
   // Runner starts Claude without project settings, emits no thread note, and
-  // shows no error card in Patches.
+  // shows no error card in Setup and hooks.
   const home = tmpDir();
   const h = makeHarness(home, {}, { panelsRoot: root, patchTrust: new PatchTrust({ file: path.join(home, 'patch-trust.json'), claudeHome: root }) });
   const { thread } = h.runner.create({ text: 'hi', accountId: 'claude-3', cwd: misc });

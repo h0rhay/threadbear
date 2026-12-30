@@ -10,15 +10,66 @@ backend. It opens them through its own runner and the backend ("Other
 runners' threads through the backend", below). Runners never talk to each
 other, and the app never connects to another Mac.
 
+### Personal cloud runner
+
+The [cloud runner](../cloud-runner.md) is one ordinary runner with a key of
+its own, on a machine the backend made and can wake. The backend's other-runners lists can include `wakeUntil` (UTC
+milliseconds). Until then the Mac can send work even if the runner has
+stopped reporting a heartbeat. Keep `lastSeenAt` as reported. An older
+client ignores the deadline and an older server omits it.
+
+An explicit create, message, reply to an approval or review, or button
+press from a user can start the machine. Agent sends and creates wait for a
+start. Reads, automatic runner selection and commands
+such as marking a thread seen are not requests for compute, but the backend shows
+that kind of `update` on the thread's rows until the runner has done it, and answers `done`
+for it ([Tidying while it's asleep](../cloud-runner.md#tidying-while-its-asleep)). An
+`update` only that runner can do (`snooze: { said }` or `keepWaiting`, from a user)
+is a request for compute. A pending command
+is the reason to wake. Check it again before starting, including who sent
+it, which runner owns the thread and whether the enrolled runner key is
+still live. A command the runner has taken follows the ordinary delivery
+rules. If the backend cannot reach the machine, it can fail a still pending
+command without leaving a second copy to run later.
+
+A cloud runner that's being moved ([moving it](../cloud-runner.md#moving-it)) is given
+no command until its first heartbeat from the new machine, on the same key. Its old
+machine is deleted before the new one is made, so no other can send one (API 200).
+
+Only the enrolled runner's heartbeat can return
+`cloudIdle: { machineId: string, seconds: number, changing?: true }`. Older runners ignore
+that field. `changing` (API 199) is set while the machine is changing
+release or being moved, or what it had taken as it last stopped is still being put back in its queue. A
+short `sync:pendingCommands` then doesn't mean nothing else is waiting. A matching Fly machine can exit once the entire runner has been
+idle for the interval. It must finish active turns, hooks, commands and
+background tasks, flush changes and check for pending work. Stop accepting
+commands before yielding to shutdown. A message committed after that check
+remains pending for the next boot. The backend checks the machine again
+while the command waits. Record machine transitions privately for usage
+estimates. Keep these times separate from heartbeat freshness. At startup
+and after shutdown, Convex reads recent Fly events for the enrolled
+machine. Count each complete interval between a start and stop or a stop
+and start once. A gap in this history is unknown. A delayed read covers a crash or a slow stop.
+The private usage query has no effect on power.
+
+For this machine the supervisor is Fly. A clean idle exit or an operator
+stop leaves it off. A crash can be retried up to three times in five
+minutes, including when the command is already taken. On restart the runner
+uses the conversation saved on disk. Never requeue a taken command just
+because the runner disappeared. It may have acted before the crash. An `update` that
+only tidies a thread is the exception: doing it again changes nothing, so it waits
+again as itself when the runner's first heartbeat with a new `startedAt` comes. With a
+backend of API 199 this runner sends the thread's `threads` and `threadIndex` rows after
+an `update` and before its `sync:finishCommand`, which then has `rowsSent: true`,
+or `false` if the backend left one of them out.
+
 - **The sidebar table.** With a backend of API 12, each runner keeps one
   `threadIndex` row per thread there: `threadId, title, cwd, accountId,
   provider, model?, status, needsYou, unread, preview, createdAt,
   lastActivityAt, snoozedUntil?, archivedAt?, startedBy?, asked?, keywords?,
-  permissionMode?, coordinatorProjectId?`
-  (`coordinatorProjectId` from API 102, an optional nonempty project id linking
-  the thread to its project home; ignored when malformed. It remains on the
-  relay summary when that thread opens.)
+  permissionMode?, turnStartedAt?`
   (`startedBy` from API 23, without its `threadId`; `asked` from API 32; `keywords` from API 74;
+  `turnStartedAt`, for a working row's timer, from API 170;
   `permissionMode` from API 88, which the backend cuts to 16 bytes for a
   runner key). Another Mac's composer shows a thread's `permissionMode` as
   it is, read-only (a mode can't be changed through the backend), and
@@ -52,10 +103,13 @@ other, and the app never connects to another Mac.
   `remoteThreads.updated`. Until then the list is what was last heard.
   With a backend of API 29 it watches two smaller things instead:
   `sync:otherRunnersList` (the runners, which heartbeats re-run) and
-  `sync:threadIndexSince` with, per runner, the newest `updatedMs` it has
-  heard (absent at first, for all of that runner's rows). Each answer moves
-  that on and it subscribes again, so a re-run reads only rows written since,
-  tombstones (`deleted`, kept a day) included. Watching again after a stop
+  `sync:threadIndexSince` with, per runner, an `updatedMs` to read from
+  (absent at first, for all of that runner's rows), then just past the
+  newest it heard. A row's time is when its write started, so one can land
+  after a later one: 10 seconds after hearing rows it reads once more, in a
+  query of its own, from before them (10 seconds before the newest after all
+  of them). So a re-run reads only rows written since, tombstones
+  (`deleted`, kept a day) included, and a change is two reads of its row. Watching again after a stop
   starts from all rows. The app sees the same `RemoteThreads` either way:
 
 ```ts
@@ -70,51 +124,18 @@ type RemoteThreads = {
 }
 type RemoteRunner = {
   id: string, name: string, icon?: string  // as RunnerInfo
-  online: boolean      // heard from in the last 3 minutes, or a box that
-                       // a message reaches (box, below)
+  online: boolean      // heard from in the last 3 minutes, or a personal
+                       // cloud runner within wakeUntil
+  wakeUntil?: number   // relay waits up to 100 s for work during a cold start
   lastSeenAt: string
   followProblem?: string
-  box?: { state: string, waiting?: true, unreachable?: true, unsure?: true,
-          service?: string, token?: "none" | "dead", login?: string } // one thread's box on a virtual
-                       // runner (Virtual runners), as its machine has it:
-                       // creating, starting, awake, saving, asleep, waking,
-                       // retiring, failed, destroying, gone (archived, its save kept)
-                       // or expired (it can't come back). Online in all but
-                       // destroying and expired, as a message starts or
-                       // wakes it. `waiting`: a message wants it woken but
-                       // its virtual runner has maxBoxes up, so it waits
-                       // (with the message) for one to sleep.
-                       // `unreachable`: it hasn't heartbeated for 5
-                       // minutes, but its provider still has it (show it
-                       // as not answering, not as gone). `unsure`: the
-                       // provider made more than one machine for it and
-                       // which holds its work isn't known yet; each message
-                       // tries the next (Box keys). An older runner
-                       // leaves them out. From API 94: `service`, its
-                       // virtual runner's id (`services` below), and
-                       // `needsToken` and `waitingForRoom` (with `waiting`)
-                       // among the states. `login` (an email) names the
-                       // Claude login its cloud token is for (even when
-                       // healthy, so the Mac resolves that login's models).
-                       // `token` says that login has no cloud token
-                       // ("none") or a refused one ("dead"): the thread
-                       // shows the token card until one is set.
-                       // A box's runner is never a machine to pick:
-                       // Runs on, Move to and Settings leave it out.
 }
-// From API 94 with the virtualRunners experiment on, and only on the
-// owner key's runner: the virtual runners (`boxes:runnerServices`), for
-// Runs on's entries after the machines. Left out otherwise. Switching the
-// experiment, or the backend reaching 94, takes effect in the watch at once:
-// they come (or go, with a remoteThreads.updated without them) then.
-type VirtualRunner = { id: string, name: string, provider: string }
-// RemoteThreads gains `services?: VirtualRunner[]`.
 // rpcUrl and tokenFile were the direct link between Macs (step 6 part 2),
 // taken out 13 Nov 2026. An app ignores them if an older runner sends them.
 type RemoteThread = { runnerId: string, threadId: string, title, cwd,
   accountId, poolId?: string, provider, model?, status: ThreadStatus, needsYou: boolean,
   unread: boolean, preview, createdAt, lastActivityAt, snoozedUntil?,
-  archivedAt?, coordinatorProjectId?: string,
+  archivedAt?,
   starredAt?, startedBy?, asked?, keywords?, permissionMode?, waitState?, moving?,
   modelInUse?, effort?, effortInUse? }
 ```
@@ -246,8 +267,18 @@ only way the app opens another runner's thread.
   used last. A path in this runner's own inbox (a picture the app has just
   sent to that runner, drawn in the bubble it keeps until the message shows)
   answers with that file. Any other path is `-32000`, `Files on another runner
-  are kept there for now.` Pictures in replies and pinned ones stay as they
-  were: only the phone and the website show them.
+  are kept there for now.` Pinned pictures stay as they were: only the phone
+  and the website show them.
+- **Pictures in replies.** A picture an agent shows in its reply
+  (`![chart](/a/chart.png)`) is drawn by the Mac app from what the owning
+  runner put up for the phone. The app asks `files.read` for
+  `threadbear-relay:<threadId>/<seq>/Reply <address as written>`, `seq` being
+  the reply's row there (its `itemId` is `relay-<seq>`), and the runner reads
+  `relay:replyPicture { key, threadId, seq, src }` → `{ url, mediaType }` or
+  null (owner only, pictures only). One in a reply under 5 minutes old is asked
+  about every 2 seconds for up to 20 while it goes up. One that isn't there is
+  `-32000` saying it didn't reach Convex; asking again later can find it. A
+  backend from before `replyPicture` has it fail the same way.
 - **Reads.** A thread is watched only while a client is subscribed to it,
   through `relay:remoteTail` (its newest 15 rows) and `relay:remoteThread`
   (its one row); a minute after the last subscriber goes, both stop. Older
@@ -263,7 +294,12 @@ only way the app opens another runner's thread.
   archive (an agent's `update_thread`): the command carries `by: "agent"`,
   which `relay:queueCommand` keeps only on an archive, and that runner
   records the archive as an agent's. From an older backend it's dropped and
-  the archive reads as Mike's, as before.
+  the archive reads as Mike's, as before. An archive or unarchive also
+  carries `why` (`update_thread`'s: which thread did it), kept by the
+  backend since 19 Dec 2026 for that runner's note; an older one drops it.
+  An unarchive with `verdict: "shouldHaveShown"` (Quiet inbox's "Should've
+  shown me") carries it to a backend of API 156 or later, which keeps it;
+  to an older one it goes without, and the thread just comes back.
 - `threads.send` (text, `answers` and pictures, below;
   the answer has `queued: true` when that runner hasn't taken it in the 20
   seconds; one marked `notOwner`, as the RPC gate marks a thread's own
@@ -273,7 +309,13 @@ only way the app opens another runner's thread.
   ceiling, held back as its sender is. An older backend would drop the
   mark, so the send is refused with "works once your Convex backend is
   updated"; a runner from before 9 Dec 2026 ignores it and takes the words
-  as his, as before),
+  as his, as before; one with `origin: "runner"`, a note from this
+  runner's own tools sent with the owner's key (a red CI watch, a
+  check-in), goes with `by: "runner"`, its `wakeReason`, `ceiling` and
+  `outside` and no `answers`, from backend API 138, and that runner sends it
+  on as its own note (`origin: "runner"`), not Mike's words; an older
+  backend refuses it the same way, and a runner from before 13 Dec 2026
+  takes it as his),
   `threads.interrupt`, `approvals.respond`, `secrets.answer` (sealed to the
   other runner's key from its row, as the phone seals it, so the value
   never reaches the backend in the clear), `threads.markSeen` (only when
@@ -286,7 +328,13 @@ only way the app opens another runner's thread.
   with the login, model and effort it applied as the command's `result`,
   which the answer's `{ thread }` and a `thread.updated` show; only the
   main Mac's commands, `from: "mac"`, can carry them; an older backend's
-  runner says it works once the backend is updated; a folder, pool or mode
+  runner says it works once the backend is updated; or, on its own,
+  `permissionMode` (`full`, `auto` or `ask`) from backend API 187, the
+  user's pick in the app, which finishes with `{ permissionMode }` and fails
+  if it isn't taken within 15 seconds. This
+  runner, the backend and that runner each refuse an agent's, and that
+  runner takes it only `from: "mac"` and refuses `full` while outside
+  content holds the thread back; a folder or pool
   change is `-32000`; a watched thread's `effort`, `effortInUse` and
   `modelInUse` come from its `threads` row, API 107+, and are carried on
   `thread.updated`, `remoteThreads.list` and `remoteThreads.updated`), `threads.hibernateWhen` (an
@@ -302,7 +350,14 @@ only way the app opens another runner's thread.
   whose thread is another runner's by the time it's taken.
   The runner watches it with `relay:commandState` (a get by id) until it's
   taken (sends, interrupts) or done (the rest), at most 20 seconds, and
-  answers with the command's `note` as a `-32000` if it failed.
+  answers with the command's `note` as a `-32000` if it failed. If Convex
+  never confirms the queueing (no answer in time, a connection lost partway,
+  a reply that says nothing), the command may be queued all the same: for a
+  send or a new thread, that `-32000` has `data: { mayHaveArrived: true }`,
+  and nothing queues it again.
+  The app treats such a send as one its own runner never answered: fine if
+  it has shown up in the thread, else back in the box with a warning that it
+  may still arrive.
   `threads.update` and `threads.markSeen` answer `{ thread }` as any runner
   does: the thread's row, with each change made from here on it until the
   row shows it or for a minute at most (without them a markSeen answered
@@ -339,14 +394,46 @@ only way the app opens another runner's thread.
   thread's id (API 136), and that runner records it as started by that
   thread (`startedBy: { kind: "thread", label: "Agent", threadId }`,
   `detached`), with its first message `notOwner`, so it isn't one the user
-  started. It's `detached` because that runner can't tell whether its result
-  reaches its starter, so it is never put away as a finished helper. The
+  started. It's `detached`, as its starter isn't on that runner. One
+  `create_thread` with `runner` started from the main Mac, whose replies
+  the main Mac passes back to its starter ("Reporting back"), also carries
+  `passedBack: true` (API 138; dropped by an older backend), kept as
+  `startedBy.passedBack`, and is put away as a finished helper (threads.md,
+  "A quiet inbox") while its starter isn't on its runner. A move drops it
+  (the main Mac stops passing back replies of one moved onto it). If the
+  starter itself moves off the main Mac, its replies stop being passed
+  back but the helper can still be put away: it's in the archive, not
+  lost. It's only ever
+  this runner's own word (`relay.create`'s own argument, never a caller's
+  `startedBy`), and never with `nested: false`, the user asking for a
+  thread of his own. Any other is never put away: that runner can't tell
+  whether its result reaches its starter. The
   brief's first line still names the thread, but only holds the message to
   the new thread's mode: the user pasting such a line is still the user. A
   backend from before API 136 would drop both and that runner take the
   thread as the user's own, so this runner refuses an agent's create through
   one; `by: "agent"` with no `starter` is refused by the backend and by that
-  runner. A runner from before API 136 ignores both until it updates. `remoteThreads.logins { runnerId }` gives that runner's
+  runner. A runner from before API 136 ignores both until it updates.
+  A follow-up started in a new thread (`threads.carryOn`, or
+  `phone:carryOn` from the phone and the website) is a `create` naming the
+  source thread (the command's `threadId`, so it goes to the runner that has
+  it and fails `THREAD_ELSEWHERE` once it has moved) with `text: ""` and
+  `carryOn: { threadId, index, text }`, `text` being the row's (backend API
+  166; `convex/relay.ts` and `phone:carryOn` keep only a thread id of at
+  most 64 characters, a non-negative integer index and text of at most 2,000
+  characters, with nothing else a create can carry). That runner runs it
+  through its own `threads.carryOn`, which checks the row and picks the
+  folder, login and the rest from the source thread, so the command carries
+  none of them. A repeat for the same row answers with the thread already
+  made. A thread still on a runner that's handing over is refused (busy,
+  "This thread is moving to the updated runner. Try again in a moment.")
+  until it has moved. An agent's mark (`by: "agent"`) is kept, so that
+  runner refuses it. The row's text sits inside `carryOn` and the top-level text
+  is empty so that a runner from before 166, which doesn't know `carryOn`,
+  refuses the create ("nothing to send") rather than starting a plain thread
+  from the row in its default folder. The main Mac sends one only to a
+  backend of 166 or later.
+  `remoteThreads.logins { runnerId }` gives that runner's
   logins for the pickers, from the backend's `accounts` rows (no pools;
   `defaults.cwd` is the folder of its newest thread). Since API 101 it also
   gives `usagePools?: Pool[]`, that runner's effective pools from its
@@ -411,33 +498,9 @@ another runner's accounts or shared pools.
   methods on the allow-list (`convex/relay.ts` `CALLS`, checked again by
   the runner) can be called, and none that answers with file contents or
   tool output.
-- **A runner's screen** (experiment runnerScreens, backend API 132). Two
-  `call`s, both the owner key's alone (`relay:queueCommand` adds
-  `from: "mac"`, which that runner checks again, and it refuses one queued
-  over 5 minutes ago):
-  - `screen.set` `{ on: boolean }` (nothing else is kept) answers
-    `{ screen: RunnerScreen }`, that runner's state once the switch is
-    saved (`starting` while it sets up). One queued before the newest it
-    has applied (by `createdAt`, kept in its `screen/state.json`) changes
-    nothing and answers how it is.
-  - `screen.token` `{ key }`, `key` this runner's public sealing key (a
-    raw X25519 key in base64, 44 characters, checked by shape and length;
-    nothing else is kept), answers `{ box, host, port }`: the screen's
-    password sealed to that key (`sealBytes`, info `threadbear screen v1
-    <that runner's id>`) in base64, and where the screen is. The password
-    is never in the clear in an answer, a log line or an error. Refused
-    unless that runner's screen is `on`. The main Mac uses the answer only
-    when its host and port are the ones that runner's heartbeat gave, and
-    that host is a peer on its own tailnet.
-  Each runner's heartbeat carries its screen's state (`sync:heartbeat`'s
-  `screen`, from API 132): the main Mac's `runners.list` reads it from the
-  backend's runners row.
-- `threads.delete` (backend API 119), for a virtual runner's thread only (its box is gone once
-  it's archived, so the backend deletes its save, any kept box and its
-  rows).
 - **Everything else** about another runner's thread (editing a message,
   highlights, patches and panels, reviews, explain, a sub-agent, ticking an
-  ask, changing its folder, pool or mode) is `-32000` saying to do it on
+  ask, changing its folder or pool, putting it on Plan first, deleting it) is `-32000` saying to do it on
   that Mac.
 
 ## Asking another runner
@@ -546,8 +609,8 @@ runner that's this one is the usual create.
   your report in your reply.]`, and the main Mac's runner keeps it in
   `far-reports.json` with its starter (a thread already there keeps its
   first starter) and a ceiling, `by`: the starter's saved mode as it asked
-  (read before the request goes), or the mode the thread was started with
-  if that's more. Taken on
+  (read before the request goes), or Ask if it was in a Sprite of its own.
+  Taken on
   this Mac, never from the backend or the other runner. A reply that
   arrives after Mike raised the starter above `by` isn't passed to its
   agent: the starter gets a `system.note` and goes to Needs you, with no
@@ -557,8 +620,11 @@ runner that's this one is the usual create.
   (`relay:remoteThread`) and newest 100 message rows
   (`relay:remoteMessages`) straight from the backend: the sidebar's list
   is only watched while an app is connected, and the relay knows a thread
-  only once that list has it. A thread quiet for half an hour is read
-  every five minutes. The turns (rows' `turn`) after the last one passed
+  only once that list has it. A thread quiet for half an hour is looked at
+  every five minutes, its row only: its message rows are read again once
+  the row's `lastActivityAt` moves, or once a quarter as long again as
+  it has been quiet has passed (six hours at most), as a reply can reach
+  the backend after its row. The turns (rows' `turn`) after the last one passed
   on, in order, each go to the starter, the newest only once it isn't
   running and a second look finds the same reply (the row can say the
   turn ended before its last reply reaches the backend). If one of the
@@ -606,6 +672,8 @@ nothing about it is decided in Convex.
 type ThreadShare = {
   access: "off" | "link"
   slug: string          // the link is <website>/s/<slug>: 16 random bytes, base64url
+  pictures: boolean     // false: shared without its pictures. Absent from an older runner,
+                        // which can't leave them out
   updatedAt: string
 }
 ```
@@ -636,6 +704,21 @@ type ThreadShare = {
   once the 7 Nov limits migration is done; a run that stops goes on from
   where it got to). A reply, icon or held picture on the same file moves
   to the copy with it.
+- `pictures: false` (backend API 191) shares the thread without its pictures.
+  The runner sends none up and drops any that had gone, and the backend goes
+  by the row: from when it says so, `share:view` gives none, the link's card
+  has none and `/share/image` answers none, whether or not the files have
+  gone yet, for Mike's token too. The page says "Private picture" where a
+  reply had one and under a message that came with some; one a tool handed
+  back isn't mentioned. What's written still shows: file names in tool lines,
+  a picture's path and alt text (they're in the message's text), and anything
+  said about it, and a picture written as a web address is still a link to
+  it. It stays through stopping, sharing again and a new link. A
+  runner that says nothing of `pictures` (a release from before, or an older
+  one the thread moved to) can't turn it back on: the backend keeps the row's
+  `false`. The apps show the switch only for a thread whose `share` has
+  `pictures`, as such a runner would ignore it, and `phone:share` and the
+  relay refuse it.
 - As the page is public and a path is only what the agent wrote, a file
   goes up only if it's really a PNG, JPEG, GIF or WebP by its bytes (the
   type sent is the one its bytes say, not its name's), isn't itself a
@@ -654,5 +737,5 @@ type ThreadShare = {
   is told as `THREADBEAR_MEDIA_DIR` (`mkdir -p` it first; it may not be
   there yet), and writes that path in its Markdown.
 - The thread's row on the mirror has `share: { access, slug }` (backend
-  API 8). An older backend gets the row without it, and gets it once a
+  API 8), and `pictures` from API 191. An older backend gets the row without it, and gets it once a
   heartbeat says it's new enough.

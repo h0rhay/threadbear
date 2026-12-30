@@ -1,12 +1,20 @@
 import SwiftUI
 import ThreadbearKit
 
+/// The height a thread and its message box share, which shrinks as the
+/// keyboard comes up. An object the box alone reads, so the thread isn't drawn
+/// again each time it changes.
+@MainActor @Observable final class ComposerRoom {
+    var height: CGFloat?
+}
+
 /// The text box at the bottom of a thread: type or dictate, add or paste
 /// photos, then send. The mic is the new thread sheet's (Mike wanted it on
 /// replies too, 7 Nov), beside Send so a thumb finds both.
 struct Composer: View {
     @Environment(AppModel.self) private var model
-    @Binding var text: String
+    /// What's in it, which outlives it.
+    @Bindable var draft: MessageDraft<PickedPhoto>
     var placeholder: String
     /// The thread's patch link buttons, in a row over the box as the Mac
     /// has its chips over its composer.
@@ -25,28 +33,57 @@ struct Composer: View {
     var running = false
     var stopping = false
     var onStop: (() -> Void)? = nil
+    /// The council running in the thread: its bears stand on the box, and its
+    /// stages and buttons go in a strip at the top of it.
+    var council: PhoneCouncil? = nil
+    /// Finish now or Stop on it; false when it couldn't go.
+    var onCouncil: (PhoneCouncil.Press) async -> Bool = { _ in false }
+    /// How much of the screen there is for the thread and this box.
+    var room: ComposerRoom? = nil
     /// Returns whether it went, so a failed send keeps the text.
     var onSend: (String, [PickedPhoto]) async -> Bool
-    @State private var photos: [PickedPhoto] = []
-    @State private var adding = 0
-    @State private var cursor = TextCursor()
-    @State private var sending = false
     @State private var dictation = Dictation()
+    /// The box's height under a council's bears.
+    @State private var boxHeight: CGFloat = 0
 
     /// Each photo a chip in the words where it was put in, as on the Mac.
-    private var words: PhotoWords { PhotoWords(text: $text, photos: $photos, adding: $adding, cursor: cursor) }
+    private var words: PhotoWords { PhotoWords(text: $draft.text, photos: $draft.photos, adding: $draft.adding, cursor: draft.cursor) }
+    private var text: String { draft.text }
+    private var photos: [PickedPhoto] { draft.photos }
+    private var adding: Int { draft.adding }
+    private var sending: Bool { draft.sending }
 
     private var showsModelChip: Bool {
         guard let modelContext else { return false }
         return canChangeModel || modelContext.effectiveModel != nil
     }
 
+    /// The bears leave for as long as they'd take the last of the thread off
+    /// the screen: the keyboard up on a small phone, or many lines typed.
+    private var fitsBears: Bool {
+        guard let height = room?.height else { return true }
+        return height - boxHeight >= 200
+    }
+
+    /// The command being typed, for the palette. A council's strip makes way
+    /// for it, as with the keyboard up both would push the box off the screen.
+    private var command: String? {
+        guard threadId != nil, model.canUseSlashCommands, !hearing else { return nil }
+        return SlashPalette.query(in: text)
+    }
+
+    /// The council's strip is the top of the box.
+    private var isTable: Bool { council != nil && command == nil }
+
     var body: some View {
         VStack(spacing: 7) {
+            if let council {
+                CouncilBarView(council: council, showsBears: fitsBears, showsStrip: command == nil, send: onCouncil)
+            }
             // Over the box while what's typed is a command being typed.
-            if let threadId, model.canUseSlashCommands, !hearing, let query = SlashPalette.query(in: text) {
+            if let threadId, let query = command {
                 SlashPaletteList(threadId: threadId, provider: provider, query: query) { command in
-                    text = SlashPalette.fill(command, forArguments: !(command.argumentHint ?? "").trimmingCharacters(in: .whitespaces).isEmpty)
+                    draft.text = SlashPalette.fill(command, forArguments: !(command.argumentHint ?? "").trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
             if showsModelChip || !links.isEmpty {
@@ -74,16 +111,17 @@ struct Composer: View {
             DictationNotes(dictation: dictation)
                 .frame(maxWidth: .infinity, alignment: .leading)
             // What's typed (or Apple's dictation typing as it goes) stays in
-            // sight above the bar.
+            // sight above the drawer.
             if hearing, !text.isEmpty { field.disabled(sending) }
-            HStack(alignment: .bottom, spacing: 8) {
-                // While it's hearing, the whole box is the waveform and its
-                // stop, as squeezed beside the text it was too cramped to read
-                // (Mike, 7 Nov).
-                Group {
-                    if hearing {
-                        ComposerListeningBar(dictation: dictation)
-                    } else {
+            // While it's hearing, the whole bottom is the dictation drawer,
+            // Send and all: squeezed beside the text the bar was too cramped to
+            // read (Mike, 7 Nov), and its stop too small (18 Dec).
+            if hearing {
+                DictationDrawer(dictation: dictation)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else {
+                HStack(alignment: .bottom, spacing: 8) {
+                    Group {
                         if model.canSendPhotos {
                             PhotoMenu(words: words) {
                                 Image(systemName: "plus.circle")
@@ -96,52 +134,63 @@ struct Composer: View {
                             .accessibilityLabel(model.canSendVideos ? "Add a photo or video" : "Add a photo")
                         }
                         field
-                        // Grey like Add a photo, as only Send has the accent; red while listening.
-                        DictateButton(text: $text, dictation: dictation, idleTint: .secondary) {
+                        // Grey like Add a photo, as only Send has the accent.
+                        DictateButton(text: $draft.text, dictation: dictation, idleTint: .secondary) {
                             Image(systemName: "mic")
                                 .font(.system(size: 22))
                                 .frame(width: 30, height: 30)
                         }
                         .frame(minHeight: 30)
-                        .accessibilityLabel(dictation.isListening ? "Stop dictating" : "Dictate")
+                        .accessibilityLabel("Dictate")
                     }
-                }
-                // Nothing more in while it goes: the box empties when it lands,
-                // taking anything added meanwhile with it (Mike, 7 Nov).
-                .disabled(sending)
-                if let onStop, running, words.message.isEmpty, photos.isEmpty, adding == 0, !sending, !hearing {
-                    Button(action: onStop) {
-                        if stopping {
-                            ProgressView().frame(width: 30, height: 30)
-                        } else {
-                            Image(systemName: "stop.circle.fill")
-                                .font(.system(size: 30))
+                    // Nothing more in while it goes: the box empties when it lands,
+                    // taking anything added meanwhile with it (Mike, 7 Nov).
+                    .disabled(sending)
+                    if let onStop, running, words.message.isEmpty, photos.isEmpty, adding == 0, !sending, !hearing {
+                        Button(action: onStop) {
+                            if stopping {
+                                ProgressView().frame(width: 30, height: 30)
+                            } else {
+                                Image(systemName: "stop.circle.fill")
+                                    .font(.system(size: 30))
+                            }
                         }
-                    }
-                    // Once is enough: it's on its way until the turn stops.
-                    .disabled(stopping)
-                    .accessibilityLabel(stopping ? "Stopping" : "Stop")
-                } else {
-                    Button(action: send) {
-                        // Spinning until the backend has it: a photo can take a while
-                        // to go up on mobile data, and words alone wait on the server.
-                        if sending {
-                            ProgressView().frame(width: 30, height: 30)
-                        } else {
-                            Image(systemName: "arrow.up.circle.fill")
-                                .font(.system(size: 30))
+                        // Once is enough: it's on its way until the turn stops.
+                        .disabled(stopping)
+                        .accessibilityLabel(stopping ? "Stopping" : "Stop")
+                    } else {
+                        Button(action: send) {
+                            // Spinning until the backend has it: a photo can take a while
+                            // to go up on mobile data, and words alone wait on the server.
+                            if sending {
+                                ProgressView().frame(width: 30, height: 30)
+                            } else {
+                                Image(systemName: "arrow.up.circle.fill")
+                                    .font(.system(size: 30))
+                            }
                         }
+                        // Not with a photo still on its way, which would be left behind.
+                        // Nor with Whisper still to type out what was said.
+                        .disabled((words.message.isEmpty && photos.isEmpty) || sending || adding > 0 || dictation.holdsWords)
+                        .accessibilityLabel("Send")
                     }
-                    // Not with a photo still on its way, which would be left behind.
-                    // Nor with Whisper still to type out what was said.
-                    .disabled((words.message.isEmpty && photos.isEmpty) || sending || adding > 0 || dictation.holdsWords)
-                    .accessibilityLabel("Send")
                 }
             }
         }
+        .animation(.snappy(duration: 0.25), value: hearing)
         .padding(.horizontal)
-        .padding(.vertical, 8)
-        .background(.bar)
+        .padding(.top, isTable ? 0 : 8)
+        .padding(.bottom, 8)
+        .background(isTable ? AnyShapeStyle(.clear) : AnyShapeStyle(.bar))
+        .backgroundPreferenceValue(CouncilTable.self) { strip in
+            if let strip {
+                GeometryReader { box in
+                    let top = box[strip].minY
+                    CouncilTableBackground(top: top)
+                        .onChange(of: box.size.height - top, initial: true) { boxHeight = $1 }
+                }
+            }
+        }
         .onAppear { Dictation.prepare() }
         .onDisappear { dictation.close() }
         #if DEBUG
@@ -155,31 +204,31 @@ struct Composer: View {
             if args.contains("-ThreadbearTypedOut") {
                 dictation.fakeTypingOut()
                 try? await Task.sleep(for: .seconds(1.5))
-                text = "Can you also make the date picker work on the small phones, and check it in landscape while you are there"
+                draft.text = "Can you also make the date picker work on the small phones, and check it in landscape while you are there"
                 dictation.fakeTypedOut()
             }
             // Apple's dictation: words typing in above the bar as he talks, then stop.
             if args.contains("-ThreadbearHeardLive") {
                 dictation.fakeListening()
-                text = "Can you also make"
+                draft.text = "Can you also make"
                 try? await Task.sleep(for: .seconds(0.6))
-                text = "Can you also make the date picker work on the small phones, and check it in landscape while you are there"
+                draft.text = "Can you also make the date picker work on the small phones, and check it in landscape while you are there"
                 try? await Task.sleep(for: .seconds(0.6))
                 dictation.fakeStopped()
             }
         }
         #endif
         .task {
-            if photos.isEmpty, let load = model.loadSamplePhoto { words.add([load], model: model) }
+            if photos.isEmpty, adding == 0, let load = model.loadSamplePhoto { words.add([load], model: model) }
         }
     }
 
     private var hearing: Bool { dictation.isListening || dictation.isTranscribing }
 
     private var field: some View {
-        PastableTextField(text: $text, placeholder: placeholder, lines: 1...6,
+        PastableTextField(text: $draft.text, placeholder: placeholder, lines: 1...6,
                           onPasteImages: model.canSendPhotos ? { words.addPasted($0, model: model) } : nil,
-                          photos: $photos, cursor: cursor, threadReference: { model.threadReference(pasted: $0) })
+                          photos: $draft.photos, cursor: draft.cursor, threadReference: { model.threadReference(pasted: $0) })
             .padding(.horizontal, 14)
             .padding(.vertical, 9)
             .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
@@ -190,14 +239,7 @@ struct Composer: View {
         guard !message.isEmpty || !photos.isEmpty else { return }
         // Apple's dictation still listening would type into the emptied box.
         dictation.stop()
-        sending = true
-        Task {
-            if await onSend(message, photos) {
-                text = ""
-                photos = []
-            }
-            sending = false
-        }
+        Task { await draft.send { await onSend(message, photos) } }
     }
 }
 
@@ -237,72 +279,5 @@ struct LinkChipButtons: View {
                 .accessibilityHint("Opens \(page.host() ?? "the page") in the browser")
             }
         }
-    }
-}
-
-/// The reply box while dictating: the waveform across the box, the time so
-/// far and a stop, or Whisper typing it out once stopped.
-private struct ComposerListeningBar: View {
-    let dictation: Dictation
-
-    var body: some View {
-        // Not a disabled button while typing out: that dims it past reading.
-        if dictation.isTranscribing {
-            HStack(spacing: 12) {
-                ProgressView()
-                Text("Typing it out").foregroundStyle(.secondary)
-                Spacer()
-            }
-            .modifier(BarShape())
-            .accessibilityElement(children: .combine)
-        } else {
-            Button { dictation.finish() } label: {
-                HStack(spacing: 12) {
-                    TimelineView(.periodic(from: .now, by: 1.0 / 15)) { context in
-                        HStack(spacing: 12) {
-                            Waveform(levels: dictation.level.shown)
-                            Text(elapsed(at: context.date)).monospacedDigit()
-                        }
-                    }
-                    Image(systemName: "stop.circle.fill").font(.system(size: 26))
-                }
-                .foregroundStyle(.red)
-                .modifier(BarShape())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Stop dictating")
-        }
-    }
-
-    private func elapsed(at now: Date) -> String {
-        let seconds = Int(now.timeIntervalSince(dictation.startedAt ?? now))
-        return String(format: "%d:%02d", seconds / 60, seconds % 60)
-    }
-}
-
-/// The bar's box, the same size and shape as the text box it stands in for.
-private struct BarShape: ViewModifier {
-    func body(content: Content) -> some View {
-        content
-            .padding(.leading, 14)
-            .padding(.trailing, 6)
-            .frame(minHeight: 40)
-            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-    }
-}
-
-/// The mic's last moments as bars spread across the width they're given.
-private struct Waveform: View {
-    let levels: [Float]
-
-    var body: some View {
-        HStack(alignment: .center, spacing: 0) {
-            ForEach(Array(levels.enumerated()), id: \.offset) { index, value in
-                if index > 0 { Spacer(minLength: 2) }
-                Capsule().frame(width: 3, height: 3 + CGFloat(value) * 20)
-            }
-        }
-        .frame(maxWidth: .infinity, minHeight: 24)
-        .animation(.linear(duration: 1.0 / 15), value: levels)
     }
 }

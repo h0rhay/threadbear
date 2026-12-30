@@ -3,6 +3,27 @@ import Testing
 @testable import ThreadbearKit
 
 @Suite struct NewThreadChoicesTests {
+    @Test func startSurvivesRelaunchBeforeAndAfterAcknowledgement() throws {
+        var start = TextStart(message: "Idea", runnerId: "m5", settings: .init(model: "chosen"))
+        #expect(start.delivery == .local)
+        let first = start.beginSubmission()
+        let key = try #require(first)
+        let saved = try JSONEncoder().encode(start)
+        var retry = try JSONDecoder().decode(TextStart.self, from: saved)
+        let repeated = retry.beginSubmission()
+        #expect(repeated == key)
+        #expect(retry.runnerId == "m5")
+        #expect(retry.settings.model == "chosen")
+        retry.accept("cmd")
+        var accepted = try JSONDecoder().decode(TextStart.self, from: JSONEncoder().encode(retry))
+        let afterReceipt = accepted.beginSubmission()
+        #expect(afterReceipt == nil)
+        #expect(accepted.delivery == .accepted("cmd"))
+        accepted.fail("No such folder")
+        let afterFailure = accepted.beginSubmission()
+        #expect(afterFailure == nil)
+    }
+
     @Test func accountsDecodeWithAndWithoutModels() throws {
         let json = #"""
         [{"id":"claude-3","provider":"claude","title":"three@example.com","usage":{"windows":[],"readAt":"x","source":"live"},
@@ -109,7 +130,7 @@ import Testing
                 return Data(#"{"models":["opencode:google/gemini-4-neon"],"rev":1}"#.utf8)
             }
             func action(_ name: String, _ args: [String: JSONValue]) async throws -> Data { Data("null".utf8) }
-            func connectionStates() -> AsyncStream<Bool> { AsyncStream { $0.finish() } }
+            func connectionStates() -> AsyncStream<Bool> { AsyncStream { $0.yield(true) } }
         }
 
         let transport = StarredTransport(payloads: [
@@ -155,7 +176,7 @@ import Testing
                 return Data(#"{"accent":"honey","revs":{"accent":2}}"#.utf8)
             }
             func action(_ name: String, _ args: [String: JSONValue]) async throws -> Data { Data("null".utf8) }
-            func connectionStates() -> AsyncStream<Bool> { AsyncStream { $0.finish() } }
+            func connectionStates() -> AsyncStream<Bool> { AsyncStream { $0.yield(true) } }
         }
 
         let transport = PrefsTransport(payloads: [

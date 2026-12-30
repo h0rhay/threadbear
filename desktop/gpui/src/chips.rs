@@ -235,12 +235,16 @@ pub(crate) fn thread_card(
 
 /// What a chip in the bubble stands for.
 #[derive(Clone)]
-enum ChipKind {
+pub(crate) enum ChipKind {
     /// The message's picture at this index.
     Picture(usize),
     Card {
         title: String,
         url: String,
+    },
+    Task {
+        title: String,
+        id: String,
     },
     Thread {
         title: String,
@@ -251,14 +255,22 @@ enum ChipKind {
         name: String,
         path: String,
     },
+    /// A GitHub pull request, its link's words and its page.
+    Pr {
+        title: String,
+        url: String,
+    },
 }
 
 impl ChipKind {
     fn label(&self) -> String {
         match self {
             ChipKind::Picture(index) => format!("Picture {}", index + 1),
-            ChipKind::Card { title, .. } | ChipKind::Thread { title, .. } => title.clone(),
+            ChipKind::Task { title, .. }
+            | ChipKind::Card { title, .. }
+            | ChipKind::Thread { title, .. } => title.clone(),
             ChipKind::File { name, .. } => name.clone(),
+            ChipKind::Pr { title, url } => found::pr_chip_label(title, url),
         }
     }
 
@@ -268,8 +280,10 @@ impl ChipKind {
         match self {
             ChipKind::Picture(_) => "photo",
             ChipKind::Card { .. } => "square.text.square",
+            ChipKind::Task { .. } => "checklist",
             ChipKind::Thread { .. } => "bubble.left",
             ChipKind::File { name, .. } => crate::composer_inline::file_symbol(name),
+            ChipKind::Pr { .. } => "arrow.triangle.pull",
         }
     }
 
@@ -279,8 +293,10 @@ impl ChipKind {
         let kind = match self {
             ChipKind::Picture(_) => "picture",
             ChipKind::Card { .. } => "card",
+            ChipKind::Task { .. } => "task",
             ChipKind::Thread { .. } => "thread",
             ChipKind::File { .. } => "file",
+            ChipKind::Pr { .. } => "pr",
         };
         format!("{kind}: {}", self.label())
     }
@@ -298,9 +314,17 @@ fn chip_kind(mention: &Mention) -> ChipKind {
             title: mention.title.clone(),
             id: id.to_owned(),
         },
+        (MentionKind::Task, _) => ChipKind::Task {
+            title: mention.title.clone(),
+            id: mention.url.trim_start_matches("task:").to_owned(),
+        },
         (MentionKind::File, _) => ChipKind::File {
             name: mention.title.clone(),
             path: mention.url.clone(),
+        },
+        (MentionKind::Pr, _) => ChipKind::Pr {
+            title: mention.title.clone(),
+            url: mention.url.clone(),
         },
         _ => ChipKind::Card {
             title: mention.title.clone(),
@@ -345,6 +369,12 @@ fn text_width(text: &str, font_size: f32, window: &Window) -> Pixels {
 /// A chip's width: its picture and gap, its label (a card's cut short), the
 /// room after it, and its edges.
 fn chip_width(kind: &ChipKind, window: &Window) -> Pixels {
+    if let ChipKind::Pr { title, url } = kind {
+        let measure = |text: &str, size: f32| text_width(text, size, window);
+        if let Some(width) = crate::pr_pills::PrPill::width(title, url, measure) {
+            return width;
+        }
+    }
     let mut label = text_width(&kind.label(), CHIP_LABEL, window).ceil();
     if !matches!(kind, ChipKind::Picture(_)) {
         label = label.min(px(CARD_LABEL_MAX));
@@ -450,6 +480,68 @@ fn drawn_width(tokens: &[Token], window: &Window) -> Pixels {
     width + measure(&mut run, true)
 }
 
+/// A chip's face (PictureChip.draw, CardChip.draw): a small rounded tag
+/// with its symbol and its label, or a PR's pill (pr_pills.rs). Mike's
+/// bubble's, and a done card's rows' (`row_words`).
+fn chip_face(key: &SharedString, kind: &ChipKind, retina: bool, cx: &App) -> Stateful<Div> {
+    if let ChipKind::Pr { title, url } = kind {
+        if let Some(pill) = crate::pr_pills::PrPill::chip(title, url, cx) {
+            return pill.pressable(key.clone(), cx);
+        }
+    }
+    let (fill, secondary) = (style::chip_fill(cx), style::secondary_label(cx));
+    // Its half-point edge (NSColor.separatorColor): a pixel on a Retina
+    // screen; on a 1x one AppKit's comes out at half strength, so this
+    // does too.
+    let edge = if retina {
+        style::hairline(cx)
+    } else {
+        style::hairline(cx).opacity(0.5)
+    };
+    let label = div()
+        .text_size(px(CHIP_LABEL))
+        .line_height(px(16.))
+        .text_color(secondary)
+        .whitespace_nowrap()
+        .when(!matches!(kind, ChipKind::Picture(_)), |d| {
+            d.max_w(px(CARD_LABEL_MAX)).truncate()
+        })
+        .child(kind.label());
+    // SF's symbols fill the 14-point box; Lucide's draw a little inside theirs.
+    let symbol = div()
+        .size(px(CHIP_ICON))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            crate::icons::symbol(kind.symbol())
+                .size(px(13.))
+                .text_color(secondary),
+        );
+    div()
+        .id(ElementId::Name(key.clone()))
+        .relative()
+        .flex_none()
+        .h(px(size::CHIP_HEIGHT))
+        .pl(px(CHIP_INSET))
+        .pr(px(CHIP_TRAILING))
+        .flex()
+        .items_center()
+        .gap(px(CHIP_GAP))
+        .rounded(px(CHIP_RADIUS))
+        .bg(fill)
+        .border(gpui_kit::px(0.5))
+        .border_color(edge)
+        .cursor_pointer()
+        .child(symbol)
+        .child(label)
+        .when(matches!(kind, ChipKind::File { .. }), |d| {
+            d.child(crate::composer_inline::file_dot(cx))
+        })
+        // Not the start of a selection in the words round it.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
 impl ThreadPane {
     /// The bubble's words with its chips among them, laid out line by line,
     /// and how wide its widest line is; None for a message with no chips,
@@ -491,7 +583,10 @@ impl ThreadPane {
                 }
                 *runs += 1;
                 let id = ("user-chip-text", ix * 100_000 + n * 100 + *runs);
-                line.child(div().flex_none().child(this.bubble_words(
+                // A word wider than the entire bubble already has a line to itself.
+                // Give selectable text the bubble limit so GPUI wraps it without
+                // splitting a link or a grapheme across separate text elements.
+                line.child(div().flex_none().max_w(max).child(this.bubble_words(
                     id,
                     std::mem::take(words),
                     row_id,
@@ -539,60 +634,14 @@ impl ThreadPane {
         retina: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (fill, secondary) = (style::chip_fill(cx), style::secondary_label(cx));
-        // Its half-point edge (NSColor.separatorColor): a pixel on a Retina
-        // screen; on a 1x one AppKit's comes out at half strength, so this
-        // does too.
-        let edge = if retina {
-            style::hairline(cx)
-        } else {
-            style::hairline(cx).opacity(0.5)
-        };
         let key = SharedString::from(format!("bubble-chip-{ix}-{line}-{at}-{}", kind.label()));
-        let label = div()
-            .text_size(px(CHIP_LABEL))
-            .line_height(px(16.))
-            .text_color(secondary)
-            .whitespace_nowrap()
-            .when(!matches!(kind, ChipKind::Picture(_)), |d| {
-                d.max_w(px(CARD_LABEL_MAX)).truncate()
-            })
-            .child(kind.label());
-        // SF's symbols fill the 14-point box; Lucide's draw a little inside theirs.
-        let symbol = div()
-            .size(px(CHIP_ICON))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                crate::icons::symbol(kind.symbol())
-                    .size(px(13.))
-                    .text_color(secondary),
-            );
-        let chip = div()
-            .id(ElementId::Name(key.clone()))
-            .relative()
-            .flex_none()
-            .h(px(size::CHIP_HEIGHT))
-            .pl(px(CHIP_INSET))
-            .pr(px(CHIP_TRAILING))
-            .flex()
-            .items_center()
-            .gap(px(CHIP_GAP))
-            .rounded(px(CHIP_RADIUS))
-            .bg(fill)
-            .border(gpui_kit::px(0.5))
-            .border_color(edge)
-            .cursor_pointer()
-            .child(symbol)
-            .child(label)
-            .when(matches!(kind, ChipKind::File { .. }), |d| {
-                d.child(crate::composer_inline::file_dot(cx))
-            })
-            // Not the start of a selection in the words round it.
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        if let ChipKind::Pr { url, .. } = &kind {
+            crate::pr_pills::ask(url, cx);
+        }
+        let chip = chip_face(&key, &kind, retina, cx);
         let origin = self.origin();
         let name = kind.label();
+        let place = crate::viewer::Place::default();
         let chip = match kind {
             // Another Mac's picture: its path names a file on that Mac, and
             // read here it's whatever this Mac has at that path (Codex's review
@@ -602,9 +651,18 @@ impl ThreadPane {
             ChipKind::Picture(index) if origin != Origin::ThisMac => {
                 let runner = self.summary.runner_id.clone();
                 let images = images.to_vec();
-                chip.tip(crate::viewer::TILE_TIP)
+                let places = crate::viewer::Places::only(index, place.clone());
+                chip.child(place.tracker())
+                    .tip(crate::viewer::TILE_TIP)
                     .on_click(move |_, window, cx| {
-                        crate::viewer::open_from_tile(&images, index, runner.as_deref(), window, cx)
+                        crate::viewer::open_from_tile(
+                            &images,
+                            index,
+                            &places,
+                            runner.as_deref(),
+                            window,
+                            cx,
+                        )
                     })
             }
             ChipKind::Picture(index) => {
@@ -613,11 +671,13 @@ impl ThreadPane {
                     .filter(|_| card_shown(&key, QUICK))
                     .map(|p| under_chip(picture_card(p, cx)));
                 let images = images.to_vec();
+                let places = crate::viewer::Places::only(index, place.clone());
                 let hover_key = key;
-                chip.on_hover(move |on, window, cx| hover(&hover_key, *on, QUICK, window, cx))
+                chip.child(place.tracker())
+                    .on_hover(move |on, window, cx| hover(&hover_key, *on, QUICK, window, cx))
                     // The in-app viewer, as a click on the picture over the words does.
                     .on_click(move |_, window, cx| {
-                        crate::viewer::open_from_tile(&images, index, None, window, cx)
+                        crate::viewer::open_from_tile(&images, index, &places, None, window, cx)
                     })
                     .children(shown)
             }
@@ -660,6 +720,12 @@ impl ThreadPane {
                     .on_click(move |_, _, cx| open_gate::open_file(&path, origin, cx))
                     .children(shown)
             }
+            ChipKind::Task { id, .. } => {
+                if let Some(task) = crate::task_pills::Pill::find_task_pill(&id, cx) {
+                    return crate::task_pills::pill(key.to_string(), &task, cx).into_any_element();
+                }
+                chip.cursor_default().tip("Task unavailable")
+            }
             ChipKind::Thread { id, .. } => {
                 let shown = card_shown(&key, QUICK)
                     .then(|| self.thread_card_for(&id, cx))
@@ -669,6 +735,16 @@ impl ThreadPane {
                 chip.on_hover(move |on, window, cx| hover(&hover_key, *on, QUICK, window, cx))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.open_thread_link(&id, window, cx)
+                    }))
+                    .children(shown)
+            }
+            // Beside the thread, as a PR link in a reply opens (`follow_link`).
+            ChipKind::Pr { url, .. } => {
+                let shown = card_shown(&key, SLOWER).then(|| under_chip(pr_card(&url, &name, cx)));
+                let hover_key = key;
+                chip.on_hover(move |on, window, cx| hover(&hover_key, *on, SLOWER, window, cx))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.link_clicked(&url, "", window, cx)
                     }))
                     .children(shown)
             }
@@ -696,6 +772,216 @@ fn page_title(words: &str, url: &str) -> String {
         return words.to_owned();
     }
     address
+}
+
+// ---------------------------------------------------------------- PRs
+
+fn the_app(cx: &App) -> Option<Entity<crate::app::Threadbear>> {
+    cx.try_global::<crate::open_gate::GateNotices>()
+        .and_then(|n| n.0.upgrade())
+}
+
+/// A PR chip's card: its title once the pane has read it, else the chip's
+/// words, and its repo, number and state.
+fn pr_card(url: &str, label: &str, cx: &App) -> AnyElement {
+    let canonical = crate::pr_view::pr_url(url).unwrap_or_else(|| url.to_owned());
+    let side = the_app(cx).map(|a| a.read(cx).side.clone());
+    let (title, state) = side.map_or((None, None), |side| {
+        let side = side.read(cx);
+        (side.pr_title(&canonical), side.pr_state(&canonical))
+    });
+    let mut detail = threadbear_core::pull_requests::PrRef::parse(url).map_or_else(
+        || threadbear_core::highlights::text::address(url),
+        |r| format!("{}/{} #{}", r.owner, r.repo, r.number),
+    );
+    if let Some(state) = state {
+        detail.push_str(" · ");
+        detail.push_str(state.words());
+    }
+    words_card(title.as_deref().unwrap_or(label), &detail, cx)
+}
+
+// ---------------------------------------------------------------- a done card's rows
+
+/// A piece of a done card's row: words, a chip, or a task's pill.
+pub(crate) enum RowPiece {
+    Words(String),
+    Chip(ChipKind),
+    Task(crate::task_pills::Pill),
+}
+
+/// A done card's row (a follow-up, a loose end) cut into its words and
+/// chips, as Mike's bubble draws them: a link to a PR, a thread, a task or
+/// a Notion card is its chip, a `#N` one of `tasks` (the thread's, by
+/// number) that task's pill, and any other link its words. None when it
+/// has no chip, so the row stays one text, as before.
+pub(crate) fn row_pieces(
+    text: &str,
+    tasks: &HashMap<u64, crate::task_pills::Pill>,
+    cx: &App,
+) -> Option<Vec<RowPiece>> {
+    let mut out = Vec::new();
+    let words = |text: &str, out: &mut Vec<RowPiece>| {
+        let text = found::link_words(text);
+        let mut at = 0;
+        for (start, end, n) in
+            threadbear_core::task_mentions::task_numbers(&text, &|n| tasks.contains_key(&n))
+        {
+            if let Some(task) = tasks.get(&n) {
+                if start > at {
+                    out.push(RowPiece::Words(text[at..start].to_owned()));
+                }
+                out.push(RowPiece::Task(task.clone()));
+                at = end;
+            }
+        }
+        if at < text.len() {
+            out.push(RowPiece::Words(text[at..].to_owned()));
+        }
+    };
+    for piece in found::message_pieces(text, 0) {
+        match piece {
+            Piece::Words(text) => words(&text, &mut out),
+            Piece::Mention(mention) => match chip_kind(&mention) {
+                ChipKind::Task { title, id } => {
+                    match crate::task_pills::Pill::find_task_pill(&id, cx) {
+                        Some(task) => out.push(RowPiece::Task(task)),
+                        None => out.push(RowPiece::Words(title)),
+                    }
+                }
+                // A file opens where it is from Mike's own bubble; here its
+                // path in backticks is words, as it was.
+                ChipKind::File { .. } => {
+                    out.push(RowPiece::Words(text[mention.range.clone()].to_owned()))
+                }
+                kind => out.push(RowPiece::Chip(kind)),
+            },
+            Piece::Picture(_) => {}
+        }
+    }
+    out.iter()
+        .any(|p| !matches!(p, RowPiece::Words(_)))
+        .then_some(out)
+}
+
+/// A done card's row's chips, for the dump: "pr: README images #59",
+/// "thread: Fix login", "task: #12 Tidy the imports".
+#[cfg(feature = "automation")]
+pub(crate) fn described_pieces(pieces: &[RowPiece]) -> Vec<String> {
+    pieces
+        .iter()
+        .filter_map(|p| match p {
+            RowPiece::Words(_) => None,
+            RowPiece::Chip(kind) => Some(kind.described()),
+            RowPiece::Task(task) => Some(format!("task: #{} {}", task.number, task.title)),
+        })
+        .collect()
+}
+
+/// What a click on a done card's chip opens, by its link (a PR's page,
+/// `thread:<id>`, a card's page): the card's own way of following a link.
+pub(crate) type OpenLink = std::rc::Rc<dyn Fn(&str, &mut Window, &mut App)>;
+
+/// A done card's row's words with its chips among them, wrapping between
+/// words as its words alone do. `key` makes each chip's hover its own. A
+/// click on a chip opens it and goes no further, so it never ticks the row.
+pub(crate) fn row_words(
+    key: &str,
+    pieces: Vec<RowPiece>,
+    open: OpenLink,
+    window: &Window,
+    cx: &mut App,
+) -> AnyElement {
+    let retina = window.scale_factor() >= 2.;
+    // Words next to words as one run, so a space between them stays with
+    // the word before it.
+    let mut merged: Vec<RowPiece> = Vec::with_capacity(pieces.len());
+    for piece in pieces {
+        match (merged.last_mut(), piece) {
+            (Some(RowPiece::Words(before)), RowPiece::Words(more)) => before.push_str(&more),
+            (_, piece) => merged.push(piece),
+        }
+    }
+    let pieces = merged;
+    let mut line = h_flex()
+        .flex_wrap()
+        .items_center()
+        .min_h(px(size::BODY_LINE));
+    for (n, piece) in pieces.into_iter().enumerate() {
+        match piece {
+            RowPiece::Words(text) => {
+                for word in text.split_inclusive(' ') {
+                    line = line.child(div().flex_none().whitespace_nowrap().child(word.to_owned()));
+                }
+            }
+            RowPiece::Task(task) => {
+                line = line.child(
+                    crate::task_pills::pill(format!("{key}-task-{n}"), &task, cx)
+                        .into_any_element(),
+                );
+            }
+            RowPiece::Chip(kind) => {
+                line = line.child(row_chip(
+                    SharedString::from(format!("{key}-chip-{n}")),
+                    kind,
+                    open.clone(),
+                    retina,
+                    cx,
+                ));
+            }
+        }
+    }
+    line.into_any_element()
+}
+
+/// One chip in a done card's row: the bubble's, its card after a moment.
+fn row_chip(
+    key: SharedString,
+    kind: ChipKind,
+    open: OpenLink,
+    retina: bool,
+    cx: &mut App,
+) -> AnyElement {
+    let name = kind.label();
+    let (delay, target) = match &kind {
+        ChipKind::Pr { url, .. } => {
+            crate::pr_pills::ask(url, cx);
+            (SLOWER, url.clone())
+        }
+        ChipKind::Thread { id, .. } => (QUICK, format!("thread:{id}")),
+        ChipKind::Card { url, .. } => (SLOWER, url.clone()),
+        ChipKind::Picture(_) | ChipKind::Task { .. } | ChipKind::File { .. } => {
+            return div().child(name).into_any_element()
+        }
+    };
+    let shown = card_shown(&key, delay)
+        .then(|| match &kind {
+            ChipKind::Pr { url, .. } => Some(pr_card(url, &name, cx)),
+            ChipKind::Thread { id, .. } => the_app(cx).and_then(|app| {
+                let app = app.read(cx);
+                thread_card(id, &app.threads, &app.logins.accounts, cx)
+            }),
+            ChipKind::Card { title, url } => Some(words_card(
+                &page_title(title, url),
+                &threadbear_core::highlights::text::address(url),
+                cx,
+            )),
+            _ => None,
+        })
+        .flatten()
+        .map(under_chip);
+    let hover_key = key.clone();
+    chip_face(&key, &kind, retina, cx)
+        .on_hover(move |on, window, cx| hover(&hover_key, *on, delay, window, cx))
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            open(&target, window, cx);
+        })
+        .children(shown)
+        .test_support()
+        .role(Role::Link)
+        .aria_label(name)
+        .into_any_element()
 }
 
 // ---------------------------------------------------------------- scripts
@@ -778,7 +1064,8 @@ pub(crate) fn peek_command(
                     .map(|image| format!("{}={}", kind.label(), image.path)),
                 ChipKind::Card { url, .. } => Some(format!("{}={url}", kind.label())),
                 ChipKind::File { path, .. } => Some(format!("{}={path}", kind.label())),
-                ChipKind::Thread { .. } => None,
+                ChipKind::Pr { url, .. } => Some(format!("{}={url}", kind.label())),
+                ChipKind::Task { .. } | ChipKind::Thread { .. } => None,
             })
             .collect();
         return Ok(json!(if lines.is_empty() {
@@ -1148,9 +1435,9 @@ impl ThreadPane {
 
     /// A reply's markdown with a live mark's link before each link to a
     /// thread the app has (threadbear_core::link_marks, thread_link_marks.rs).
-    /// A PR's state mark before each link to
-    /// a PR too (pr_view.rs's `PrMarks`), its state asked of the runner the
-    /// first time.
+    /// A link that names a PR as its pill (pr_pills.rs) and a state mark
+    /// before any other link to one (pr_view.rs's `PrMarks`), the states
+    /// and titles asked of the runner the first time.
     pub(crate) fn with_link_marks(&self, text: String, cx: &mut App) -> String {
         let Some(app) = self.composer.read(cx).app.upgrade() else {
             return text;
@@ -1392,7 +1679,7 @@ pub(crate) fn chip_command(
     let agent = matches!(&row.content, RowContent::User(m) if m.agent_header().is_some());
     let mine = if agent {
         vec![
-            format!("reply-chip-agent-{ix}-"),
+            format!("reply-chip-{}-", crate::rows::message_key(&row.id)),
             format!("agent-chip-agent-{ix}"),
         ]
     } else {

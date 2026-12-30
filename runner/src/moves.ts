@@ -369,8 +369,9 @@ export type MovesHost = {
   // state restored across a restart), so Moves can reconcile unlisted moves.
   movingThreads?(): { threadId: string; moving: ThreadMoving }[];
   // Releases the thread's CLI and gathers what goes (its files, the
-  // transcript, git work, schedules); `leftBehind` is what won't.
-  pack(threadId: string, row: MoveRow): Promise<{ entries: PackEntry[]; leftBehind: string[] }>;
+  // transcript, git work, schedules); `leftBehind` is what won't. `ended`:
+  // the move is over (cancelled, say), so nothing more is worth waiting for.
+  pack(threadId: string, row: MoveRow, ended: AbortSignal): Promise<{ entries: PackEntry[]; leftBehind: string[] }>;
   putAway(threadId: string, row: MoveRow): Promise<void>;
   has(threadId: string): boolean;
   // Whether the thread's folder still exists on disk even after `letGo`
@@ -384,6 +385,8 @@ export type MovesHost = {
   // Whether place() finished for this move here already (before a restart),
   // so only the claim is left. Optional: a host without it places again.
   placed?(row: MoveRow): boolean;
+  // Whether the thread as placed is in a folder that isn't shared here.
+  isPrivate?(row: MoveRow): boolean;
   // After the switch: makes it one of this runner's threads. Idempotent.
   adopt(row: MoveRow): Promise<void>;
   // The move failed or was cancelled: what place() made goes.
@@ -442,13 +445,19 @@ export class Moves {
   private lookingUp = new Set<string>();
   // True once `moves:moves` has delivered at least one snapshot on this start.
   private heard = false;
+  // Closed (the runner stopping, or a handover): nothing more is asked.
+  private closed = false;
+  // Calls waiting out a "being updated", by move: woken when it ends.
+  private wakers = new Map<string, () => void>();
+  // Threads being packed, by move: told when it ends.
+  private packing = new Map<string, AbortController>();
 
   constructor(deps: MovesDeps) {
     this.d = deps;
   }
 
   start(): void {
-    if (this.stop) return;
+    if (this.stop || this.closed) return;
     const backend = this.d.backend();
     if (!backend) return;
     this.stop = backend.watch(
@@ -457,12 +466,19 @@ export class Moves {
     );
   }
 
+  busyForSleep(): boolean {
+    return !!(this.working.size || this.lookingUp.size || this.retries.size) || [...this.rows.values()].some((m) => !ENDED.includes(m.state) && !this.ended.has(m.moveId));
+  }
+
   close(): void {
+    this.closed = true;
     this.stop?.();
     this.stop = undefined;
     this.idleTimer?.cancel();
     for (const r of this.retries.values()) r.timer?.cancel();
     this.retries.clear();
+    for (const wake of this.wakers.values()) wake();
+    for (const p of this.packing.values()) p.abort();
   }
 
   // Threads leaving this runner whose rows it must no longer write: past
@@ -486,7 +502,9 @@ export class Moves {
 
   // The move a thread here is in, for ThreadSummary.moving.
   movingOf(threadId: string): MoveRow | undefined {
-    for (const m of this.rows.values()) if (m.threadId === threadId && !ENDED.includes(m.state)) return m;
+    // A move failed here whose ended row never came (the watch lists 50, and
+    // only for a day) has ended all the same (review, 21 Dec 2026).
+    for (const m of this.rows.values()) if (m.threadId === threadId && !ENDED.includes(m.state) && !this.ended.has(m.moveId)) return m;
     return undefined;
   }
 
@@ -496,6 +514,11 @@ export class Moves {
     // `ended`), so a cancel waiting on a step in flight isn't replaced.
     rows = rows.filter((r) => ENDED.includes(r.state) || !this.ended.has(r.moveId));
     for (const r of rows) this.rows.set(r.moveId, r);
+    for (const r of rows) {
+      if (!ENDED.includes(r.state)) continue;
+      this.wakers.get(r.moveId)?.();
+      this.packing.get(r.moveId)?.abort();
+    }
     for (const r of rows) this.d.seen?.(r);
     for (const r of rows) void this.step(r);
     this.reconcileMissingMoving();
@@ -582,7 +605,7 @@ export class Moves {
       if (row.from === me) await this.asSource(row);
       else if (row.to === me) await this.asTarget(row);
       this.done.add(key);
-      this.retries.delete(row.moveId);
+      this.forgetRetry(row.moveId);
     } catch (e) {
       // Not yet (the turn isn't over, the thread isn't described): the
       // next update or look tries again.
@@ -606,25 +629,7 @@ export class Moves {
         return;
       }
       this.d.log.warn('a move step failed', { moveId: row.moveId, state: row.state, error: note });
-      if (!ENDED.includes(row.state)) {
-        let failedOk = false;
-        // backend() throws once sync has stopped (a handover): caught too.
-        await Promise.resolve()
-          .then(() => this.backend().call('moveFailed', { moveId: row.moveId, note }))
-          .then(() => {
-            failedOk = true;
-          })
-          .catch((err) => this.d.log.warn("couldn't fail a move", { moveId: row.moveId, error: String(err) }));
-        if (failedOk) {
-          this.ended.add(row.moveId);
-          // Unfreeze S once the backend confirms the move failed (Moves F5),
-          // unless another move of the thread has started since.
-          if (row.from === me && this.d.host.has(row.threadId)) {
-            const active = this.movingOf(row.threadId);
-            if (!active || active.moveId === row.moveId) this.d.host.setMoving(row.threadId, this.moving({ ...row, state: 'failed' }, note));
-          }
-        }
-      }
+      if (!ENDED.includes(row.state)) await this.fail(row, note);
       this.done.add(key);
     } finally {
       this.working.delete(row.moveId);
@@ -633,6 +638,67 @@ export class Moves {
         if (latest && latest.state !== row.state) void this.step(latest);
       }
     }
+  }
+
+  // The move failed here: the backend told once. A report that doesn't land
+  // leaves the move to the backend's own deadline (ten minutes asking), S
+  // frozen or T holding its staged copy until then.
+  private async fail(row: MoveRow, note: string): Promise<void> {
+    // Heard ended meanwhile (cancelled while the step waited): nothing to
+    // report, and its ended row's own step shows it.
+    const heard = this.rows.get(row.moveId)?.state;
+    if (this.closed || (heard && ENDED.includes(heard))) return;
+    try {
+      // backend() throws once sync has stopped (a handover): caught too.
+      await this.backend().call('moveFailed', { moveId: row.moveId, note });
+    } catch (err) {
+      this.d.log.warn("couldn't fail a move", { moveId: row.moveId, error: String(err) });
+      return;
+    }
+    this.ended.add(row.moveId);
+    await this.showEnd(row);
+  }
+
+  // What S shows once its report has gone: the move's row, looked up once as
+  // the watch may never bring it. moveFailed answers the same for a move
+  // cancelled meanwhile, so S never shows `failed` on its answer alone
+  // (moves.oracle.ts, 20 Dec 2026). With no row to go by (no lookup, or
+  // pruned), the move has surely ended, so S is unfrozen; its ended row, if
+  // it comes, shows the end.
+  private async showEnd(row: MoveRow): Promise<void> {
+    if (this.closed || row.from !== this.d.self() || !this.d.host.has(row.threadId)) return;
+    let res: { move: MoveRow | null; owner?: string } | undefined;
+    try {
+      res = await this.d.backend()?.move?.(row.moveId, row.threadId);
+    } catch {
+      res = undefined;
+    }
+    if (this.closed) return;
+    // Its ended row came meanwhile: its own step shows it.
+    const latest = this.rows.get(row.moveId);
+    if (latest && ENDED.includes(latest.state)) return;
+    // A newer move of the thread still going has it now (review, 20 Dec 2026).
+    for (const m of this.rows.values()) if (m.threadId === row.threadId && m.moveId !== row.moveId && !ENDED.includes(m.state) && !this.ended.has(m.moveId) && m.createdAt >= row.createdAt) return;
+    if (this.anotherHas(row)) return;
+    if (res?.move?.moveId === row.moveId && ENDED.includes(res.move.state)) {
+      this.update([res.move]);
+      return;
+    }
+    this.d.host.setMoving(row.threadId, undefined);
+  }
+
+  // Whether the thread is another move's to show, so this move's end leaves
+  // it: frozen on another move, or a newer move of it has ended (and may show
+  // its note: movingThreads lists only frozen threads) while the thread isn't
+  // still frozen on this one. Frozen on this one, its end settles it: the
+  // newer move's end skipped it while this one looked to have the thread
+  // (review, 21 Dec 2026).
+  private anotherHas(row: MoveRow): boolean {
+    const frozen = this.d.host.movingThreads?.().find((x) => x.threadId === row.threadId)?.moving;
+    if (frozen?.moveId === row.moveId) return false;
+    // Frozen on a move known to have ended here holds nothing.
+    if (frozen && !this.ended.has(frozen.moveId)) return true;
+    return [...this.rows.values()].some((m) => m.threadId === row.threadId && m.moveId !== row.moveId && m.createdAt >= row.createdAt);
   }
 
   // The backend, with each call asked again while the backend says it's
@@ -654,11 +720,19 @@ export class Moves {
           try {
             return await b.call(fn, args);
           } catch (e) {
-            if (tries >= UPDATING_TRIES || !BEING_UPDATED.test(e instanceof Error ? e.message : String(e)) || this.over(args.moveId)) throw e;
+            if (tries >= UPDATING_TRIES || !BEING_UPDATED.test(e instanceof Error ? e.message : String(e)) || this.over(args.moveId) || this.closed) throw e;
             this.d.log.warn('the backend is being updated: asking again shortly', { fn });
-            await new Promise<void>((done) => (this.d.setTimer ?? defaultTimer)(done, Math.min(RETRY_MAX_MS, RETRY_MS * 2 ** (tries - 1))));
+            // Its move ending wakes it (update): waiting out the rest, its step
+            // held the ended row back until the end looked long past, and S
+            // never showed it (moves.oracle.ts, 20 Dec 2026).
+            const id = String(args.moveId);
+            await new Promise<void>((done) => {
+              const t = (this.d.setTimer ?? defaultTimer)(done, Math.min(RETRY_MAX_MS, RETRY_MS * 2 ** (tries - 1)));
+              this.wakers.set(id, () => (t.cancel(), done()));
+            });
+            this.wakers.delete(id);
             // Ended while it waited (cancelled): its own row's step tidies up.
-            if (this.over(args.moveId)) throw e;
+            if (this.over(args.moveId) || this.closed) throw e;
           }
         }
       },
@@ -693,7 +767,9 @@ export class Moves {
       case 'packing': {
         host.setMoving(id, this.moving(row));
         if (!row.key) throw new Error('The move has no key to seal to.');
-        const { entries, leftBehind } = await host.pack(id, row);
+        const over = new AbortController();
+        this.packing.set(row.moveId, over);
+        const { entries, leftBehind } = await host.pack(id, row, over.signal).finally(() => this.packing.delete(row.moveId));
         entries.push({ path: 'move.json', data: Buffer.from(JSON.stringify({ format: 'threadbear-move-1', moveId: row.moveId, threadId: id, from: row.from, fromName: host.runnerName(row.from), leftBehind })) });
         const sealed = sealBytes(row.key, archive(entries), sealInfo(row.moveId));
         if (sealed.length > MAX_SEALED_BYTES) throw new Error(`The thread is too big to move (${Math.round(sealed.length / 1024 / 1024)} MB, over 100): most of it is ${biggest(entries)}.`);
@@ -733,6 +809,7 @@ export class Moves {
         // late, after a wait): what the thread shows is that one's (Codex's review).
         const now = this.movingOf(id);
         if (now && now.moveId !== row.moveId) return;
+        if (this.anotherHas(row)) return;
         // A move that ended long ago (seen again after a restart) says nothing.
         if (Date.now() - row.updatedAt > FAILED_SHOWN_MS) host.setMoving(id, undefined);
         else {
@@ -768,7 +845,7 @@ export class Moves {
         const resumed = !this.placed.has(row.moveId) && !!host.placed?.(row) && (!this.d.vouches || (!!row.expect && this.d.vouches(row.expect, row.moveId)));
         if (this.placed.has(row.moveId) || resumed) {
           this.placed.add(row.moveId);
-          await backend.call('moveClaim', { moveId: row.moveId });
+          await this.claim(backend, row);
           return;
         }
         // Again before anything comes: placing plans afresh from the same
@@ -804,7 +881,7 @@ export class Moves {
         if (this.ended.has(row.moveId)) throw new Error('The move ended while its thread was on its way.');
         if (!placed) await host.place(row, entries);
         this.placed.add(row.moveId);
-        await backend.call('moveClaim', { moveId: row.moveId });
+        await this.claim(backend, row);
         return;
       }
       case 'claimed':
@@ -818,6 +895,10 @@ export class Moves {
       default:
         return;
     }
+  }
+
+  private async claim(backend: MovesBackend, row: MoveRow): Promise<void> {
+    await backend.call('moveClaim', { moveId: row.moveId, ...(this.d.host.isPrivate?.(row) ? { private: true } : {}) });
   }
 
   // The move does what its preview showed or nothing (moveBinding): the
@@ -840,6 +921,7 @@ export class Moves {
   // minutes), while the row is still in that state.
   // A step that goes through forgets the tries (step).
   private retry(row: MoveRow): void {
+    if (this.closed) return;
     const r = this.retries.get(row.moveId) ?? { tries: 0 };
     r.timer?.cancel();
     r.tries++;
@@ -849,6 +931,11 @@ export class Moves {
       if (latest && latest.state === row.state) void this.step(latest);
     }, Math.min(RETRY_MAX_MS, RETRY_MS * 2 ** (r.tries - 1)));
     this.retries.set(row.moveId, r);
+  }
+
+  private forgetRetry(moveId: string): void {
+    this.retries.get(moveId)?.timer?.cancel();
+    this.retries.delete(moveId);
   }
 
   private lookAgain(): void {

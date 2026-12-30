@@ -67,6 +67,29 @@ impl Render for DraggedThread {
     }
 }
 
+/// Has `layer`, over the whole thread, take a task's or a PR's pill let go
+/// over the message box.
+pub(crate) fn take_pills(layer: Div, composer: &Entity<Composer>) -> Div {
+    let (task_drop, pr_drop) = (composer.clone(), composer.clone());
+    layer
+        .on_drop(move |task: &crate::task_pills::Pill, window, cx| {
+            let at = window.mouse_position();
+            task_drop.update(cx, |c, cx| {
+                if c.box_under(at, cx).as_ref() == Some(&c.input) {
+                    c.take_task_drop(task, at, window, cx);
+                }
+            });
+        })
+        .on_drop(move |pr: &crate::pr_pills::PrPill, window, cx| {
+            let at = window.mouse_position();
+            pr_drop.update(cx, |c, cx| {
+                if c.box_under(at, cx).as_ref() == Some(&c.input) {
+                    c.take_pr_drop(pr, at, window, cx);
+                }
+            });
+        })
+}
+
 /// A file chip's symbol, by the file's name: a film for a video, a waveform
 /// for sound, a page for anything else (a folder's name rarely says it's one).
 pub(crate) fn file_symbol(name: &str) -> &'static str {
@@ -120,8 +143,10 @@ fn mention_chip_body(title: &str, kind: MentionKind, selected: bool, cx: &App) -
     // A speech bubble for a thread, a card for a Notion card, the file's kind for a file.
     let symbol = match kind {
         MentionKind::Thread => "bubble.left",
+        MentionKind::Task => "checklist",
         MentionKind::Card => "square.text.square",
         MentionKind::File => file_symbol(title),
+        MentionKind::Pr => "arrow.triangle.pull",
     };
     div()
         .flex_none()
@@ -244,6 +269,26 @@ impl Composer {
             || (ctx.token().label().to_string(), MentionKind::Card),
             |c| (c.title.clone(), c.kind),
         );
+        if let Some(task) = chip
+            .and_then(|c| c.url.strip_prefix("task:"))
+            .and_then(|id| crate::task_pills::Pill::find_task_pill(id, cx))
+        {
+            use crate::tips::Tip as _;
+            return task
+                .face(ctx.is_selected(), cx)
+                .id(SharedString::from(format!(
+                    "composer-task-{}",
+                    ctx.token().id()
+                )))
+                .tip(task.label())
+                .into_any_element();
+        }
+        if let Some(pr) = chip
+            .filter(|c| c.kind == MentionKind::Pr)
+            .and_then(|c| crate::pr_pills::PrPill::chip(&c.title, &c.url, cx))
+        {
+            return pr.face(ctx.is_selected(), cx).into_any_element();
+        }
         let body = div()
             .h_full()
             .flex()
@@ -287,6 +332,7 @@ impl Composer {
                             source: PathBuf::from(&image.path),
                             image: Some(image),
                             dropping: None,
+                            place: Default::default(),
                         },
                     );
                 }
@@ -330,6 +376,20 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.place_pieces(target, pieces, images, window, cx);
+        target.update(cx, |s, cx| s.focus(window, cx));
+        crate::web_panels::keyboard_to_app(window);
+    }
+
+    /// `insert_pieces_in`, with the keyboard left where it is.
+    pub(crate) fn place_pieces(
+        &mut self,
+        target: &Entity<TextareaState>,
+        pieces: Vec<DraftPiece>,
+        images: &[ImageRef],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut tokens: Vec<Option<InlineToken>> = Vec::new();
         for piece in &pieces {
             tokens.push(match piece {
@@ -343,11 +403,20 @@ impl Composer {
                             source: PathBuf::from(&image.path),
                             image: Some(image),
                             dropping: None,
+                            place: Default::default(),
                         },
                     );
                     Some(crate::composer::picture_token(&id))
                 }
-                DraftPiece::Mention(mention, link) => Some(self.mention_token(mention, link)),
+                DraftPiece::Mention(mention, link) => {
+                    // Its state, for the pill's colour. After this, as the
+                    // app may be what's putting it in.
+                    if mention.kind == MentionKind::Pr {
+                        let url = mention.url.clone();
+                        cx.defer(move |cx| crate::pr_pills::ask(&url, cx));
+                    }
+                    Some(self.mention_token(mention, link))
+                }
             });
         }
         let selected = !target.read(cx).selected_range().is_empty();
@@ -364,8 +433,6 @@ impl Composer {
                     _ => {}
                 }
             }
-            s.focus(window, cx);
-            crate::web_panels::keyboard_to_app(window);
         });
         cx.notify();
     }
@@ -471,6 +538,32 @@ impl Composer {
         true
     }
 
+    pub(crate) fn take_task_drop(
+        &mut self,
+        task: &crate::task_pills::Pill,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.input.clone();
+        self.caret_to_drop(&target, at, cx);
+        let link = inline::task_reference(&task.id, task.number, &task.title) + " ";
+        self.insert_pieces(inline::draft_pieces(&link, 0), &[], window, cx);
+    }
+
+    pub(crate) fn take_pr_drop(
+        &mut self,
+        pr: &crate::pr_pills::PrPill,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.input.clone();
+        self.caret_to_drop(&target, at, cx);
+        let link = pr.reference() + " ";
+        self.insert_pieces(inline::draft_pieces(&link, 0), &[], window, cx);
+    }
+
     /// A thread let go over the box, or anywhere on the thread (ThreadDrag):
     /// its chip where the cursor is, and the cursor stays here to carry on.
     pub(crate) fn take_thread_drop(
@@ -502,8 +595,10 @@ impl Composer {
                     Some(chip) => {
                         let kind = match chip.kind {
                             MentionKind::Thread => "thread",
+                            MentionKind::Task => "task",
                             MentionKind::Card => "card",
                             MentionKind::File => "file",
+                            MentionKind::Pr => "pr",
                         };
                         format!("{kind}: {}", chip.title)
                     }

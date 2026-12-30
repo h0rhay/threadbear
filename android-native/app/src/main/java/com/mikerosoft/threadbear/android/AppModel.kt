@@ -5,6 +5,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.ImageBitmap
 import com.mikerosoft.threadbear.kit.AccentChoice
 import com.mikerosoft.threadbear.kit.BackendApi
 import com.mikerosoft.threadbear.kit.CommandKey
@@ -16,11 +17,16 @@ import com.mikerosoft.threadbear.kit.PendingCommands
 import com.mikerosoft.threadbear.kit.InboxSections
 import com.mikerosoft.threadbear.kit.ModelPickerContext
 import com.mikerosoft.threadbear.kit.NewThreadSettings
+import com.mikerosoft.threadbear.kit.SavedTaskView
 import com.mikerosoft.threadbear.kit.SlashPalette
+import com.mikerosoft.threadbear.kit.TaskChoices
+import com.mikerosoft.threadbear.kit.TasksStore
 import com.mikerosoft.threadbear.kit.UserPrefsPatch
 import com.mikerosoft.threadbear.kit.UserPrefsSnapshot
 import com.mikerosoft.threadbear.kit.WaitGuess
+import com.mikerosoft.threadbear.kit.parseJson
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import com.mikerosoft.threadbear.kit.Pairing
 import com.mikerosoft.threadbear.kit.PairingRequest
@@ -29,10 +35,12 @@ import com.mikerosoft.threadbear.kit.PhoneAccount
 import com.mikerosoft.threadbear.kit.PhoneBackend
 import com.mikerosoft.threadbear.kit.PhoneCounts
 import com.mikerosoft.threadbear.kit.PhoneIdentity
+import com.mikerosoft.threadbear.kit.PhoneProfile
 import com.mikerosoft.threadbear.kit.PhoneProject
 import com.mikerosoft.threadbear.kit.PhoneRunner
 import com.mikerosoft.threadbear.kit.PhoneSection
 import com.mikerosoft.threadbear.kit.PhoneThread
+import com.mikerosoft.threadbear.kit.ProfileKeeper
 import com.mikerosoft.threadbear.kit.ScheduleWake
 import com.mikerosoft.threadbear.kit.SectionFolds
 import com.mikerosoft.threadbear.kit.ShareAsk
@@ -40,6 +48,7 @@ import com.mikerosoft.threadbear.kit.ShareLinks
 import com.mikerosoft.threadbear.kit.ShareSheet
 import com.mikerosoft.threadbear.kit.StarredModelsSnapshot
 import com.mikerosoft.threadbear.kit.ThreadChange
+import com.mikerosoft.threadbear.kit.ThreadSettings
 import com.mikerosoft.threadbear.kit.ThreadSettingsChange
 import com.mikerosoft.threadbear.kit.ThreadsView
 import com.mikerosoft.threadbear.kit.TransportError
@@ -81,10 +90,11 @@ import kotlinx.coroutines.withTimeoutOrNull
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class AppModel(context: Context, private val scope: CoroutineScope) {
-    private val appContext = context.applicationContext
+    internal val appContext: Context = context.applicationContext
     private val store = PairingStore(context)
     private val prefs = context.getSharedPreferences("app", Context.MODE_PRIVATE)
-    private var transport: ConvexFfiTransport? = null
+    /** The client this pairing uses, for a command waiting for a connection to go out on the newest; another pairing has its own. */
+    private var client = MutableStateFlow<ConvexFfiTransport?>(null)
 
     private val _backend = MutableStateFlow<PhoneBackend?>(null)
     val backend: StateFlow<PhoneBackend?> = _backend
@@ -306,6 +316,7 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
         _recentSlash.value = emptyList()
         lastPickerPrefs = LastPickerPrefs()
         accentChoice = AccentChoice.SYSTEM
+        setLocalTaskViews(null)
     }
 
     private fun setLocalRecentSlash(list: List<String>) {
@@ -321,6 +332,39 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
     private fun setLocalAccent(choice: AccentChoice) {
         if (accentChoice != choice) accentChoice = choice
         prefs.edit().putString("accentChoice", choice.wire).apply()
+    }
+
+    /**
+     * The Mac's saved Tasks views (`userPrefs.taskViews`, API 158), the Tasks
+     * page's chips, kept so they're there before the backend answers. Null
+     * until the Mac has synced them. The phone only reads them.
+     */
+    private val _taskViews = MutableStateFlow(
+        prefs.getString("taskViews", null)?.let { text -> runCatching { SavedTaskView.listViews(parseJson(text)) }.getOrNull() },
+    )
+    val taskViews: StateFlow<List<SavedTaskView>?> = _taskViews
+
+    private fun setLocalTaskViews(views: List<SavedTaskView>?) {
+        if (_taskViews.value == views) return
+        _taskViews.value = views
+        prefs.edit().putString("taskViews", views?.let { JsonArray(it.map(SavedTaskView::json)).toString() }).apply()
+    }
+
+    /** The Tasks page's store: its changes outlive the page, but go only to the pairing it was made on. */
+    fun newTasksStore(): TasksStore {
+        val epoch = pairingEpoch
+        return TasksStore(
+            scope,
+            TaskChoices.of { prefs.getString(it, null) },
+            backend = { liveBackend(epoch) },
+            save = { choices -> prefs.edit().apply { choices.saved().forEach { (key, value) -> putString(key, value) } }.apply() },
+        )
+    }
+
+    /** The Inbox's own, which has none of the page's choices to follow or to save over. */
+    fun newInboxTasksStore(): TasksStore {
+        val epoch = pairingEpoch
+        return TasksStore(scope, backend = { liveBackend(epoch) })
     }
 
     private fun userPrefFieldPending(field: String): Boolean =
@@ -359,6 +403,14 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
             if (r >= cur.rev("dictationWords")) {
                 revs["dictationWords"] = r
                 cur = cur.copy(dictationWords = words, revs = revs.toMap())
+            }
+        }
+        incoming.taskViews?.let { views ->
+            val r = incoming.rev("taskViews")
+            if (r >= cur.rev("taskViews")) {
+                revs["taskViews"] = r
+                cur = cur.copy(taskViews = views, revs = revs.toMap())
+                setLocalTaskViews(views)
             }
         }
         lastServerUserPrefs = cur
@@ -557,6 +609,14 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
             enqueueUserPrefsSave(UserPrefsPatch(accent = choice.wire), onlyIfUnset = false, baseline = UserPrefsPatch(accent = before.wire))
         }
     }
+    /** Whose Threadbear it is (API 193), kept so the picture's there before the backend answers. */
+    val profile = ProfileKeeper<ImageBitmap>(
+        scope,
+        saved = prefs.getString("profile", null)?.let { text -> runCatching { PhoneProfile.read(parseJson(text) as JsonObject) }.getOrNull() } ?: PhoneProfile(),
+        remember = { p -> prefs.edit().apply { if (p == null) remove("profile") else putString("profile", p.json.toString()) }.apply() },
+        failed = ::note,
+    )
+
     // Above init, which may connect: an initializer after it would set this
     // back to null once askIdentity had started.
     private var identityJob: Job? = null
@@ -613,9 +673,7 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
     /** The inbox's and the shell's own state (ShellModel.kt): Settings, row moves. */
     val shell: ShellModel by lazy { ShellModel(this, context, scope) }
 
-    init {
-        store.load()?.let { connect(it) }
-    }
+    private var deliveredTargets: List<PhoneRunner>? = null
 
     /** The backend's API version, 0 until phone:me has answered. */
     val apiVersion: Int get() = knownApi
@@ -631,12 +689,19 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
             clearLocalSyncedPrefs()
         }
         prefs.edit().putString("syncedPrefsDeploymentURL", pairing.deploymentUrl).apply()
-        closeLater(transport)
+        closeLater(client.value)
         val t = ConvexFfiTransport(pairing.deploymentUrl)
-        transport = t
+        if (_pairing.value != pairing) {
+            client.value = null
+            client = MutableStateFlow(null)
+        }
+        client.value = t
+        val newPairing = _pairing.value != pairing || !shell.hasStartStore
+        if (newPairing) deliveredTargets = null
         _pairing.value = pairing
-        val b = PhoneBackend(t, pairing.token, httpQuery = PhoneBackend.httpQueryFor(pairing.deploymentUrl))
+        val b = PhoneBackend(t, pairing.token, httpQuery = PhoneBackend.httpQueryFor(pairing.deploymentUrl), current = client)
         _backend.value = b
+        if (newPairing) shell.restoreStarts(pairing.deploymentUrl, pairing.token)
         _connection.value += 1
         watchdog.connectionStarted(Instant.now(), automatic = automatic)
         askIdentity(b)
@@ -708,6 +773,8 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
     private fun onRunnersDelivered(b: PhoneBackend, list: List<PhoneRunner>) {
         if (_backend.value === b) {
             watchdog.runnersDelivered(list, Instant.now())
+            deliveredTargets = list
+            shell.rememberTargets(list)
         }
     }
 
@@ -788,6 +855,7 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
                     val me = b.me()
                     if (_backend.value !== b) return@launch
                     setIdentity(me)
+                    deliveredTargets?.let { shell.rememberTargets(it) }
                     registerPush()
                     sendNotifyMode(b)
                     return@launch
@@ -855,6 +923,15 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
                     }.catch { }
                 }
             }.collect { remote -> receiveUserPrefs(remote) }
+        }
+        scope.launch {
+            backendAnd { it >= BackendApi.PROFILE }.flatMapLatest { (b, supported) ->
+                val epoch = pairingEpoch
+                if (b == null || !supported) emptyFlow()
+                else b.profile().retryWhen { cause, _ ->
+                    if (cause is TransportError.Unauthorized) { report(cause); false } else { delay(2000); true }
+                }.catch { }.map { epoch to it }
+            }.collect { (epoch, heard) -> if (epoch == pairingEpoch) profile.receive(heard) }
         }
         // Back online, or the socket came back: ask phone:me again (askIdentity).
         scope.launch {
@@ -1114,6 +1191,8 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
         refusedWords.value = emptyMap()
         refusalsSaid.clear()
         _pushToken.value = null
+        profile.forget()
+        shell.clear()
         shell.pushToken.value = null
         if (forget) scope.launch { pushLock.withLock { Push.forget(appContext) } }
     }
@@ -1122,8 +1201,7 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
         store.clear()
         pairingChanged(forget = true)
         commands.clear()
-        pendingSettings.clear()
-        shell.clear()
+        threadSettings.clear()
         probeJob?.cancel()
         probeJob = null
         resetStarredSync()
@@ -1131,8 +1209,8 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
         clearLocalSyncedPrefs()
         prefs.edit().remove("syncedPrefsDeploymentURL").apply()
         watchdog.reset()
-        closeLater(transport)
-        transport = null
+        closeLater(client.value)
+        client.value = null
         _backend.value = null
         _pairing.value = null
         identityJob?.cancel()
@@ -1144,8 +1222,7 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
     /** Whether this backend accepts live thread settings changes and pool/account picks (API 107). */
     val canChangeThreadSettings: Boolean get() = apiVersion >= BackendApi.MOBILE_PICKER
 
-    /** Optimistic settings changes in flight, keyed by threadId, paired with CommandKey.Settings(threadId). */
-    private val pendingSettings = HashMap<String, ThreadSettingsChange>()
+    private val threadSettings = ThreadSettings(commands)
 
     fun runner(runnerId: String?, list: List<PhoneRunner> = runners.value): PhoneRunner? {
         if (!runnerId.isNullOrEmpty()) return list.firstOrNull { it.runnerId == runnerId }
@@ -1199,16 +1276,14 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
     fun changingSettings(threadId: String, pending: Map<CommandKey, PendingCommands.Entry>): Boolean =
         pending[CommandKey.Settings(threadId)]?.state?.locked == true
 
+    /** The server doesn't have the last change yet: the picker takes no other. */
+    fun sendingSettings(threadId: String, pending: Map<CommandKey, PendingCommands.Entry>): Boolean =
+        pending[CommandKey.Settings(threadId)]?.state is PendingCommand.Sending
+
     fun updateSettings(threadId: String, change: ThreadSettingsChange) {
         val b = _backend.value ?: return
         if (change.isEmpty || !canChangeThreadSettings) return
-        val key = CommandKey.Settings(threadId)
-        commands.forget(key)
-        pendingSettings[threadId] = change
-        commands.start(key, send = { b.update(threadId, ThreadChange.Settings(change)) }) { state ->
-            if (!state.holdsChange && pendingSettings[threadId] == change) {
-                pendingSettings.remove(threadId)
-            }
+        threadSettings.change(threadId, change, send = { b.update(threadId, ThreadChange.Settings(change)) }) { state ->
             said(state, "The runner couldn't update that thread's model.")
         }
     }
@@ -1227,10 +1302,12 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
             is ThreadChange.Snooze, ThreadChange.SnoozeUntilRestart -> return shell.hibernate(threadId, change)
             is ThreadChange.Rename -> return rename(threadId, change.title)
             is ThreadChange.Settings -> return updateSettings(threadId, change.settings)
+            // The Tasks page's store sends these, and shows and puts back its own rows.
+            is ThreadChange.TaskNotFinished -> return
             is ThreadChange.Star -> Triple(CommandKey.Star(threadId), if (change.on) "on" else "off", if (change.on) "star" else "unstar")
             ThreadChange.Wake -> Triple(CommandKey.Wake(threadId), null, "wake")
             ThreadChange.MarkSeen -> Triple(CommandKey.MarkSeen(threadId), null, "mark as read")
-            ThreadChange.Unarchive -> Triple(CommandKey.Unarchive(threadId), null, "bring back")
+            ThreadChange.Unarchive, is ThreadChange.UnarchiveWithVerdict -> Triple(CommandKey.Unarchive(threadId), null, "bring back")
         }
         val b = _backend.value ?: return
         // Brought back: an archive of it from here that's done but not yet let go mustn't hide it.
@@ -1255,11 +1332,7 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
         if (held(CommandKey.Wake(id)) != null) t = WaitGuess.woken(t.copy(snoozedUntil = null, snoozedUntilRestart = null))
         if (held(CommandKey.Unarchive(id)) != null) t = WaitGuess.unarchived(t.copy(archivedAt = null))
         held(CommandKey.Rename(id))?.value?.let { t = t.copy(title = it) }
-        if (held(CommandKey.Settings(id)) != null) {
-            pendingSettings[id]?.let { change ->
-                t = modelPickerContext(t).applyingOptimistic(change, t)
-            }
-        }
+        for (change in threadSettings.shown(id)) t = modelPickerContext(t).applyingOptimistic(change, t)
         return t
     }
 
@@ -1362,6 +1435,11 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
             else -> e.message ?: "Something went wrong"
         }
         note(text)
+    }
+
+    // Restoring starts constructs ShellModel, which uses the runners flow.
+    init {
+        store.load()?.let { connect(it) }
     }
 }
 

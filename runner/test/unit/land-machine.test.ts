@@ -8,6 +8,7 @@ import path from 'node:path';
 import {
   CARRIED_MAX_FAILS,
   CARRY_MS,
+  CHECK_HERE_MAX_MS,
   CHECK_MAX_MS,
   DEFAULT_LAND_RUN_LIMITS,
   OFFLINE_RETRY_MAX_MS,
@@ -21,7 +22,7 @@ import {
 } from '../../src/land-machine.ts';
 import { CHECK_HOSTS_OFFLINE, land, landLimits } from '../../src/worktrees.ts';
 import { joinQueue, queueDir, readEntry, setRunning, waiting, waitingLine, writeEntry } from '../../src/land-queue.ts';
-import { capture, commit, makeBranch, makeRepo, sh } from '../helpers/worktrees-git.ts';
+import { capture, commit, makeBranch, makeRepo, sh, WHOLE_LANDINGS } from '../helpers/worktrees-git.ts';
 
 function sampleEntry(extra: Partial<QueueEntry> = {}): QueueEntry {
   return {
@@ -182,7 +183,7 @@ test('waitingLine reports when the holder is waiting for check hosts to come bac
     pid: process.pid,
     waitingHosts: { attempt: 2, retryAt: now + 25_000 },
   });
-  const line = waitingLine(common, times, undefined, now);
+  const line = waitingLine(common, times, { waitingSince: now }, now);
   assert.match(line, /waiting for check hosts to come back online \(retry #2, next try in 25s\)/);
   setRunning(common, undefined);
 });
@@ -201,6 +202,17 @@ test('land retries automatically when check exits CHECK_HOSTS_OFFLINE and lands 
     assert.equal(code, 0, cap.err.join('\n'));
     assert.match(cap.out.join('\n'), /waiting \d+s before retrying \(attempt 1\)/);
     assert.ok(fs.existsSync(path.join(main, 'a.txt')));
+    const log = fs.readFileSync(path.join(main, '.git', 'threadbear-land-times.log'), 'utf8');
+    const [first, wait, retry] = log.trim().split('\n').map((line) => JSON.parse(line));
+    assert.equal(first.attempt, 1);
+    assert.equal(retry.attempt, 2);
+    assert.equal(first.landingId, retry.landingId);
+    assert.equal(typeof first.waitedSeconds, 'number');
+    assert.equal(retry.waitedSeconds, undefined);
+    assert.equal(wait.landingId, first.landingId);
+    assert.equal(wait.attempt, first.attempt);
+    assert.equal(wait.seconds, undefined);
+    assert.ok(wait.offlineWaitMs >= 40);
   } finally {
     Object.assign(landLimits, before);
   }
@@ -218,6 +230,28 @@ test('land stops cleanly when check hits checkMaxMs timeout', async () => {
     assert.equal(code, 1);
     assert.match(cap.err.join('\n'), /The check timed out/);
     assert.ok(!fs.existsSync(path.join(main, 'a.txt')));
+  } finally {
+    Object.assign(landLimits, before);
+  }
+});
+
+test('with no check host set a check has the longer limit, and running out says which', async () => {
+  const { main } = makeRepo();
+  const a = makeBranch(main, 'a0000000');
+  commit(a.path, { 'a.txt': 'a\n' }, 'Add a');
+  assert.ok(CHECK_HERE_MAX_MS < 2 * 3600_000, "it fits an agent's two hours");
+  const before = { ...landLimits };
+  // The hosts' limit is one this check would run past.
+  Object.assign(landLimits, { checkMaxMs: 250, checkHereMaxMs: CHECK_HERE_MAX_MS, checkWallMaxMs: 60_000 });
+  try {
+    const cap = capture();
+    assert.equal(await land({ ...a, check: 'sleep 1.5' }, { ...cap.opts, checkHere: true }), 0, cap.err.join('\n'));
+    commit(a.path, { 'b.txt': 'b\n' }, 'Add b');
+    // Its own limit stops it, and is the one named.
+    Object.assign(landLimits, { checkMaxMs: 60 * 60_000, checkHereMaxMs: 250 });
+    const late = capture();
+    assert.equal(await land({ ...a, check: 'sleep 30' }, { ...late.opts, checkHere: true }), 1);
+    assert.match(late.err.join('\n'), /The check timed out after 0 min/);
   } finally {
     Object.assign(landLimits, before);
   }
@@ -249,7 +283,7 @@ test('a dead carried entry that already failed is dropped when its branch commit
   assert.equal(readEntry(common, old.id), undefined, 'stale failed carried entry was dropped');
 });
 
-test('a failure on main does not increment carriedFails or evict a carried entry across halved retries', async () => {
+test('a failure on main does not increment carriedFails or evict a carried entry across halved retries', WHOLE_LANDINGS, async () => {
   const { main } = makeRepo();
   const common = path.join(main, '.git');
   const a = makeBranch(main, 'a0000000');
@@ -317,7 +351,7 @@ test('a timed-out check whose wrapper exits early still kills its reparented bac
   }
 });
 
-test('a halved retry does not evict a carried entry already cleared by isolation', async () => {
+test('a halved retry does not evict a carried entry already cleared by isolation', WHOLE_LANDINGS, async () => {
   const { main } = makeRepo();
   const common = path.join(main, '.git');
   const a = makeBranch(main, 'a0000000');
@@ -384,10 +418,15 @@ test('a reparented background worker dies when the landing process gets SIGKILL 
     ].join('\n'),
   );
   const child = spawn(process.execPath, [runnerScript], { stdio: 'ignore' });
+  let childExited = false;
+  child.once('exit', () => { childExited = true; });
   let workerPid = 0;
   try {
     let wrapperPid = 0;
-    for (let i = 0; i < 300; i++) {
+    // Wait for the landing process to reach its check, not a fixed few seconds: on a
+    // loaded check host starting node and the land's git steps alone can take over 15 s.
+    const deadline = Date.now() + 120_000;
+    while (Date.now() < deadline && !childExited) {
       if (fs.existsSync(pidFile) && fs.existsSync(wrapperPidFile)) {
         const w = Number(fs.readFileSync(pidFile, 'utf8').trim());
         const wp = Number(fs.readFileSync(wrapperPidFile, 'utf8').trim());
@@ -399,11 +438,11 @@ test('a reparented background worker dies when the landing process gets SIGKILL 
       }
       await new Promise((r) => setTimeout(r, 50));
     }
-    assert.ok(workerPid > 0 && wrapperPid > 0, 'worker and wrapper should have recorded their pids');
+    assert.ok(workerPid > 0 && wrapperPid > 0, `worker and wrapper should have recorded their pids (landing process ${childExited ? 'exited first' : 'still running after 120 s'})`);
 
     // Wait until the wrapper process itself has exited before killing the landing process.
     let wrapperAlive = true;
-    for (let i = 0; i < 100; i++) {
+    for (let i = 0; i < 400; i++) {
       try {
         process.kill(wrapperPid, 0);
       } catch {
@@ -415,10 +454,10 @@ test('a reparented background worker dies when the landing process gets SIGKILL 
     assert.equal(wrapperAlive, false, 'wrapper should have exited before landing SIGKILL');
 
     child.kill('SIGKILL');
-    await new Promise<void>((resolve) => child.once('exit', () => resolve()));
+    if (!childExited) await new Promise<void>((resolve) => child.once('exit', () => resolve()));
 
     let alive = true;
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < 200; i++) {
       try {
         process.kill(workerPid, 0);
       } catch {
@@ -445,18 +484,24 @@ test('a setsid helper holding stderr open keeps the guard PGID reserved until ti
   const termFile = path.join(root, 'term.seen');
   const helperPidFile = path.join(root, 'helper.pid');
   const helperScript = path.join(root, 'spawn-setsid.mjs');
+  // The check runs at background priority, so on a loaded Mac starting the
+  // node helper can take seconds: a 1 s limit killed the wrapper before it
+  // ever spawned the helper (bruce, 21 Dec). The limit leaves room for that,
+  // and the helper outlives the SIGKILL at limit + 5 s.
+  const limitMs = 5_000;
+  const helperMs = limitMs + 6_000;
   fs.writeFileSync(
     helperScript,
     [
       'import { spawn } from "node:child_process";',
       'import fs from "node:fs";',
-      `const h = spawn(process.execPath, ["-e", "setTimeout(() => {}, 8500)"], { detached: true, stdio: ["ignore", "ignore", 2] });`,
+      `const h = spawn(process.execPath, ["-e", "setTimeout(() => {}, ${helperMs})"], { detached: true, stdio: ["ignore", "ignore", 2] });`,
       `fs.writeFileSync(${JSON.stringify(helperPidFile)}, String(h.pid));`,
       'h.unref();',
     ].join('\n'),
   );
   const before = { ...landLimits };
-  Object.assign(landLimits, { checkMaxMs: 1_000, checkWallMaxMs: 15_000 });
+  Object.assign(landLimits, { checkMaxMs: limitMs, checkWallMaxMs: 30_000 });
   let helperPid = 0;
   try {
     const cmd =
@@ -469,7 +514,7 @@ test('a setsid helper holding stderr open keeps the guard PGID reserved until ti
 
     let guardPgid = 0;
     let wrapperPid = 0;
-    for (let i = 0; i < 300; i++) {
+    for (let i = 0; i < 600; i++) {
       if (fs.existsSync(pgidFile) && fs.existsSync(wrapperPidFile) && fs.existsSync(helperPidFile)) {
         const g = Number(fs.readFileSync(pgidFile, 'utf8').trim());
         const wp = Number(fs.readFileSync(wrapperPidFile, 'utf8').trim());
@@ -487,7 +532,7 @@ test('a setsid helper holding stderr open keeps the guard PGID reserved until ti
 
     // Wait for wrapper to exit, then verify guard is still alive reserving PGID.
     let wrapperAlive = true;
-    for (let i = 0; i < 100; i++) {
+    for (let i = 0; i < 400; i++) {
       try {
         process.kill(wrapperPid, 0);
       } catch {
@@ -502,7 +547,7 @@ test('a setsid helper holding stderr open keeps the guard PGID reserved until ti
     // Wait until timeout SIGTERM actually reaches the process group, then verify
     // the guard is still alive (reserving PGID until SIGKILL fires at +5s).
     let termSeen = false;
-    for (let i = 0; i < 200; i++) {
+    for (let i = 0; i < 600; i++) {
       if (fs.existsSync(termFile)) {
         termSeen = true;
         break;

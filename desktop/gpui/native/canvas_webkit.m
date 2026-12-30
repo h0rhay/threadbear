@@ -146,8 +146,9 @@ static NSString *const TBMainFrameBridgeRelay =
 
 // Subframe-only guard in .defaultClientWorld (untrusted page scripts cannot reach it):
 // stops link navigation out of tb-card:, drag-out, copy/cut/paste, context menus, and file inputs,
-// prevents overscroll chaining out of the card, and reports whether this card actually has
-// scrollable content so non-scrollable cards let mouse-wheel zoom the board instead of panning.
+// keeps card-boundary overscroll chaining into the review pane (so wheel and trackpad scrolling
+// over an HTML option card isn't trapped), draws usable scrollbars inside scaled card iframes,
+// and reports scrollability for card frame tracking.
 static NSString *const TBSubframeClientGuard =
     @"(() => {"
      "  if (window.top === window) return;"
@@ -177,15 +178,24 @@ static NSString *const TBSubframeClientGuard =
      "  }"
      "  const isDirectCard = (window.parent === window.top);"
      "  let lastScrollable = null, timer = 0, styled = false;"
-     "  const ensureOverscroll = () => {"
+     "  const ensureCardStyles = () => {"
      "    if (styled) return;"
      "    const host = document.head || document.documentElement;"
      "    if (!host) return;"
      "    styled = true;"
-     "    const s = document.createElement('style');"
-     "    s.textContent = 'html,body{overscroll-behavior:contain!important;}';"
-     "    host.appendChild(s);"
-     // WebKit's own scrollers draw a track but no thumb inside the board's scaled
+     // In the review pane (plain vertical scrolling), direct card iframes must chain
+     // unconsumed wheel and trackpad scroll out to the pane. The old pan/zoom
+     // comparison board injected `overscroll-behavior: contain !important` here,
+     // which made WebKit swallow vertical wheel events over any horizontally or
+     // vertically overflowing HTML card (Mike, 16 Dec 2026). Forcing `auto` on
+     // html/body also keeps cards that copy app-shell `overscroll-behavior: none`
+     // CSS from trapping the pane's scroll, without altering nested sub-iframes.
+     "    if (isDirectCard) {"
+     "      const s = document.createElement('style');"
+     "      s.textContent = 'html,body{overscroll-behavior:auto!important;}';"
+     "      host.appendChild(s);"
+     "    }"
+     // WebKit's own scrollers draw a track but no thumb inside scaled card
      // iframes (Mike, 1 Dec 2026), so draw one in the page. Always: overlay
      // scrollers (Mike's Mac) come out just as broken, a white track with no
      // handle, so leaving them be wasn't the fix (1 Dec). Put first, so a card's
@@ -233,7 +243,7 @@ static NSString *const TBSubframeClientGuard =
      "  };"
      "  const report = () => {"
      "    timer = 0;"
-     "    ensureOverscroll();"
+     "    ensureCardStyles();"
      "    if (!isDirectCard) return;"
      "    const now = canScroll();"
      "    if (now === lastScrollable) return;"
@@ -258,10 +268,16 @@ static NSString *const TBSubframeClientGuard =
 // locks down Clipboard API, execCommand('copy'/'cut'/'paste'), print, share, file pickers, WebRTC,
 // the video and audio encoders (MediaRecorder, WebCodecs; also off in the web view's settings), and
 // speech (spoken by the app's own process, outside the budget card_watch.rs holds).
+// `open` and `print` are replaced but not locked: a page whose script says `let open = false` at its
+// top doesn't run at all when the window has a locked property of that name, and showed Mike three
+// black mockups (25 Dec 2026). A page that deletes one is left with none, not WebKit's own, and
+// createWebViewWithConfiguration refuses new windows whatever a page calls.
+// web/src/card-page-guard.test.ts runs this.
 static NSString *const TBSubframePageGuard =
     @"(() => {"
      "  if (window.top === window) return;"
      "  const lock = (o, k, v) => { try { Object.defineProperty(o, k, { value: v, writable: false, configurable: false }); } catch (_) {} };"
+     "  const stand = (k, v) => { try { Object.defineProperty(window, k, { value: v, writable: true, configurable: true, enumerable: true }); } catch (_) {} };"
      "  const no = () => Promise.reject(new DOMException('Not allowed here', 'NotAllowedError'));"
      "  try { delete Navigator.prototype.clipboard; } catch (_) {}"
      "  try { Object.defineProperty(Navigator.prototype, 'clipboard', { get: () => undefined, configurable: false }); } catch (_) {}"
@@ -273,8 +289,8 @@ static NSString *const TBSubframePageGuard =
      "    if (key === 'copy' || key === 'cut' || key === 'paste') return false;"
      "    return apply(exec, this, arguments.length > 2 ? [name, showUI, value] : arguments.length > 1 ? [name, showUI] : [name]);"
      "  });"
-     "  lock(window, 'print', () => {});"
-     "  lock(window, 'open', () => null);"
+     "  stand('print', () => {});"
+     "  stand('open', () => null);"
      "  lock(Document.prototype, 'open', function () { return this; });"
      "  lock(Document.prototype, 'write', () => {});"
      "  lock(Document.prototype, 'writeln', () => {});"
@@ -481,13 +497,15 @@ static const NSTimeInterval TBFlickMinAge = 0.18;
 }
 
 - (void)scrollWheel:(NSEvent *)event {
-  if (self.plainScroll) {
-    [super scrollWheel:event];
-    return;
-  }
   BOOL isWheel = (event.phase == NSEventPhaseNone && event.momentumPhase == NSEventPhaseNone);
   NSEventModifierFlags flags = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
   BOOL zoomMod = (flags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) != 0;
+  // The review pane scrolls as a page does. Command or Control zooms what's
+  // under the pointer, from here as a live page would keep the event.
+  if (self.plainScroll && !zoomMod) {
+    [super scrollWheel:event];
+    return;
+  }
   // A plain wheel flick that starts over a live HTML card that scrolls the
   // way it turns scrolls that page; anywhere else it zooms the board. Command
   // or Control zooms wherever it is.
@@ -546,8 +564,8 @@ static const NSTimeInterval TBFlickMinAge = 0.18;
         double x = pt.x;
         double y = self.isFlipped ? pt.y : (NSHeight(self.bounds) - pt.y);
         NSString *js = [NSString stringWithFormat:
-            @"window.__tbCanvas?.command({kind:'zoomAt',x:%.2f,y:%.2f,factor:%.6f});",
-            x, y, factor];
+            @"window.__tbCanvas?.command({kind:'zoomAt',x:%.2f,y:%.2f,factor:%.6f,dy:%.2f});",
+            x, y, factor, dy];
         [self evaluateJavaScript:js completionHandler:nil];
       }
     }
@@ -584,10 +602,9 @@ static const NSTimeInterval TBFlickMinAge = 0.18;
 }
 
 // Trackpad pinch-zoom works everywhere on the board, including over live HTML cards.
+// In the review pane (plain scrolling) it zooms the picture or live page under the fingers
+// (review-pane-host.tsx's `zoomAt`), as the page itself never hears a pinch.
 - (void)magnifyWithEvent:(NSEvent *)event {
-  if (self.plainScroll) {
-    return;
-  }
   double mag = event.magnification;
   if (isfinite(mag) && mag != 0.0) {
     double factor = fmax(0.5, fmin(2.0, 1.0 + mag));

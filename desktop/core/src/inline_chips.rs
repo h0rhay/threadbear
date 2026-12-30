@@ -15,6 +15,24 @@ use std::ops::Range;
 /// (CardMentions.threadReference). The title's brackets are escaped, so the
 /// link still reads as one.
 pub fn thread_reference(id: &str, title: &str) -> String {
+    mention_link("thread", id, title)
+}
+
+pub fn task_reference(id: &str, number: u64, title: &str) -> String {
+    mention_link("task", id, &format!("#{number} {title}"))
+}
+
+/// A pull request as the link its chip is drawn from, its number among the
+/// words. With no title known, "<repo> #<n>".
+pub fn pr_reference(url: &str, title: &str) -> String {
+    link(url, &crate::chips::pr_chip_label(title, url))
+}
+
+fn mention_link(kind: &str, id: &str, title: &str) -> String {
+    link(&format!("{kind}:{id}"), title)
+}
+
+fn link(target: &str, title: &str) -> String {
     // Swift's `split(whereSeparator: \.isNewline)`, which leaves out empty lines.
     let newline = |c: char| {
         matches!(
@@ -27,10 +45,18 @@ pub fn thread_reference(id: &str, title: &str) -> String {
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
-    let words = words.trim_matches(|c: char| c == ' ' || c == '\t');
+    // A backslash of the title's own before a bracket, or at the end, would
+    // undo the escape below and leave the link as words, so it goes.
+    let mut words = words;
+    while words.contains("\\[") || words.contains("\\]") {
+        words = words.replace("\\[", "[").replace("\\]", "]");
+    }
+    let words = words
+        .trim_matches(|c: char| c == ' ' || c == '\t')
+        .trim_end_matches(['\\', ' ']);
     let name = if words.is_empty() { "Thread" } else { words };
     format!(
-        "[{}](thread:{id})",
+        "[{}]({target})",
         name.replace('[', "\\[").replace(']', "\\]")
     )
 }
@@ -244,6 +270,17 @@ pub fn image_json(image: &ImageRef) -> Value {
 mod tests {
     use super::*;
     use crate::chips::{find_mentions, MentionKind};
+
+    #[test]
+    fn task_ids_survive_draft_and_message_round_trips() {
+        let link = task_reference("t_123", 27, "Check [one]\n☃");
+        assert_eq!(link, r"[#27 Check \[one\] ☃](task:t_123)");
+        assert!(
+            matches!(&draft_pieces(&link,0)[..], [DraftPiece::Mention(m, raw)] if m.kind == MentionKind::Task && m.url == "task:t_123" && *raw == link)
+        );
+        assert_eq!(find_mentions(&link)[0].title, "#27 Check [one] ☃");
+        assert!(find_mentions("PR #27 [bad](task:) [bad](task:x/y)").is_empty());
+    }
 
     #[test]
     fn a_thread_reference_is_a_link_with_its_title() {

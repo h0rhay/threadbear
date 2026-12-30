@@ -42,6 +42,11 @@ code, and make it fail first when you can.
   thread (`support/long-thread.ts`), for what only shows on more than a page
   of events. `@remote-threads` turns on the mock's other-Mac threads
   (`mini_*`), which it leaves out otherwise.
+- `@said` turns the thread search experiment on in the mock, which looks in its
+  own demo threads for what was said; `@slow-said` makes it 2.5 s late with it, and
+  `@said-off` starts it off, to switch on in Settings.
+- `@slow-pages` makes the mock 0.7 s late with each page of a thread's events,
+  to leave a thread while its older ones are still coming in.
 - `@browserbear` gives the app a stand-in BrowserBear (`support/browserbear.ts`):
   its folder through `BROWSERBEAR_HOME`, with `agent/tabs.json` and its socket.
   Without it the GPUI app has none, so a run never reaches the real one.
@@ -54,14 +59,14 @@ Each scenario starts its own app on its own mock runner, about 6 seconds apiece.
 
 ```bash
 npm ci                                  # once, in this folder
-npm run check                           # steps line up, no apps needed
+npm run check                           # check scenario tags and step definitions, no app needed
 npm run typecheck                       # the steps, support and tools (tsconfig.json)
 
 # Build the app first, then:
 node_modules/.bin/cucumber-js                     # TB_APP=gpui is the default and the only app
 TB_TAGS='@sidebar.search' ...                     # just these
 TB_INCLUDE_PENDING=1 ...                          # to see what's left
-TB_SHARD=2/2 ...                                  # half the files, as CI's second Linux job does
+TB_SHARD=2/3 ...                                  # a third of the files, as CI's second Linux job does
 TB_REDUCE_MOTION=on ...                           # GPUI with Reduce Motion (off otherwise, whatever the Mac says)
 ```
 

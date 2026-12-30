@@ -12,10 +12,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { Runner, ThreadState, TurnHold } from '../runner.ts';
-import { CARRY_ON_TOKEN } from './carry-on.ts';
-import type { ImageRef } from '../protocol.ts';
-import { normaliseRecord, type ThreadRecord } from '../store.ts';
+import type { Runner, TurnHold } from '../runner.ts';
+import type { ImageRef, ThreadSummary } from '../protocol.ts';
+import { normaliseRecord, type CloudStart, type ThreadRecord } from '../store.ts';
 import type { RunnerPart } from './part.ts';
 import { providerName } from '../providers.ts';
 import { paths } from '../config.ts';
@@ -25,7 +24,7 @@ import { changedFiles, cloneRepo, cloneableUrl, originUrl, packGit, repoKey, rep
 import { moveInfoFrom, movedSchedules, movingFreezes, type MoveInfo, type MovePlan, type MovePreview, type MoveRow, type MovedSchedule, type ThreadMoving } from '../moves.ts';
 import { projectDirName, sessionTranscriptPath } from '../transcripts.ts';
 import { findWorktreePatch } from '../patches.ts';
-import { isPatchFile, mainCheckoutOf as mainCheckoutFromGit, patchHash } from '../patch-trust.ts';
+import { mainCheckoutOf as mainCheckoutFromGit, patchHash } from '../patch-trust.ts';
 import { claudeCommands } from '../claude-trust.ts';
 import { untrustedGit } from '../safe-git.ts';
 import { isPermissionMode } from '../protocol.ts';
@@ -35,6 +34,9 @@ import { cleanUpWorktree, makeWorktree, MAIN, parseCheckouts, realpath, type Wor
 import { runningSession } from '../cli-session.ts';
 import { writeSlot } from '../slot.ts';
 import { heldMode } from './outside.ts';
+import { keptRefusal } from './pools.ts';
+import { toHeldMail } from './mail.ts';
+import { emailsOf } from '../mail-watch.ts';
 
 // What T placed for a move, so adopting after a restart and throwing it
 // away after a failure both know (<home>/moves/<moveId>/placed.json).
@@ -61,7 +63,7 @@ function swapHome(p: string | undefined, fromHome: string): string | undefined {
   if (!p || !path.isAbsolute(p) || path.resolve(p) !== p || !path.isAbsolute(fromHome)) return undefined;
   let out: string;
   if (p === fromHome) out = home;
-  else if (p.startsWith(fromHome.endsWith('/') ? fromHome : `${fromHome}/`)) out = path.join(home, p.slice(fromHome.length));
+  else if (p.startsWith(fromHome.endsWith(path.sep) ? fromHome : fromHome + path.sep)) out = path.join(home, p.slice(fromHome.length));
   else return undefined;
   return lexicallyInside(out, home) ? out : undefined;
 }
@@ -145,10 +147,10 @@ function plainPlace(p: string): boolean {
   return plain(path.resolve(p), home) && (!fs.existsSync(p) || plain(realpath(p), realpath(home)));
 }
 
-// Whether a worktree patch found from `repo` (in `folder`) belongs to that
+// Whether a worktree.json found from `repo` (in `folder`) belongs to that
 // repo: makeWorktree makes the worktree from the main checkout of the repo
-// the patch is in, which a patch found upward from a nested checkout isn't.
-async function patchMakesIn(folder: string, repo: string): Promise<boolean> {
+// it's in, which one found upward from a nested checkout isn't.
+async function setupMakesIn(folder: string, repo: string): Promise<boolean> {
   const top = await repoTop(folder);
   const main = top ? ((await mainCheckoutOf(top)) ?? top) : undefined;
   return main !== undefined && realpath(main) === realpath(repo);
@@ -182,11 +184,22 @@ function dropMovedPowers(rec: Record<string, any>): boolean {
   let changed = false;
   // agentNotice: a move's notice still waiting for the agent names the old
   // runner's folders, which aren't this one's (Codex's review, 1 Dec 2026).
-  for (const key of ['interruptedMessages', 'interruptedCeilings', 'messageRecoveries', 'agentNotice']) {
+  // council, councilOf: a council's seats and their copies of the folder
+  // are on the machine it left (runner/council.ts). councilNext: words that
+  // would go to this machine's logins with nobody here having asked.
+  for (const key of ['interruptedMessages', 'interruptedCeilings', 'messageRecoveries', 'agentNotice', 'setupAsked', 'council', 'councilOf', 'councilNext']) {
     if (rec[key] !== undefined) {
       delete rec[key];
       changed = true;
     }
+  }
+  // Its replies passed back to its starter (startedBy.passedBack, quiet
+  // inbox): moved, nothing may pass them back any more (the main Mac's
+  // far-reports.ts stops for one moved onto it), so it stays out once
+  // finished, as any detached thread does (reviews, 13 Dec 2026).
+  if (rec.startedBy && typeof rec.startedBy === 'object' && 'passedBack' in rec.startedBy) {
+    delete rec.startedBy.passedBack;
+    changed = true;
   }
   if (rec.allowRules !== undefined) {
     delete rec.allowRules;
@@ -379,13 +392,8 @@ function rebaseQueuedPictures(rec: Record<string, any>, threadId: string, now: s
   return changed;
 }
 
-// On the main Mac, a thread from another runner arrives with at most Ask
-// (Mike, 10 Nov 2026): its mode is that runner's word, an extra Mac may be
-// compromised, and the main Mac's sidebar never showed what mode the
-// thread had there, so a thread that looked careful could arrive running
-// anything. Full and Auto become Ask (Plan first ranks with Ask and
-// stays), and so does the mode Plan first would go back to. Says what it
-// was, for the thread's note, or undefined when nothing changed.
+// Moving a thread never authorizes Full access or Auto on the destination.
+// Keep Plan first, but return to Ask when the user approves the plan.
 const ABOVE_ASK = new Set(['full', 'auto']);
 function capMovedMode(rec: Record<string, any>): { was?: string; changed: boolean } {
   let was: string | undefined;
@@ -469,6 +477,16 @@ export function capMovedCeilings(rec: Record<string, unknown>): boolean {
     delete rec.wakeCeiling;
     changed = true;
   }
+  // The message that woke it came to the runner it left, as did any kept
+  // beside it, which go with its next message.
+  const beside = emailsOf([(rec.keepWait as { more?: unknown } | null | undefined)?.more, rec.mailAgain].flatMap((l) => (Array.isArray(l) ? l : [])));
+  if (beside.length) rec.heldMail = [...(Array.isArray(rec.heldMail) ? rec.heldMail : []), ...toHeldMail(beside, new Date().toISOString())];
+  for (const key of ['keepWait', 'mailAgain', 'putBack']) {
+    if (rec[key] !== undefined) {
+      delete rec[key];
+      changed = true;
+    }
+  }
   return changed;
 }
 
@@ -478,32 +496,29 @@ function cappedNote(was: string, from: string): string {
 }
 
 // What a moved record may keep here, applied to the record wherever it is
-// (staging, the live folder, or loaded already): dropMovedPowers, and on
-// the main Mac capMovedMode. The note's line about the mode goes in
+// (staging, the live folder, or loaded already). The mode change goes in
 // `notes`; `media` is where the thread's media folder is now and will be.
 // True if it changed.
-function sanitizeMoved(rec: Record<string, any>, atMostAsk: boolean, from: string, notes: string[], media: MovedMedia): boolean {
+function sanitizeMoved(rec: Record<string, any>, from: string, notes: string[], media: MovedMedia): boolean {
   // Lists and objects the runner walks at every start in the shape it
   // expects, press notes well formed and bounded (store.ts normaliseRecord).
   let changed = normaliseRecord(rec);
-  if ('moving' in rec) {
-    delete rec.moving;
+  for (const k of ['moving', 'cloudStart']) {
+    if (!(k in rec)) continue;
+    delete rec[k];
     changed = true;
   }
   changed = dropMovedPowers(rec) || changed;
   changed = fitMovedReviews(rec, media) || changed;
   changed = dropMovedReplyImages(rec) || changed;
-  if (atMostAsk) {
-    changed = capMovedCeilings(rec) || changed;
-    const capped = capMovedMode(rec);
-    if (capped.was && !notes.some((n) => n.includes('so it asks before tools run here'))) notes.push(cappedNote(capped.was, from));
-    changed ||= capped.changed;
-  }
-  return changed;
+  changed = capMovedCeilings(rec) || changed;
+  const capped = capMovedMode(rec);
+  if (capped.was && !notes.some((n) => n.includes('so it asks before tools run here'))) notes.push(cappedNote(capped.was, from));
+  return changed || capped.changed;
 }
 
 // Whether the worktree's setup would run something the moved git work
-// changed: the patch's own copy, or a file it reaches, differs in the
+// changed: worktree.json's own copy, or a file it reaches, differs in the
 // worktree from the commit it was made from (this runner's own main), or
 // can't be followed. Threadbear's own checkout is always trusted, so for
 // its worktrees nothing else would stop the old runner's version of the
@@ -519,7 +534,7 @@ export async function setupChangedByMove(w: WorktreeRecord, patchFile: string): 
     if (h.incomplete) return `what it runs can't all be followed (${h.incomplete})`;
     reached = [copy, ...h.deps.map((d) => (path.isAbsolute(d.path) ? d.path : path.resolve(path.dirname(copy), d.path))), ...h.unnamed.map((u) => (path.isAbsolute(u) ? u : path.resolve(path.dirname(copy), u)))];
   } catch (e) {
-    return `its patch couldn't be read (${e instanceof Error ? e.message : String(e)})`;
+    return `its .threadbear/worktree.json couldn't be read (${e instanceof Error ? e.message : String(e)})`;
   }
   const root = realpath(w.path);
   for (const file of new Set(reached)) {
@@ -540,13 +555,13 @@ export async function setupChangedByMove(w: WorktreeRecord, patchFile: string): 
   return undefined;
 }
 
-// Whether the moved git work changed anything patch or Claude settings
-// trust covers in the worktree, from the commit T made it from: a file
-// under any .threadbear or .claude folder, a .mcp.json, or a file a patch
-// there or the Claude settings reach. Threadbear's own checkout is always
-// trusted, and its worktrees with it, so without this the old runner's
-// patches would load and its Claude hooks run here (Codex's review, 10 Nov
-// 2026). True when it did, or when it can't tell.
+// Whether the moved git work changed anything the trust for worktree setup
+// or Claude settings covers in the worktree, from the commit T made it
+// from: a file under any .threadbear or .claude folder, a .mcp.json, or a
+// file a worktree.json there or the Claude settings reach. Threadbear's own
+// checkout is always trusted, and its worktrees with it, so without this
+// the old runner's setup and Claude hooks would run here (Codex's review,
+// 10 Nov 2026). True when it did, or when it can't tell.
 // `tips`: the move's own commits (its head, and the commit of its
 // uncommitted work), whose trees say exactly what it brought, ignore rules
 // or not (a file this machine ignores is still written, untracked). Without
@@ -565,11 +580,11 @@ export async function trustTouchedByMove(w: WorktreeRecord, home: string, tips?:
   if (!changed.length) return false;
   // Without case: on the Mac .CLAUDE is .claude, and a name from a
   // case-sensitive machine can be either.
-  // node_modules too: a committed package is code a patch may import.
+  // node_modules too: a committed package is code a setup script may import.
   if (changed.some((f) => f.toLowerCase().split('/').some((part) => part === '.threadbear' || part === '.claude' || part === 'node_modules') || path.posix.basename(f).toLowerCase() === '.mcp.json')) return true;
   const touchedLower = new Set(changed.map((f) => path.join(realpath(w.path), ...f.split('/')).toLowerCase()));
   const root = realpath(w.path);
-  // A changed symlink can point an unchanged patch's import at another
+  // A changed symlink can point an unchanged script's import at another
   // file, which the reached paths name rather than the link: any changed
   // link counts (Codex's review).
   for (const f of changed) {
@@ -584,18 +599,17 @@ export async function trustTouchedByMove(w: WorktreeRecord, home: string, tips?:
     const real = realpath(path.isAbsolute(file) ? file : path.join(root, file));
     return touched.has(real) || touchedLower.has(real.toLowerCase());
   };
-  // What the patches already there reach (a patch file itself changing
-  // was caught above).
-  const patches = await untrustedGit(w.path, ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', ':(glob)**/.threadbear/patches/*']);
-  if (!patches.ok) return true;
-  for (const rel of patches.stdout.split('\0').filter(Boolean)) {
+  // What each worktree.json already there reaches (one itself changing was
+  // caught above).
+  const setups = await untrustedGit(w.path, ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', ':(glob)**/.threadbear/worktree.json']);
+  if (!setups.ok) return true;
+  for (const rel of setups.stdout.split('\0').filter(Boolean)) {
     const file = path.join(root, ...rel.split('/'));
-    if (!isPatchFile(file)) continue;
     try {
       const h = patchHash(file);
       if (h.incomplete) return true;
       const near = (p: string) => (path.isAbsolute(p) ? p : path.resolve(path.dirname(file), p));
-      if ([...h.deps.map((d) => d.path), ...h.unnamed, ...h.code.keys()].some((p) => hit(near(p)))) return true;
+      if ([...h.deps.map((d) => d.path), ...h.unnamed].some((p) => hit(near(p)))) return true;
     } catch {
       return true;
     }
@@ -629,7 +643,7 @@ async function mainCheckoutOf(top: string): Promise<string | undefined> {
   return r.ok ? parseCheckouts(r.stdout.trim()).find((c) => c.branch === MAIN)?.path : undefined;
 }
 
-const UNVOUCHED_NOTE = "Its worktree's work changes this repo's patches or Claude Code settings, so they wait for you to trust them in Patches here.";
+const UNVOUCHED_NOTE = "Its worktree's work changes this repo's worktree setup or Claude Code settings, so they wait for you to trust them in Setup and hooks here.";
 
 // The words adoptMoved has put on every thread it took in since moves
 // began (8 Nov 2026), as JSON has them in its event log.
@@ -771,7 +785,7 @@ export function movedInWorktrees(threadDir: string): string[] {
 }
 
 export const movesPart = {
-  // At start, before anything loads a patch or starts a CLI: the worktrees
+  // At start, before anything runs a setup or starts a CLI: the worktrees
   // the always-trust doesn't reach, worked out again from the threads when
   // patch-trust-unvouched.json can't be relied on (missing, unreadable, or
   // from before it was complete; PatchTrust.unvouchedKnown). The list moved
@@ -781,7 +795,7 @@ export const movesPart = {
   // runner's movedIn, an older one's `unvouched`), and one whose thread's
   // log says it was moved here, as a move finished before any mark can't
   // say whether its work changed what trust covers. A clean move is held
-  // too, then: trusting its patches in Patches lets them run.
+  // too, then: trusting it in Setup and hooks lets it run.
   // `broken`: threads whose record can't be read, about to be rebuilt
   // without their worktree: the worktree their log's note names is held,
   // if it's one (movedInWorktrees).
@@ -806,7 +820,7 @@ export const movesPart = {
     }
     for (const id of broken) held.push(...movedInWorktrees(this.store.threadDir(id)));
     trust.settleUnvouched(held);
-    this.log.info('worked out which worktrees patch trust holds', { held: held.length });
+    this.log.info('worked out which worktrees trust holds', { held: held.length });
   },
 
   // ThreadSummary.moving, and while it's set no turn starts: messages wait
@@ -857,20 +871,22 @@ export const movesPart = {
   },
 
   async describeForMove(this: Runner, threadId: string, schedules: number): Promise<MoveInfo | undefined> {
-    if (this.coordinators?.forThread(threadId) || this.coordinators?.helperOwner(threadId)) throw new Error('Project coordinators stay on their owning runner in this experiment.');
     const st = this.threads.get(threadId);
     if (!st) return undefined;
     const { rec } = st;
+    this.checkKeptHere(rec);
     const account = this.accounts.list().find((a) => a.id === rec.accountId);
     const own = Boolean(rec.worktree && !rec.worktree.removedAt);
-    const top = await repoTop(rec.cwd);
+    // On Cloud, the copy of its repo it has to itself, or had until it was archived.
+    const copy = this.ownCopies?.copyAt(rec.cwd);
+    const top = await repoTop(copy?.gone ? copy.base : rec.cwd);
     // Which repo, never a password or token in its address (move-git.ts).
     const raw = top ? await originUrl(top) : undefined;
     // An address that can't be told from a login is left out ('').
     const origin = (raw ? withoutCredentials(raw) : '') || undefined;
     // As the disk has both: git gives the top with links followed, and a
     // folder reached through a link would otherwise come out as `../..`.
-    const rel = top ? path.relative(realpath(top), realpath(rec.cwd)) : '';
+    const rel = top ? path.relative(copy?.gone ? copy.dir : realpath(top), realpath(rec.cwd)) : '';
     return {
       title: rec.title,
       cwd: rec.cwd,
@@ -885,7 +901,7 @@ export const movesPart = {
       // (runner/outside.ts).
       permissionMode: heldMode(rec),
       ...(origin ? { origin } : {}),
-      ...(top ? { repoTop: own ? rec.worktree!.mainCheckout : ((await mainCheckoutOf(top)) ?? top), subdir: rel.split(path.sep).join('/') } : {}),
+      ...(top ? { repoTop: own ? rec.worktree!.mainCheckout : (copy?.base ?? (await mainCheckoutOf(top)) ?? top), subdir: rel.split(path.sep).join('/') } : {}),
       worktree: own,
       ...(rec.sessionUsed && rec.nativeSessionId ? { sessionId: rec.nativeSessionId } : {}),
       schedules,
@@ -904,18 +920,29 @@ export const movesPart = {
     if (!rec.worktree || rec.worktree.removedAt) {
       const top = await repoTop(rec.cwd);
       const files = top ? await changedFiles(top) : [];
-      if (files.length) out.push(`uncommitted changes in ${top}, as other threads share that checkout: ${files.join(', ')}`);
+      if (files.length) out.push(`uncommitted changes in ${top}${this.ownCopies?.copyAt(rec.cwd) ? '' : ', as other threads share that checkout'}: ${files.join(', ')}`);
     }
     return out;
   },
 
+  // Another machine picks the login itself, so a thread kept on a pool stays.
+  checkKeptHere(this: Runner, rec: ThreadRecord): void {
+    const kept = this.keptPool(rec);
+    if (kept) throw new Error(`${keptRefusal(kept)} So it can't move to another machine.`);
+    if (this.sprites?.holds(rec.cwd)) throw new Error("This thread works in its own Sprite, so it can't move to another machine yet. Push its work, then start a new thread there.");
+    // Cloud may have been asked for it (cloud-starts.ts): its words would run in both places.
+    if (rec.cloudStart) throw new Error('This thread is waiting to start on Cloud. Run it here first.');
+  },
+
   // Releases the CLI and gathers what goes: the thread's folder, its
-  // Claude transcript, and its worktree's git work.
-  async packForMove(this: Runner, threadId: string, row: MoveRow): Promise<{ entries: PackEntry[]; leftBehind: string[] }> {
-    if (this.coordinators?.forThread(threadId) || this.coordinators?.helperOwner(threadId)) throw new Error('Project coordinators stay on their owning runner in this experiment.');
+  // Claude transcript, and its worktree's git work. `lastSeq`: the last event
+  // of the log that goes (a note may still be added to the one here).
+  async packForMove(this: Runner, threadId: string, row: MoveRow): Promise<{ entries: PackEntry[]; leftBehind: string[]; lastSeq: number }> {
     const st = this.threads.get(threadId);
     if (!st) throw new Error("The thread isn't here any more.");
     const { rec, rt } = st;
+    // Again, as the switch may have gone on since it was described.
+    this.checkKeptHere(rec);
     const leftBehind: string[] = [];
     const shells = rt.tasks.filter((t) => t.kind !== 'agent').length;
     if (shells) leftBehind.push(`${shells} background ${shells === 1 ? 'job was' : 'jobs were'} stopped, as they can't move.`);
@@ -926,6 +953,7 @@ export const movesPart = {
     }
     if (rt.closing) await rt.closing;
     this.store.save(rec);
+    const { lastSeq } = this.store.log(rec.id);
     const entries = readTree(paths.thread(this.cfg.home, rec.id), 'thread', ['panels']).map((e) => {
       if (e.path !== 'thread/thread.json') return e;
       const { moving: _m, ...cleanRec } = rec;
@@ -952,9 +980,11 @@ export const movesPart = {
     } else {
       const top = await repoTop(rec.cwd);
       const files = top ? await changedFiles(top) : [];
-      if (files.length) leftBehind.push(`Uncommitted changes in ${top} stayed on ${this.moveRunnerName(row.from)}, as other threads share that checkout: ${files.join(', ')}.`);
+      if (files.length) leftBehind.push(`Uncommitted changes in ${top} stayed on ${this.moveRunnerName(row.from)}${this.ownCopies?.copyAt(rec.cwd) ? '' : ', as other threads share that checkout'}: ${files.join(', ')}.`);
     }
-    return { entries, leftBehind };
+    // And once more after the waits above: nothing has left yet.
+    this.checkKeptHere(rec);
+    return { entries, leftBehind, lastSeq };
   },
 
   // After the move: the thread is the other runner's. Its folder goes to
@@ -1007,7 +1037,7 @@ export const movesPart = {
       if (!info.origin) return undefined;
       const want = repoKey(info.origin);
       const mine = new Set<string>();
-      for (const t of this.threads.values()) mine.add(t.rec.worktree?.mainCheckout ?? t.rec.cwd);
+      for (const t of this.threads.values()) mine.add(t.rec.worktree?.mainCheckout ?? this.ownCopies?.copyAt(t.rec.cwd)?.base ?? t.rec.cwd);
       const tops = new Set<string>();
       // S's own path for it, here, only where repos live (plainPlace):
       // otherwise any repo under a hidden folder, whose origin S can name,
@@ -1065,7 +1095,7 @@ export const movesPart = {
       // itself too (a dotfiles repo, whose Library/LaunchAgents would be a
       // subdir): on S's word the thread only goes into one in a plain place.
       if (!cloneTo && (!plainPlace(repo) || !(inside(repo, home) || known.has(realpath(repo))))) return { problem: `${here}'s copy of ${info.origin} is ${repo}, the home folder or a hidden or tools' folder, so the thread only goes there if you pick it.` };
-      // A worktree is made with a worktree patch, which for a fresh clone
+      // A worktree is made with a worktree.json, which for a fresh clone
       // could be a trusted one in a folder above it, running its setup in
       // the old runner's checkout: clone it there first, by hand.
       if (info.worktree && cloneTo) return { problem: `${here} has no copy of ${info.origin} to make the thread's worktree in. Clone it there yourself, then move it again.` };
@@ -1143,12 +1173,12 @@ export const movesPart = {
       }
 
       if (plan.worktree) {
-        const patch = await findWorktreePatch(plan.worktree.repo, this.panelsRoot, this.patchCache, undefined, this.patchTrust);
-        if (!patch) throw new Error(`${plan.worktree.repo} on ${this.moveRunnerName(row.to)} has no worktree patch, so the thread's worktree has nowhere to go.`);
-        // makeWorktree makes it in the repo the patch is in: the one planned
-        // and previewed, never a repo around it whose patch was found by
-        // looking upward (security review, 17 Nov 2026).
-        if (!(await patchMakesIn(patch.folder, plan.worktree.repo))) throw new Error(`${plan.worktree.repo} on ${this.moveRunnerName(row.to)} has no worktree patch of its own, so the thread's worktree has nowhere to go.`);
+        const patch = await findWorktreePatch(plan.worktree.repo, this.panelsRoot, undefined, this.patchTrust);
+        if (!patch) throw new Error(`${plan.worktree.repo} on ${this.moveRunnerName(row.to)} has no .threadbear/worktree.json, so the thread's worktree has nowhere to go.`);
+        // makeWorktree makes it in the repo worktree.json is in: the one
+        // planned and previewed, never a repo around it whose own was found
+        // by looking upward (security review, 17 Nov 2026).
+        if (!(await setupMakesIn(patch.folder, plan.worktree.repo))) throw new Error(`${plan.worktree.repo} on ${this.moveRunnerName(row.to)} has no .threadbear/worktree.json of its own, so the thread's worktree has nowhere to go.`);
         const made = await makeWorktree({ cwd: plan.worktree.repo, threadId: row.threadId, patch, inUse: this.foldersInUse(row.threadId) });
         if (!made.ok) throw new Error(`Couldn't make the thread's worktree: ${made.reason}`);
         this.madeFresh(made);
@@ -1166,8 +1196,8 @@ export const movesPart = {
           const r = await unpackGit(made.worktree.path, meta, bundle ? bundleFile : undefined);
           fs.rmSync(bundleFile, { force: true });
           if (!r.ok) throw new Error(r.reason);
-          // Patches and Claude settings it changed are held to the stored
-          // hashes here, even in an always-trusted checkout.
+          // Worktree setup and Claude settings it changed are held to the
+          // stored hashes here, even in an always-trusted checkout.
           placed.gitTips = [meta.head, ...(meta.wip ? [meta.wip] : [])];
           if (await trustTouchedByMove(placed.worktree, os.homedir(), placed.gitTips, under(made.worktree.path, plan.worktree.subdir))) {
             this.patchTrust.unvouch?.(placed.worktree.path);
@@ -1196,21 +1226,40 @@ export const movesPart = {
       save();
       const account = this.accounts.list().find((a) => a.id === plan.accountId);
       if (!account) throw new Error(`No login ${plan.accountId} here.`);
-      const sid: string | undefined = rec.nativeSessionId;
-      const hasTranscript = sid && entries.some((e) => e.path === `transcript/${sid}.jsonl`);
-      const oldCwd = rec.cwd as string;
-      const oldAccount = rec.accountId as string;
-      if (account.provider === 'claude' && rec.provider === 'claude' && hasTranscript) {
+      const sid = rec.nativeSessionId;
+      const mine = entries.filter((e) => e.path.startsWith('transcript/'));
+      const carriesClaude = account.provider === 'claude' && rec.provider === 'claude' && mine.length > 0;
+      let imported = false;
+      // A running turn can start or replace its session between description
+      // and packing. A replacement gets the handoff below, never an import.
+      if (carriesClaude && (row.info?.sessionId === undefined || sid === row.info.sessionId)) {
+        // Check the whole set before recording any paths for rollback. The
+        // project directory also contains other sessions and shared memory.
+        if (typeof sid !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sid) || !rec.sessionUsed)
+          throw new Error('The session transcript does not match the move.');
+        const base = 'transcript/' + sid;
+        if (!mine.some((e) => e.path === base + '.jsonl') || mine.some((e) => e.path !== base + '.jsonl' && !e.path.startsWith(base + '/')))
+          throw new Error('The move contains files outside its session transcript.');
         const dir = path.join(account.configDir, 'projects', projectDirName(realpath(placed.cwd)));
-        const mine = entries.filter((e) => e.path.startsWith('transcript/'));
-        placed.transcript = mine.map((e) => path.join(dir, ...e.path.slice('transcript/'.length).split('/')));
-        save();
-        await writeTreeAsync(mine, 'transcript', dir);
-      } else if (rec.sessionUsed) {
-        // No transcript to carry on from: a fresh session with the handoff
-        // note, as a move to another provider is (runner.ts carryTranscript
-        // can't find S's folder or login here, so it falls back).
-        rec.handoff = { fromCwd: oldCwd, fromAccountId: oldAccount };
+        const exists = (name: string) => fs.lstatSync(path.join(dir, name), { throwIfNoEntry: false }) !== undefined;
+        if (!exists(sid + '.jsonl') && !exists(sid)) {
+          // Journal each new path before writing its contents. A restart
+          // can interrupt the copy before placed.json is saved again.
+          const journal = path.join(stage, 'transcript.ndjson');
+          await writeTreeAsync(mine, 'transcript', dir, (file, kind) => {
+            fs.appendFileSync(journal, JSON.stringify({ file, kind }) + '\n', { mode: 0o600 });
+            if (kind === 'file') placed.transcript.push(file);
+          });
+          imported = true;
+        }
+      }
+      if (!imported && (rec.sessionUsed || rec.handoff)) {
+        // A second move before the next turn must not pick up a session
+        // with the same ID from this computer.
+        rec.handoff = { fromCwd: rec.cwd, fromAccountId: rec.accountId, rebuilt: true };
+        delete rec.nativeSessionId;
+        rec.sessionUsed = false;
+        rec.sessionCostTotal = 0;
       }
       if (account.provider !== rec.provider) {
         rec.provider = account.provider;
@@ -1218,9 +1267,7 @@ export const movesPart = {
         delete rec.explicitModel;
         delete rec.effort;
       }
-      // Nothing that runs or approves anything comes (dropMovedPowers),
-      // and on the main Mac no more than Ask (capMovedMode).
-      sanitizeMoved(rec, Boolean(this.movedInAtMostAsk?.()), placed.fromName, placed.leftBehind, { threadId: row.threadId, now: path.join(stage, 'thread', 'media'), final: this.store.mediaDir(row.threadId) });
+      sanitizeMoved(rec, placed.fromName, placed.leftBehind, { threadId: row.threadId, now: path.join(stage, 'thread', 'media'), final: this.store.mediaDir(row.threadId) });
       rec.cwd = placed.cwd;
       rec.cwdAt = this.isoNow();
       rec.accountId = account.id;
@@ -1262,6 +1309,17 @@ export const movesPart = {
     }
   },
 
+  // Whether what placeMove placed is private here (its folder, or one it
+  // came from): said with the claim, so its archive text goes in the switch
+  // (convex/moves.ts). One that can't be read counts as private.
+  movePrivate(this: Runner, row: MoveRow): boolean {
+    try {
+      return this.threadPrivate?.(JSON.parse(fs.readFileSync(path.join(stageOf(this.cfg.home, row.moveId), 'thread', 'thread.json'), 'utf8')) as ThreadRecord) === true;
+    } catch {
+      return true;
+    }
+  },
+
   // T, after the switch: the staging folder joins the live threads. Safe to
   // call again (after a restart, say): once it's here there's nothing left.
   async adoptMoved(this: Runner, row: MoveRow): Promise<{ adopted: boolean; schedules?: MovedSchedule[] }> {
@@ -1274,7 +1332,6 @@ export const movesPart = {
     if (!fs.existsSync(placedFile)) return { adopted: false };
     const placed = JSON.parse(fs.readFileSync(placedFile, 'utf8')) as Placed;
     const dest = paths.thread(this.cfg.home, row.threadId);
-    const atMostAsk = Boolean(this.movedInAtMostAsk?.());
     // The record as placeMove leaves it is clean already, but one placed by
     // a runner from before (and adopted after it updated) may not be: made
     // clean before it joins the live threads, and again wherever a crash
@@ -1283,7 +1340,7 @@ export const movesPart = {
       try {
         const rec = parseMoveJSON(fs.readFileSync(recFile)) as ThreadRecord;
         const media = { threadId: row.threadId, now: path.join(path.dirname(recFile), 'media'), final: this.store.mediaDir(row.threadId) };
-        let changed = sanitizeMoved(rec, atMostAsk, placed.fromName, placed.leftBehind, media);
+        let changed = sanitizeMoved(rec, placed.fromName, placed.leftBehind, media);
         // Before adopting starts its queue (Codex's review, 17 Nov).
         changed = rebaseQueuedPictures(rec, row.threadId, media.now, media.final) || changed;
         if (changed) fs.writeFileSync(recFile, JSON.stringify(rec, null, 2));
@@ -1292,8 +1349,8 @@ export const movesPart = {
       }
     };
     // Worked out again here: one placed by a runner from before this
-    // never was (trustTouchedByMove), and it must be before anything loads
-    // the worktree's patches or starts its CLI.
+    // never was (trustTouchedByMove), and it must be before anything runs
+    // the worktree's setup or starts its CLI.
     // One placed by a runner from before unpackGit refused packages in the
     // uncommitted work may have them there, untracked, which trust reads
     // as installed and doesn't hash: they go (setup installs them again).
@@ -1325,7 +1382,7 @@ export const movesPart = {
     const st = this.threads.get(row.threadId);
     if (!st) throw new Error("The moved thread didn't load.");
     const final = this.store.mediaDir(row.threadId);
-    if (sanitizeMoved(st.rec as unknown as Record<string, any>, atMostAsk, placed.fromName, placed.leftBehind, { threadId: row.threadId, now: final, final })) this.store.save(st.rec);
+    if (sanitizeMoved(st.rec as unknown as Record<string, any>, placed.fromName, placed.leftBehind, { threadId: row.threadId, now: final, final })) this.store.save(st.rec);
     // Again in memory, for one loaded before this (a crash left it live),
     // for what's still queued.
     if (rebaseQueuedPictures(st.rec as unknown as Record<string, any>, row.threadId, final, final)) this.store.save(st.rec);
@@ -1337,11 +1394,14 @@ export const movesPart = {
     const result = { adopted: true, ...(schedules.length ? { schedules } : {}) };
     fs.rmSync(stage, { recursive: true, force: true });
     if (placed.worktree && placed.patchFile && placed.patchName) {
-      const patch = await findWorktreePatch(placed.worktree.mainCheckout, this.panelsRoot, this.patchCache, undefined, this.patchTrust).catch(() => undefined);
+      const patch = await findWorktreePatch(placed.worktree.mainCheckout, this.panelsRoot, undefined, this.patchTrust).catch(() => undefined);
       if (this.draining || this.stopping || st.rt.deleted) return result;
       const changed = patch?.setup ? await setupChangedByMove(placed.worktree, placed.patchFile) : undefined;
       if (this.draining || this.stopping || st.rt.deleted) return result;
       if (changed) this.emit(st, { type: 'system.note', text: `Didn't run the worktree's setup (${patch!.setup}): ${changed}. Look at it, then run it yourself if it's right.` });
+      // Not left to its agent on Windows, as a new worktree's is: what npm
+      // starts can't be followed there, so nor can what the move changed.
+      else if (patch?.heldSetup) this.emit(st, { type: 'system.note', text: `Didn't run the worktree's setup (${patch.heldSetup}): on Windows it can't be told whether the moved work changed what it runs. Look at it, then run it yourself if it's right.` });
       else if (patch) await this.setUpWorktree(st, { worktree: placed.worktree, patchFile: placed.patchFile }, patch);
     }
     this.log.info('took a moved thread in', { threadId: row.threadId, from: row.from });
@@ -1359,7 +1419,26 @@ export const movesPart = {
     const placedFile = path.join(stage, 'placed.json');
     if (fs.existsSync(placedFile) && !this.threads.has(row.threadId)) {
       const placed = JSON.parse(fs.readFileSync(placedFile, 'utf8')) as Placed;
-      for (const f of placed.transcript) fs.rmSync(f, { force: true });
+      const journal = path.join(stage, 'transcript.ndjson');
+      if (fs.existsSync(journal)) {
+        // Last created, first removed. Never recursively remove a session
+        // folder: another process may have added its own files by now.
+        const lines = fs.readFileSync(journal, 'utf8').split('\n');
+        lines.pop(); // empty or interrupted final append
+        for (const line of lines.reverse()) {
+          const { file, kind } = JSON.parse(line) as { file: string; kind: 'file' | 'dir' };
+          if (kind === 'file') fs.rmSync(file, { force: true });
+          else {
+            try {
+              fs.rmdirSync(file);
+            } catch (error) {
+              if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+            }
+          }
+        }
+      } else {
+        for (const f of placed.transcript) fs.rmSync(f, { force: true });
+      }
       if (placed.worktree) await cleanUpWorktree(placed.worktree).catch(() => undefined);
     }
     fs.rmSync(stage, { recursive: true, force: true });
@@ -1384,9 +1463,9 @@ export const movesPart = {
     // after the thread has frozen and packed. A repo still to be cloned
     // can't be looked at yet.
     if (plan.worktree && !plan.clone) {
-      const patch = await findWorktreePatch(plan.worktree.repo, this.panelsRoot, this.patchCache, undefined, this.patchTrust).catch(() => undefined);
-      if (!patch) problems.push(`${plan.worktree.repo} on ${this.moveRunnerName(p.self)} has no worktree patch, so the thread's worktree has nowhere to go.`);
-      else if (!(await patchMakesIn(patch.folder, plan.worktree.repo))) problems.push(`${plan.worktree.repo} on ${this.moveRunnerName(p.self)} has no worktree patch of its own (the one found is another repo's), so the thread's worktree has nowhere to go.`);
+      const patch = await findWorktreePatch(plan.worktree.repo, this.panelsRoot, undefined, this.patchTrust).catch(() => undefined);
+      if (!patch) problems.push(`${plan.worktree.repo} on ${this.moveRunnerName(p.self)} has no .threadbear/worktree.json, so the thread's worktree has nowhere to go.`);
+      else if (!(await setupMakesIn(patch.folder, plan.worktree.repo))) problems.push(`${plan.worktree.repo} on ${this.moveRunnerName(p.self)} has no .threadbear/worktree.json of its own (the one found is another repo's), so the thread's worktree has nowhere to go.`);
     }
     return {
       cwd: plan.cwd,
@@ -1414,6 +1493,25 @@ export const movesPart = {
     if (st.rec.queue.length) this.markDirty(st);
   },
 
+  // Where a thread waiting to start on Cloud has got to (cloud-starts.ts):
+  // on disk before this returns, as what's sent there goes by it.
+  setCloudStart(this: Runner, threadId: string, start: CloudStart): void {
+    const st = this.threads.get(threadId);
+    if (!st?.rec.cloudStart) return;
+    st.rec.cloudStart = start;
+    this.store.save(st.rec);
+    this.markSummaryDirty(st);
+  },
+
+  // It runs here after all.
+  endCloudStart(this: Runner, threadId: string): ThreadSummary {
+    const st = this.mustGet(threadId);
+    delete st.rec.cloudStart;
+    this.markDirty(st);
+    this.releaseTurns(threadId, 'cloud');
+    return this.summary(st);
+  },
+
   // The hold lifted; what waited in the queue goes on.
   releaseTurns(this: Runner, threadId: string, reason: TurnHold): void {
     const st = this.threads.get(threadId);
@@ -1422,131 +1520,6 @@ export const movesPart = {
     if (!this.kickQueue(st) && st.rec.queue.length) this.markDirty(st);
   },
 
-  // Box mode's save (src/box-save.ts). Every save the backend asks for is a
-  // stopping one (to sleep, at its day's hours, or to be archived), and
-  // once it's acknowledged the backend may delete the box: so nothing may
-  // change the thread's folder after the copy is taken. Turns are held, a
-  // running turn is interrupted (`turnGraceMs` to end), and the CLI closed;
-  // then `stopOthers` (box-procs.ts) kills every other process the box
-  // started, whatever it is (a setup's background children, a teardown,
-  // anything the agent left running), the runner's own work is waited for,
-  // and it looks once more that nothing new started, before the record is
-  // written out and returned. The hold stays whatever happens, a failure
-  // here included: only the backend lets it go (box-save.ts SaveHold).
-  async quiesceForSave(this: Runner, threadId: string, opts: { stopOthers?: () => Promise<unknown>; turnGraceMs?: number; waitMs?: number } = {}): Promise<ThreadRecord> {
-    const st = this.threads.get(threadId);
-    if (!st) throw new Error("The box's thread isn't here, so there's nothing to save.");
-    const { rt } = st;
-    this.holdTurns(threadId, 'save');
-    if (rt.turn || rt.approvals.size) this.interrupt(threadId);
-    const waitFor = async (busy: () => boolean, ms: number) => {
-      for (const end = Date.now() + ms; busy(); ) {
-        if (Date.now() > end) return false;
-        await new Promise((r) => setTimeout(r, 50));
-      }
-      return true;
-    };
-    // The turn ends by itself if it can; if not, closing its CLI ends it.
-    await waitFor(() => Boolean(rt.turn), opts.turnGraceMs ?? 30_000);
-    this.flushDeltas(st);
-    if (runningSession(rt)) {
-      this.rememberStoppedWork(st);
-      this.releaseSession(st);
-    }
-    await opts.stopOthers?.();
-    if (rt.closing) await rt.closing;
-    // And the patches' functions already being read (a live poll): no new
-    // one starts while the save holds it (readPatches).
-    const busy = () => Boolean(rt.turn || rt.restoreSetup || rt.hooksRunning || rt.runningActions?.size || rt.editing || rt.cleaning || rt.preparing || this.patchReads.size);
-    if (!(await waitFor(busy, opts.waitMs ?? 60_000))) throw new Error("The thread's work didn't stop in time, so it wasn't saved. It stays stopped until the backend wakes it.");
-    // Nothing new since: whatever the waits above let finish may have started something.
-    await opts.stopOthers?.();
-    this.flushDeltas(st);
-    this.store.save(st.rec);
-    return structuredClone(st.rec);
-  },
-
-  // Box mode, after a box restored its thread from a save (box-save.ts): the
-  // worktree's setup again, as the save carries no installed packages. The
-  // thread's turns are held ('setup', set as it loaded: RunnerDeps
-  // boxHolds) until it's done; a setup that fails says so, and the turns go
-  // ahead all the same. It's a writer a stopping save waits for
-  // (rt.restoreSetup). The checkout is the box's own clone, trusted as the
-  // runner's own checkout is.
-  async setUpRestored(this: Runner, threadId: string): Promise<void> {
-    const st = this.threads.get(threadId);
-    const run = async () => {
-      const w = st?.rec.worktree;
-      if (!st || !w || w.removedAt || !w.patchFile) return;
-      const patch = await findWorktreePatch(w.mainCheckout, this.panelsRoot, this.patchCache, undefined, this.patchTrust).catch(() => undefined);
-      if (!patch) {
-        this.emit(st, { type: 'system.note', text: "Couldn't find the worktree's patch after restoring this thread, so its setup didn't run again. Run it yourself if the thread needs it." });
-        return;
-      }
-      const ok = await this.setUpWorktree(st, { worktree: w, patchFile: path.join(w.path, w.patchFile) }, patch);
-      if (ok === false) this.emit(st, { type: 'system.note', text: "The worktree's setup failed after this thread was restored on a new machine. The thread carries on; run the setup yourself if it needs it." });
-    };
-    const going = run().catch((e: unknown) => {
-      if (st) this.emit(st, { type: 'system.note', text: `The worktree's setup couldn't run after this thread was restored: ${String((e as Error)?.message ?? e)}. The thread carries on.` });
-    });
-    if (st) st.rt.restoreSetup = going;
-    try {
-      await going;
-    } finally {
-      if (st && st.rt.restoreSetup === going) st.rt.restoreSetup = undefined;
-      this.releaseTurns(threadId, 'setup');
-    }
-  },
-
-  // Box mode: a turn refused with the box's cloud token (errorKind auth). A
-  // box has one login, so there's nowhere to move: the thread says so once,
-  // waits with its turns held (messages queue behind), and the backend is
-  // told (onBoxTokenRefused) so the token card shows on Mike's Mac.
-  holdForToken(this: Runner, st: ThreadState, turnId: string): void {
-    const { rec } = st;
-    const already = Boolean(rec.waitingForToken);
-    // Which token was refused: the one the box ran on (box.json), kept with
-    // the wait so a restart says it again with that version (box-token.ts).
-    const was = rec.waitingForToken;
-    const refusedSetAt = was?.refusedSetAt ?? this.boxTokenSetAt?.();
-    rec.waitingForToken = { since: was?.since ?? this.isoNow(), turnId, ...(refusedSetAt !== undefined ? { refusedSetAt } : {}), reported: was?.reported ?? false };
-    this.holdTurns(rec.id, 'token');
-    if (!already) this.emit(st, { type: 'system.note', text: "Claude refused this box's token. The thread carries on once a new one is set." });
-    this.markDirty(st);
-    this.onBoxTokenRefused?.(rec.id);
-  },
-
-  // The backend has heard the box's refusal (box-token.ts): kept, so a restart doesn't say it again.
-  tokenRefusalReported(this: Runner, threadId: string): void {
-    const st = this.threads.get(threadId);
-    if (!st?.rec.waitingForToken || st.rec.waitingForToken.reported) return;
-    st.rec.waitingForToken.reported = true;
-    this.markDirty(st);
-  },
-
-  // A newer cloud token is on disk (box-token.ts): the CLI goes so the next
-  // one starts on it, and the thread carries on by itself, unless a message
-  // of Mike's waited meanwhile, which goes instead.
-  tokenReplaced(this: Runner, threadId: string): void {
-    const st = this.threads.get(threadId);
-    if (!st?.rec.waitingForToken) return;
-    delete st.rec.waitingForToken;
-    this.markDirty(st);
-    if (runningSession(st.rt)) this.releaseSession(st);
-    const queued = st.rec.queue.length > 0;
-    this.releaseTurns(threadId, 'token');
-    if (!queued && this.bucket(st.rec) === 'inbox') this.carryOn(st, CARRY_ON_TOKEN);
-  },
-
-  // Box mode's degraded state (box-mode.ts): the box can't use its folder,
-  // so its thread runs nothing and says why, and the box stays up holding
-  // its key until a person sees to it.
-  holdBroken(this: Runner, threadId: string, why: string): void {
-    const st = this.threads.get(threadId);
-    if (!st) return;
-    this.holdTurns(threadId, 'broken');
-    this.emit(st, { type: 'system.note', text: `This thread's machine can't run it: ${why} It stays up, with nothing run, until someone looks at it.` });
-  },
 };
 
 export type MovesPart = RunnerPart<typeof movesPart>;
