@@ -2658,7 +2658,7 @@ impl Threadbear {
         if error.gone_on_reconnect(self.client.connected_session().is_some()) {
             self.show_connection_error(error.message, cx);
         } else {
-            self.show_rpc_error(error, cx);
+            self.show_error(error.message, cx);
         }
     }
 
