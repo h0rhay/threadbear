@@ -50,6 +50,8 @@ const BEFORE = `(() => {
   const set = (o, k, get) => { try { Object.defineProperty(o, k, { get, configurable: true }); } catch (e) {} };
   set(Document.prototype, 'hidden', () => false);
   set(Document.prototype, 'visibilityState', () => 'visible');
+  // On macOS 15 WebKit leaves speech on the page though OFF turns it off.
+  for (const o of [window, Window.prototype]) try { delete o.speechSynthesis; } catch (e) {}
   window.requestAnimationFrame = (f) => setTimeout(() => f(performance.now()), 16);
   window.cancelAnimationFrame = (id) => clearTimeout(id);
   // One that resizes what it watches is told off with an error, though it looks
